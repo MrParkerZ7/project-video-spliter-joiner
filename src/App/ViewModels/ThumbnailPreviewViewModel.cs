@@ -234,7 +234,14 @@ public sealed class ThumbnailPreviewViewModel : ObservableObject
     /// A hover sample from the view: the cursor is at <paramref name="offsetX"/> px along the bar,
     /// mapping to <paramref name="time"/>. Updates the label + popup position immediately, then
     /// debounces + coalesces an ffmpeg grab for the frame at that time (latest-wins). No-op (beyond
-    /// showing the label) when no file is loaded.
+    /// showing the label) when no file is loaded, and when its length is not known (the popup is hidden then,
+    /// <see cref="IsThumbnailVisible"/>).
+    ///
+    /// <para><b>The right edge (T-229, SPEC-005 I37):</b> the end of the bar maps to <c>time == duration</c>, which the service floors to
+    /// <c>floor(duration)</c> - a second with no frame in a file whose last frame comes before it (every whole-second file), where
+    /// ffmpeg exits with no picture and both the flagged run and its unflagged retry are spent. The request is therefore
+    /// <see cref="ThumbnailTimes.ClampBeforeEnd"/> of the time, which floors to the file's last second; the label and the popup keep
+    /// the time under the cursor.</para>
     /// </summary>
     public void UpdateHover(TimeSpan time, double offsetX)
     {
@@ -249,13 +256,19 @@ public sealed class ThumbnailPreviewViewModel : ObservableObject
 
         IsThumbnailVisible = true;
 
+        // T-229: no length, no frame to ask for (the popup stays hidden until the length is known).
+        if (_duration is not { } duration || duration <= TimeSpan.Zero)
+        {
+            return;
+        }
+
         // Latest-wins: cancel the prior request and start a fresh one for THIS hover.
         CancelInFlight();
         var cts = new CancellationTokenSource();
         _requestCts = cts;
         var id = ++_requestId;
 
-        _inFlight = GrabAsync(_inputPath, time, id, cts);
+        _inFlight = GrabAsync(_inputPath, ThumbnailTimes.ClampBeforeEnd(time, duration), id, cts);
     }
 
     // ---- Async grab -------------------------------------------------------------------------

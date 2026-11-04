@@ -21,6 +21,11 @@ goal; `0.1.0` is the first end-to-end, shippable cut.
   batch bar and *~Ns left* weigh the piece accordingly.
 
 ### Fixed
+- **The right end of the scrub bar shows a picture.** Hovering the very end of the bar asked for the picture at the end of the file,
+  where a video has no frame, so the popup stayed empty and ffmpeg ran twice for nothing (a 12-second test video: no picture and two
+  runs at the end; now the picture of its last second, in one run). The hover now asks for the last tenth of a second before the end,
+  in the player's bar and in a Bulk Cut row's bar alike, and asks for nothing while the length of the video is not known yet. A video
+  whose sound outlasts its picture by more than a second still shows no picture over the stretch after its last frame, as before.
 - **A part of a phone-style MP4 or MOV video no longer starts one keyframe early.** A video whose frames are not evenly spaced (a
   phone or screen recording that drops frames) and that has B-frames, the usual kind from a phone, had the parts of a selection of
   parts, the lossless rows of Bulk Cut and an Exact cut that only trims the end begin on the keyframe before the one the plan shows.

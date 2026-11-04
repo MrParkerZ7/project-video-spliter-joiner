@@ -397,6 +397,74 @@ public sealed class ThumbnailPreviewViewModelTests
         vm.HoverTime.Should().Be(TimeSpan.FromSeconds(10));
     }
 
+    // ---- The right edge (T-229) -------------------------------------------------------------
+
+    // serves-spec: SPEC-005#I37 - the right end of the bar maps to time == duration, which the bucketed grab floors to floor(duration):
+    // a second with no frame in a whole-second file. A hover at or past duration - 100 ms (ThumbnailTimes.EndGuard) asks for duration -
+    // 100 ms, which floors to the file's last second; anything earlier is asked for as it is.
+    [Trait("serves-spec", "SPEC-005")]
+    [Theory]
+    [InlineData(12.0, 12.0, 11.9)]   // the very right edge of a whole-second file: bucket 11, not the 12 that has no frame
+    [InlineData(12.0, 11.95, 11.9)]  // a hair before the edge
+    [InlineData(12.0, 11.9, 11.9)]   // exactly at the guard: unchanged
+    [InlineData(12.0, 11.5, 11.5)]
+    [InlineData(12.0, 0.0, 0.0)]
+    [InlineData(12.5, 12.5, 12.4)]   // a fractional duration: the guard is 100 ms before the end, the bucket 12
+    public void UpdateHover_AtTheRightEdge_AsksForATimeBeforeTheEnd(double duration, double hover, double expectedRequest)
+    {
+        var (vm, service, pump, delay) = Build();
+        using var pumpScope = pump;
+        Load(vm, duration);
+        vm.MouseEnter();
+
+        vm.UpdateHover(TimeSpan.FromSeconds(hover), offsetX: 60);
+        Settle(delay, pump, vm);
+
+        var asked = service.Requests.Should().ContainSingle().Subject;
+        asked.TotalSeconds.Should().BeApproximately(expectedRequest, 1e-9);
+        asked.Should().BeLessThan(TimeSpan.FromSeconds(duration), "no request reaches the service at the end of the file, where a whole-second file has no frame");
+        vm.HoverThumbnailPath.Should().Be($"frame-{(int)expectedRequest}.jpg");
+    }
+
+    // serves-spec: SPEC-005#I37 - only the request is clamped: the label and the popup still track the cursor, so the right edge reads the
+    // file's length.
+    [Trait("serves-spec", "SPEC-005")]
+    [Fact]
+    public void UpdateHover_AtTheRightEdge_StillLabelsTheTimeUnderTheCursor()
+    {
+        var (vm, _, pump, delay) = Build();
+        using var pumpScope = pump;
+        Load(vm, 12);
+        vm.MouseEnter();
+
+        vm.UpdateHover(TimeSpan.FromSeconds(12), offsetX: 300);
+        Settle(delay, pump, vm);
+
+        vm.HoverTime.Should().Be(TimeSpan.FromSeconds(12));
+        vm.HoverTimeText.Should().Be("00:12");
+        vm.HoverOffsetX.Should().Be(300);
+    }
+
+    // serves-spec: SPEC-005#I37 - a length that is not known yet (a player still loading), or zero, has no frame to ask for: the label
+    // tracks the cursor but nothing is requested (the popup is hidden until the length is known, IsThumbnailVisible).
+    [Trait("serves-spec", "SPEC-005")]
+    [Theory]
+    [InlineData(null)]
+    [InlineData(0.0)]
+    public void UpdateHover_WithoutAUsableLength_DoesNotGrab(double? duration)
+    {
+        var (vm, service, pump, delay) = Build();
+        using var pumpScope = pump;
+        vm.SetInput("C:\\clip.mp4", duration is { } d ? TimeSpan.FromSeconds(d) : null);
+        vm.MouseEnter();
+
+        vm.UpdateHover(TimeSpan.FromSeconds(10), offsetX: 20);
+        Settle(delay, pump, vm); // the debounce is released: a request, if one was made, reaches the service now
+
+        service.Requests.Should().BeEmpty("with no usable length the popup is hidden and nothing can be asked for");
+        vm.HoverTime.Should().Be(TimeSpan.FromSeconds(10), "the label still tracks the cursor");
+    }
+
     // ---- Cleanup on load / clear ------------------------------------------------------------
 
     [Fact]
