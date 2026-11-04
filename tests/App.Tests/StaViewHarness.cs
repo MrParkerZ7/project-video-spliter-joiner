@@ -100,6 +100,8 @@ internal static class StaViewHarness
                 System.Threading.Tasks.TaskCreationOptions.RunContinuationsAsynchronously);
             _queue.Add((body, done));
 
+            // Blocks by design (T-231): the body runs on this worker's own STA thread, and every caller is a synchronous test
+            // that must not return before the views it lays out are done with. The 60 s is a deadlock guard.
             done.Task.Wait(TimeSpan.FromSeconds(60)).Should().BeTrue(
                 "laying a few views out must not hang");
             done.Task.GetAwaiter().GetResult();   // rethrow whatever the body threw, with its own message

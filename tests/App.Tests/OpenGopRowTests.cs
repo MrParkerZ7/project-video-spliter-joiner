@@ -106,8 +106,10 @@ public sealed class OpenGopRowTests : IDisposable
         return row;
     }
 
-    private static void Settle(BulkItemViewModel row) =>
-        row.InFlightGrabs.Wait(TimeSpan.FromSeconds(30)).Should().BeTrue("the grab should finish promptly");
+    // T-231: awaited, not blocked on - every test here is async and installs no pump. The 30 s is a deadlock guard (T-137): a grab
+    // that never completes fails the test with a TimeoutException.
+    private static Task SettleAsync(BulkItemViewModel row) =>
+        row.InFlightGrabs.WaitAsync(TimeSpan.FromSeconds(30));
 
     // serves-spec: SPEC-011#I164 / SPEC-001#I70 - the row of an open-GOP file in Exact: the keyframe its head ends on (4 s) is not an
     // IDR, so it shows the snapped cut, is judged on it, and states the reason before Run in the run's own words.
@@ -121,7 +123,7 @@ public sealed class OpenGopRowTests : IDisposable
         var row = await AddAsync(vm, probe, MakeVideo("camera.mp4"));
 
         row.IntroEnd.Requested = S(3.4);
-        Settle(row);
+        await SettleAsync(row);
 
         probe.Asked.Should().Equal(new[] { S(4) }, "asked about the keyframe the head ends on, once");
         row.KeyframeKindReason.Should().Be(Reason);
@@ -144,7 +146,7 @@ public sealed class OpenGopRowTests : IDisposable
         var row = await AddAsync(vm, probe, MakeVideo("camera.mp4"));
 
         row.IntroEnd.Requested = S(3.4);
-        Settle(row);
+        await SettleAsync(row);
 
         probe.Asked.Should().Equal(new[] { S(4) });
         row.KeyframeKindReason.Should().BeNull();

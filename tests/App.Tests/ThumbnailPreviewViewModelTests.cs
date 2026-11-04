@@ -224,7 +224,13 @@ public sealed class ThumbnailPreviewViewModelTests
         pump.PumpSettled();
     }
 
-    /// <summary>Block until the VM's most recent grab has run to completion (or been cancelled).</summary>
+    /// <summary>
+    /// Block until the VM's most recent grab has run to completion (or been cancelled).
+    ///
+    /// <para>Blocks by design (T-231): every test in this class is synchronous, and <c>Build()</c> leaves the
+    /// <see cref="PumpContext"/> as the test thread's ambient context, so an <c>await</c> here would park its continuation
+    /// in a queue nobody drains and hang the test. A synchronous test holds no async context for the wait to starve.</para>
+    /// </summary>
     private static void WaitForGrab(ThumbnailPreviewViewModel vm)
     {
         // GrabAsync swallows its own failures, so this only ever completes normally.

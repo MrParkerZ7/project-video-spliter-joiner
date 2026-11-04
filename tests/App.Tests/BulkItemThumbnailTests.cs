@@ -53,7 +53,7 @@ public sealed class BulkItemThumbnailTests
         /// continuation resumes on a thread-pool thread and only THEN posts its result here. Under a
         /// solution-level run the pool is saturated by the other assembly, the continuation was not
         /// reliably scheduled inside the deadline, and the test failed with an empty request list.
-        /// Callers now await the grab itself (<c>Settle</c>), so there is nothing left to wait for.</para>
+        /// Callers now await the grab itself (<c>SettleAsync</c>), so there is nothing left to wait for.</para>
         /// </summary>
         public void PumpSettled()
         {
@@ -174,12 +174,18 @@ public sealed class BulkItemThumbnailTests
     /// so a test has nothing to wait on unless the row exposes it. Waiting on the work rather than on a
     /// timeout is what makes these assertions deterministic under load; the timeout below is a deadlock
     /// guard a healthy run never approaches, not the synchronisation mechanism.</para>
+    ///
+    /// <para>T-231: awaited, not blocked on. A blocking wait inside an async test holds a test thread the runner could
+    /// use for another test, and xUnit1031 cannot see it behind a helper. The pump is not the ambient context at the
+    /// call: <see cref="BuildReadyRowAsync"/> installs it inside an async method, so the test's own context is back when
+    /// that returns, and the await resumes on xUnit's context. <see cref="PumpContext.PumpSettled"/> then drains the
+    /// queue from there (it is thread-safe). A grab that never completes fails with a <see cref="TimeoutException"/>
+    /// after the guard, which is the same deadlock guard as before.</para>
     /// </summary>
-    private static void Settle(BulkItemViewModel row, PumpContext pump)
+    private static async Task SettleAsync(BulkItemViewModel row, PumpContext pump)
     {
         // The grab swallows its own failures, so this only ever completes normally.
-        row.InFlightGrabs.Wait(TimeSpan.FromSeconds(30)).Should().BeTrue(
-            "the grab should finish promptly - 30s means it is genuinely stuck, not merely busy");
+        await row.InFlightGrabs.WaitAsync(TimeSpan.FromSeconds(30)); // 30 s = genuinely stuck, not merely busy
         pump.PumpSettled();
     }
 
@@ -192,7 +198,7 @@ public sealed class BulkItemThumbnailTests
         // intro 11s → snaps to keyframe 10s (step 2). The initial grab fires when the scan resolves.
         var (row, thumbs, pump) = await BuildReadyRowAsync(Immediate, introSeconds: 11);
         using var pumpScope = pump;
-        Settle(row, pump);
+        await SettleAsync(row, pump);
 
         row.IntroEnd.Snapped.Should().Be(TimeSpan.FromSeconds(10));
         thumbs.Requests.Should().Contain(r => r.Time == TimeSpan.FromSeconds(10),
@@ -206,12 +212,12 @@ public sealed class BulkItemThumbnailTests
     {
         var (row, thumbs, pump) = await BuildReadyRowAsync(Immediate, introSeconds: 10);
         using var pumpScope = pump;
-        Settle(row, pump);
+        await SettleAsync(row, pump);
         row.IntroThumbnailPath.Should().Be("frame-10.jpg");
 
         // Move the intro handle: 21s → snaps to 20s → a fresh grab at the new snapped time.
         row.IntroEnd.Requested = TimeSpan.FromSeconds(21);
-        Settle(row, pump);
+        await SettleAsync(row, pump);
 
         row.IntroEnd.Snapped.Should().Be(TimeSpan.FromSeconds(20));
         row.IntroThumbnailPath.Should().Be("frame-20.jpg", "moving the handle re-grabs at the new snapped cut");
@@ -233,7 +239,7 @@ public sealed class BulkItemThumbnailTests
         row.IntroEnd.Requested = TimeSpan.FromSeconds(50); // snaps to 50
 
         delay.ReleaseAll();
-        Settle(row, pump);
+        await SettleAsync(row, pump);
 
         // Only the LATEST request survived the debounce and reached ffmpeg — the earlier ones were cancelled.
         thumbs.Requests.Should().ContainSingle().Which.Time.Should().Be(TimeSpan.FromSeconds(50),
@@ -249,10 +255,10 @@ public sealed class BulkItemThumbnailTests
     {
         var (row, thumbs, pump) = await BuildReadyRowAsync(Immediate, introSeconds: 10);
         using var pumpScope = pump;
-        Settle(row, pump);
+        await SettleAsync(row, pump);
 
         row.AddOutro(TimeSpan.FromSeconds(50));
-        Settle(row, pump);
+        await SettleAsync(row, pump);
 
         row.HasOutro.Should().BeTrue();
         row.OutroStart!.Snapped.Should().Be(TimeSpan.FromSeconds(50));
@@ -273,7 +279,7 @@ public sealed class BulkItemThumbnailTests
         var thumbs = new FakeThumbnailService { ThumbnailFactory = null }; // every grab returns null
         var (row, _, pump) = await BuildReadyRowAsync(Immediate, introSeconds: 10, thumbs: thumbs);
         using var pumpScope = pump;
-        Settle(row, pump);
+        await SettleAsync(row, pump);
 
         thumbs.GetThumbnailCallCount.Should().BeGreaterThan(0, "the grab was attempted");
         row.IntroThumbnailPath.Should().BeNull("a null grab shows the placeholder chip, not an image");
@@ -293,7 +299,7 @@ public sealed class BulkItemThumbnailTests
         // Remove/Clear routes through CancelScan → cancels the grabber CTS → the parked debounce faults.
         row.CancelScan();
         delay.ReleaseAll();
-        Settle(row, pump);
+        await SettleAsync(row, pump);
 
         thumbs.Requests.Should().BeEmpty("a cancelled (removed) row's grab never reaches ffmpeg");
         row.IntroThumbnailPath.Should().BeNull("no frame is committed after cancel");
@@ -320,7 +326,7 @@ public sealed class BulkItemThumbnailTests
 
         // Release every parked gate + pump to completion: the intro grab resumes, the cancelled outro grab does not.
         delay.ReleaseAll();
-        Settle(row, pump);
+        await SettleAsync(row, pump);
 
         // PERF (cancellation-honored + no-I/O-on-hot-path): the superseded outro grab NEVER reaches the
         // service — no request was ever recorded for the outro's snapped time (50s).
@@ -438,9 +444,15 @@ public sealed class BulkItemThumbnailTests
         return (row, thumbs, probe, scan);
     }
 
-    /// <summary>Wait for the row's grabs to settle as REQUESTS (no pump, so no path is asserted).</summary>
-    private static void SettleRequests(BulkItemViewModel row) =>
-        row.InFlightGrabs.Wait(TimeSpan.FromSeconds(30)).Should().BeTrue("the grab should finish promptly");
+    /// <summary>
+    /// Wait for the row's grabs to settle as REQUESTS (no pump, so no path is asserted).
+    ///
+    /// <para>T-231: awaited, not blocked on, for the same reason as <see cref="SettleAsync"/>. The 30 s is a deadlock guard
+    /// (T-137), never a timing assumption: a grab that never completes fails the test with a
+    /// <see cref="TimeoutException"/>. <paramref name="guard"/> is shortened by one test only, to prove exactly that.</para>
+    /// </summary>
+    private static Task SettleRequestsAsync(BulkItemViewModel row, TimeSpan? guard = null) =>
+        row.InFlightGrabs.WaitAsync(guard ?? TimeSpan.FromSeconds(30));
 
     private static TimeSpan S(double seconds) => TimeSpan.FromSeconds(seconds);
 
@@ -451,10 +463,10 @@ public sealed class BulkItemThumbnailTests
         var (row, thumbs, probe, scan) = HeldScanRow();
 
         row.IntroEnd.Requested = S(11); // off-keyframe: provisional 11 s, snapped 10 s
-        SettleRequests(row);
+        await SettleRequestsAsync(row);
         probe.ReleaseScans();
         await scan;
-        SettleRequests(row);
+        await SettleRequestsAsync(row);
 
         thumbs.Requests.Should().ContainSingle("a Lossless chip waits for the snap and grabs once")
             .Which.Time.Should().Be(S(10), "at the snapped time the run will cut at");
@@ -468,12 +480,12 @@ public sealed class BulkItemThumbnailTests
         var (row, thumbs, probe, scan) = HeldScanRow();
 
         row.AddOutro(S(51));
-        SettleRequests(row);
+        await SettleRequestsAsync(row);
         thumbs.Requests.Should().BeEmpty("the new outro's cut time is provisional until the scan lands");
 
         probe.ReleaseScans();
         await scan;
-        SettleRequests(row);
+        await SettleRequestsAsync(row);
 
         thumbs.Requests.Where(r => r.Time != TimeSpan.Zero).Should().ContainSingle("one outro grab, at the land")
             .Which.Time.Should().Be(S(50));
@@ -489,7 +501,7 @@ public sealed class BulkItemThumbnailTests
         row.CancelScan();
         probe.ReleaseScans();
         await scan;
-        SettleRequests(row);
+        await SettleRequestsAsync(row);
 
         thumbs.Requests.Should().BeEmpty("nothing reaches the frame service for a row that left during its scan");
     }
@@ -504,7 +516,7 @@ public sealed class BulkItemThumbnailTests
         row.ClearOutro();
         probe.ReleaseScans();
         await scan;
-        SettleRequests(row);
+        await SettleRequestsAsync(row);
 
         thumbs.Requests.Should().NotContain(r => r.Time == S(51) || r.Time == S(50), "the outro is gone by the land");
     }
@@ -516,10 +528,10 @@ public sealed class BulkItemThumbnailTests
         var (row, thumbs, probe, scan) = HeldScanRow();
 
         row.IntroEnd.Requested = S(11);
-        SettleRequests(row);
+        await SettleRequestsAsync(row);
         probe.ScanGate.TrySetException(new System.IO.IOException("scan failed"));
         await scan; // the failure branch swallows it
-        SettleRequests(row);
+        await SettleRequestsAsync(row);
 
         thumbs.Requests.Should().ContainSingle("the failed scan resolves the snap to identity, and grabs once")
             .Which.Time.Should().Be(S(11));
@@ -532,12 +544,12 @@ public sealed class BulkItemThumbnailTests
         var (row, thumbs, probe, scan) = HeldScanRow(exact: true);
 
         row.IntroEnd.Requested = S(11);
-        SettleRequests(row);
+        await SettleRequestsAsync(row);
         thumbs.Requests.Should().Contain(r => r.Time == S(11), "under Exact the cut is the request, known at once");
 
         probe.ReleaseScans();
         await scan;
-        SettleRequests(row);
+        await SettleRequestsAsync(row);
 
         thumbs.Requests.Should().NotContain(r => r.Time == S(10), "Exact never cuts at the keyframe, so never shows it");
     }
@@ -548,19 +560,19 @@ public sealed class BulkItemThumbnailTests
     {
         var (row, thumbs, pump) = await BuildReadyRowAsync(Immediate, stepSeconds: 4, introSeconds: 9);
         using var pumpScope = pump;
-        Settle(row, pump);
+        await SettleAsync(row, pump);
         row.IntroEnd.Snapped.Should().Be(S(8), "precondition: 9 s snaps to 8 s on the 4 s grid");
         var before = thumbs.Requests.Count;
 
         row.SetExactCut(true);
-        Settle(row, pump);
+        await SettleAsync(row, pump);
 
         thumbs.Requests.Skip(before).Should().ContainSingle().Which.Time.Should().Be(S(9));
         row.IntroThumbnailPath.Should().Be("frame-9.jpg", "the chip shows where Exact cuts, not the keyframe");
 
         before = thumbs.Requests.Count;
         row.IntroEnd.Requested = S(9.8);
-        Settle(row, pump);
+        await SettleAsync(row, pump);
 
         row.IntroEnd.Snapped.Should().Be(S(8), "precondition: still the same keyframe, so Snapped did not change");
         thumbs.Requests.Skip(before).Should().ContainSingle("under Exact every move of the request moves the cut")
@@ -573,17 +585,17 @@ public sealed class BulkItemThumbnailTests
     {
         var (row, thumbs, pump) = await BuildReadyRowAsync(Immediate, introSeconds: 11);
         using var pumpScope = pump;
-        Settle(row, pump);
+        await SettleAsync(row, pump);
         row.IntroEnd.Snapped.Should().Be(S(10), "precondition: a snap offset of one second");
 
         var before = thumbs.Requests.Count;
         row.SetExactCut(true);
-        Settle(row, pump);
+        await SettleAsync(row, pump);
         thumbs.Requests.Skip(before).Should().ContainSingle().Which.Time.Should().Be(S(11));
 
         before = thumbs.Requests.Count;
         row.SetExactCut(false);
-        Settle(row, pump);
+        await SettleAsync(row, pump);
         thumbs.Requests.Skip(before).Should().ContainSingle().Which.Time.Should().Be(S(10));
     }
 
@@ -594,17 +606,17 @@ public sealed class BulkItemThumbnailTests
         var (row, thumbs, pump) = await BuildReadyRowAsync(Immediate, introSeconds: 10);
         using var pumpScope = pump;
         row.AddOutro(S(51));
-        Settle(row, pump);
+        await SettleAsync(row, pump);
         row.OutroStart!.Snapped.Should().Be(S(50), "precondition: the outro has a snap offset; the intro has none");
 
         var before = thumbs.Requests.Count;
         row.SetExactCut(true);
-        Settle(row, pump);
+        await SettleAsync(row, pump);
         thumbs.Requests.Skip(before).Should().ContainSingle().Which.Time.Should().Be(S(51));
 
         before = thumbs.Requests.Count;
         row.SetExactCut(false);
-        Settle(row, pump);
+        await SettleAsync(row, pump);
         thumbs.Requests.Skip(before).Should().ContainSingle().Which.Time.Should().Be(S(50));
     }
 
@@ -614,13 +626,13 @@ public sealed class BulkItemThumbnailTests
     {
         var (row, thumbs, pump) = await BuildReadyRowAsync(Immediate, introSeconds: 10);
         using var pumpScope = pump;
-        Settle(row, pump);
+        await SettleAsync(row, pump);
         row.IntroEnd.Snapped.Should().Be(row.IntroEnd.Requested, "precondition: the intro sits on a keyframe");
 
         var before = thumbs.Requests.Count;
         row.SetExactCut(true);
         row.SetExactCut(false);
-        Settle(row, pump);
+        await SettleAsync(row, pump);
 
         thumbs.Requests.Count.Should().Be(before, "the cut time did not move, so the frame is already right");
     }
@@ -631,11 +643,11 @@ public sealed class BulkItemThumbnailTests
     {
         var (row, thumbs, probe, scan) = HeldScanRow();
         row.IntroEnd.Requested = S(11);
-        SettleRequests(row);
+        await SettleRequestsAsync(row);
         thumbs.Requests.Should().BeEmpty("precondition: Lossless and still pending");
 
         row.SetExactCut(true);
-        SettleRequests(row);
+        await SettleRequestsAsync(row);
 
         thumbs.Requests.Should().ContainSingle("a pending handle's grab time becomes known when Exact makes the request the cut")
             .Which.Time.Should().Be(S(11));
@@ -646,7 +658,7 @@ public sealed class BulkItemThumbnailTests
 
     [Fact]
     [Trait("serves-spec", "SPEC-011")]
-    public void AFlip_OnARowWithNoDuration_RequestsNothing()
+    public async Task AFlip_OnARowWithNoDuration_RequestsNothing()
     {
         var probe = new BulkFakeProbe();
         var thumbs = FrameService();
@@ -655,7 +667,7 @@ public sealed class BulkItemThumbnailTests
 
         row.SetExactCut(true);
         row.SetExactCut(false);
-        SettleRequests(row);
+        await SettleRequestsAsync(row);
 
         thumbs.Requests.Should().BeEmpty("with no known duration there is no cut time to show in either precision");
     }
@@ -741,7 +753,7 @@ public sealed class BulkItemThumbnailTests
         }
 
         row.AddOutro(S(51));
-        SettleRequests(row);
+        await SettleRequestsAsync(row);
         thumbs.Requests.Should().BeEmpty("with no duration yet there is no cut time to grab");
 
         row.Duration = TimeSpan.FromSeconds(60);
@@ -749,7 +761,7 @@ public sealed class BulkItemThumbnailTests
         var scan = row.StartKeyframeScanAsync();
         probe.ReleaseScans();
         await scan;
-        SettleRequests(row);
+        await SettleRequestsAsync(row);
 
         thumbs.Requests.Where(r => r.Time != TimeSpan.Zero).Should().ContainSingle("one outro grab, at the land")
             .Which.Time.Should().Be(S(expectedSeconds));
@@ -762,11 +774,11 @@ public sealed class BulkItemThumbnailTests
         var (row, thumbs, pump) = await BuildReadyRowAsync(Immediate, introSeconds: 10);
         using var pumpScope = pump;
         row.AddOutro(S(50));
-        Settle(row, pump);
+        await SettleAsync(row, pump);
         row.OutroThumbnailPath.Should().Be("frame-50.jpg");
 
         row.OutroStart!.Requested = S(41); // snaps to 40
-        Settle(row, pump);
+        await SettleAsync(row, pump);
 
         row.OutroStart.Snapped.Should().Be(S(40));
         thumbs.Requests.Should().Contain(r => r.Time == S(40));
@@ -779,7 +791,7 @@ public sealed class BulkItemThumbnailTests
     [InlineData(true, false)]
     [InlineData(false, true)]
     [InlineData(true, true)]
-    public void ARowWithNoDuration_RequestsNoFrame(bool exact, bool loadFailed)
+    public async Task ARowWithNoDuration_RequestsNoFrame(bool exact, bool loadFailed)
     {
         var probe = new BulkFakeProbe();
         var thumbs = FrameService();
@@ -796,9 +808,32 @@ public sealed class BulkItemThumbnailTests
 
         row.IntroEnd.Requested = S(11);
         row.AddOutro(S(51));
-        SettleRequests(row);
+        await SettleRequestsAsync(row);
 
         thumbs.Requests.Should().BeEmpty("a row whose file has not been read, or failed to load, has no cut time to show");
+    }
+
+    // T-231: the awaited settle is still the deadlock guard. A grab that never completes fails the test with a TimeoutException
+    // instead of holding a test thread. The guard is shortened here only so the proof does not wait 30 s; no elapsed time is
+    // asserted (T-137): the grab is parked behind a gate nobody releases until the end, so it cannot finish and the exception
+    // is the only possible outcome.
+    [Fact]
+    [Trait("serves-spec", "SPEC-011")]
+    public async Task AGrabThatNeverCompletes_FailsTheAwaitedSettle_WithATimeoutException()
+    {
+        var (row, thumbs, probe, scan) = HeldScanRow(exact: true);
+        thumbs.Gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        row.IntroEnd.Requested = S(11); // Exact: the cut is the request, so a grab starts at once and parks on the gate
+        row.InFlightGrabs.IsCompleted.Should().BeFalse("precondition: a grab is in flight and cannot finish");
+
+        var settle = () => SettleRequestsAsync(row, guard: TimeSpan.FromMilliseconds(200));
+        await settle.Should().ThrowAsync<TimeoutException>("a stuck grab fails the test, it does not hold a thread");
+
+        thumbs.Gate.TrySetResult(); // let the parked grab finish, then the row settles normally
+        probe.ReleaseScans();
+        await scan;
+        await SettleRequestsAsync(row);
     }
 
     /// <summary>

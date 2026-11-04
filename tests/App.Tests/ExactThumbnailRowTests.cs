@@ -82,8 +82,10 @@ public sealed class ExactThumbnailRowTests : IDisposable
         return row;
     }
 
-    private static void Settle(BulkItemViewModel row) =>
-        row.InFlightGrabs.Wait(TimeSpan.FromSeconds(30)).Should().BeTrue("the grab should finish promptly");
+    // T-231: awaited, not blocked on - every test here is async and installs no pump. The 30 s is a deadlock guard (T-137): a grab
+    // that never completes fails the test with a TimeoutException.
+    private static Task SettleAsync(BulkItemViewModel row) =>
+        row.InFlightGrabs.WaitAsync(TimeSpan.FromSeconds(30));
 
     private static IReadOnlyList<TimeSpan> ExactTimes(FakeThumbnailService thumbs, string path) =>
         thumbs.ExactRequests.Where(r => r.InputPath == path).Select(r => r.Time).ToList();
@@ -100,7 +102,7 @@ public sealed class ExactThumbnailRowTests : IDisposable
 
         row.IntroEnd.Requested = S(11); // a 10/12 tie on the 2 s grid -> snaps to the earlier 10 s
         row.AddOutro(S(41));            // 40/42 tie -> 40 s
-        Settle(row);
+        await SettleAsync(row);
 
         ExactTimes(thumbs, path).Should().Contain(S(10), "the intro chip is the frame at the snapped intro");
         ExactTimes(thumbs, path).Should().Contain(S(40), "and the outro chip the frame at the snapped outro");
@@ -119,7 +121,7 @@ public sealed class ExactThumbnailRowTests : IDisposable
         var row = await AddAsync(vm, probe, path, startSeconds: 0.0009);
 
         row.IntroEnd.Requested = S(11.5);
-        Settle(row);
+        await SettleAsync(row);
 
         row.ExactCutApplies.Should().BeTrue("precondition: an H.264 MP4");
         ExactTimes(thumbs, path).Last().Should().Be(S(11.5), "a requested time is already in ffmpeg's base");
@@ -137,7 +139,7 @@ public sealed class ExactThumbnailRowTests : IDisposable
         var row = await AddAsync(vm, probe, path, videoCodec: "hevc");
 
         row.IntroEnd.Requested = S(11);
-        Settle(row);
+        await SettleAsync(row);
 
         row.ExactCutApplies.Should().BeFalse("precondition: Exact cannot cut HEVC");
         ExactTimes(thumbs, path).Last().Should().Be(S(10));
@@ -159,7 +161,7 @@ public sealed class ExactThumbnailRowTests : IDisposable
         var row = await AddAsync(vm, probe, path, startSeconds: 1.445333, step: 1);
 
         row.IntroEnd.Requested = S(snappedSeconds);
-        Settle(row);
+        await SettleAsync(row);
 
         row.IntroEnd.Snapped.Should().Be(S(snappedSeconds), "precondition: on the 1 s grid");
         ExactTimes(thumbs, path).Last().TotalSeconds.Should().BeApproximately(expectedSeek, 1e-6);
@@ -175,7 +177,7 @@ public sealed class ExactThumbnailRowTests : IDisposable
         var path = MakeVideo("camera.mts");
         var row = await AddAsync(vm, probe, path, startSeconds: 1.445333);
         row.IntroEnd.Requested = S(10);
-        Settle(row);
+        await SettleAsync(row);
         vm.SelectedItem = row;
         var chipGrabs = thumbs.ExactRequests.Count;
 
@@ -200,7 +202,7 @@ public sealed class ExactThumbnailRowTests : IDisposable
         var row = await AddAsync(vm, probe, path);
 
         row.AddOutro(S(60)); // the duration of the fake probe's file
-        Settle(row);
+        await SettleAsync(row);
 
         row.ExactCutApplies.Should().BeTrue("precondition");
         ExactTimes(thumbs, path).Last().Should().Be(S(60) - ThumbnailTimes.EndGuard);
@@ -216,12 +218,12 @@ public sealed class ExactThumbnailRowTests : IDisposable
         var path = MakeVideo("camera.mts");
         var row = await AddAsync(vm, probe, path, startSeconds: 1.445333, step: 1);
         row.IntroEnd.Requested = S(10);
-        Settle(row);
+        await SettleAsync(row);
         ExactTimes(thumbs, path).Last().TotalSeconds.Should().BeApproximately(10 - 1.445333, 1e-6, "precondition");
 
         row.SetSourceMedia(new VideoSplitJoiner.Core.Media.MediaInfo(
             S(60), "mpegts", Array.Empty<VideoSplitJoiner.Core.Media.StreamInfo>(), Array.Empty<VideoSplitJoiner.Core.Media.StreamInfo>(), S(2.0)));
-        Settle(row);
+        await SettleAsync(row);
 
         ExactTimes(thumbs, path).Last().TotalSeconds.Should().BeApproximately(10 - 2.0, 1e-6);
     }

@@ -88,8 +88,10 @@ public sealed class ExactFallbackRowTests : IDisposable
         return row;
     }
 
-    private static void Settle(BulkItemViewModel row) =>
-        row.InFlightGrabs.Wait(TimeSpan.FromSeconds(30)).Should().BeTrue("the grab should finish promptly");
+    // T-231: awaited, not blocked on - every test here is async and installs no pump. The 30 s is a deadlock guard (T-137): a grab
+    // that never completes fails the test with a TimeoutException.
+    private static Task SettleAsync(BulkItemViewModel row) =>
+        row.InFlightGrabs.WaitAsync(TimeSpan.FromSeconds(30));
 
     private static IReadOnlyList<TimeSpan> RequestedTimes(FakeThumbnailService thumbs, string path) =>
         thumbs.Requests.Where(r => r.InputPath == path).Select(r => r.Time).ToList();
@@ -108,7 +110,7 @@ public sealed class ExactFallbackRowTests : IDisposable
         var row = await AddAsync(vm, probe, path, "hevc");
 
         row.IntroEnd.Requested = S(11); // a 10/12 tie on the 2 s grid → snaps to the earlier 10 s
-        Settle(row);
+        await SettleAsync(row);
 
         row.ExactUnavailableReason.Should().Be(HevcReason);
         row.IntroEnd.Snapped.Should().Be(S(10));
@@ -154,7 +156,7 @@ public sealed class ExactFallbackRowTests : IDisposable
         var row = await AddAsync(vm, probe, path, "h264");
 
         row.IntroEnd.Requested = S(11);
-        Settle(row);
+        await SettleAsync(row);
 
         row.ExactUnavailableReason.Should().BeNull();
         row.IntroEnd.HasSnapNote.Should().BeFalse("Exact really cuts this row at 11 s");
@@ -290,11 +292,11 @@ public sealed class ExactFallbackRowTests : IDisposable
         var path = MakeVideo("phone.mp4");
         var row = await AddAsync(vm, probe, path, "hevc");
         row.IntroEnd.Requested = S(11);
-        Settle(row);
+        await SettleAsync(row);
         RequestedTimes(thumbs, path).Last().Should().Be(S(10), "precondition");
 
         row.IntroEnd.Requested = S(13.2); // nearer 14 than 12
-        Settle(row);
+        await SettleAsync(row);
 
         row.IntroEnd.Snapped.Should().Be(S(14));
         RequestedTimes(thumbs, path).Last().Should().Be(S(14), "the chip follows the new snapped cut");
@@ -319,7 +321,7 @@ public sealed class ExactFallbackRowTests : IDisposable
         row.IntroEnd.Requested = S(11); // → 10
 
         row.AddOutro(S(47.2)); // off the 2 s grid: nearer 48 than 46
-        Settle(row);
+        await SettleAsync(row);
 
         row.OutroStart!.Snapped.Should().Be(S(48));
         row.OutroStart.HasSnapNote.Should().BeTrue("the run cuts the outro at the keyframe, so the row says so");
@@ -341,11 +343,11 @@ public sealed class ExactFallbackRowTests : IDisposable
         var row = await AddAsync(vm, probe, path, "hevc");
         row.IntroEnd.Requested = S(11);
         row.AddOutro(S(47.2));
-        Settle(row);
+        await SettleAsync(row);
         row.OutroStart!.HasSnapNote.Should().BeTrue("precondition: Lossless shows the outro's snap");
 
         vm.ExactCut = true;
-        Settle(row);
+        await SettleAsync(row);
 
         row.OutroStart.HasSnapNote.Should().BeTrue("the flip leaves a row Exact cannot cut as it was");
         row.KeptDuration.Should().Be(S(38));
@@ -378,7 +380,7 @@ public sealed class ExactFallbackRowTests : IDisposable
             new[] { new StreamInfo(1, "aac", "audio", null, null, null, 48000, 2, "1/48000") }));
         row.Duration = S(60);
         await row.StartKeyframeScanAsync();
-        Settle(row);
+        await SettleAsync(row);
 
         row.OutroStart.SuppressSnapNote.Should().BeFalse();
         row.OutroStart.Snapped.Should().Be(S(48));
@@ -405,14 +407,14 @@ public sealed class ExactFallbackRowTests : IDisposable
         row.KeyframesReady.Should().BeFalse("precondition: the scan is held open");
 
         row.AddOutro(S(47.2));
-        Settle(row);
+        await SettleAsync(row);
 
         RequestedTimes(thumbs, path).Should().NotContain(S(47.2), "a fall-back row's outro time is provisional while scanning");
         RequestedTimes(thumbs, path).Should().NotContain(S(48));
 
         probe.ReleaseScans();
         await row.CurrentScanTask;
-        Settle(row);
+        await SettleAsync(row);
 
         row.OutroStart!.Snapped.Should().Be(S(48));
         RequestedTimes(thumbs, path).Should().Contain(S(48), "the land kick grabs the outro at its snapped cut");
@@ -434,7 +436,7 @@ public sealed class ExactFallbackRowTests : IDisposable
         var row = await AddAsync(vm, probe, path, video, audio);
 
         row.IntroEnd.Requested = S(11);
-        Settle(row);
+        await SettleAsync(row);
 
         row.ExactUnavailableReason.Should().Be(reason);
         row.IntroEnd.HasSnapNote.Should().BeTrue();
@@ -602,7 +604,7 @@ public sealed class ExactFallbackRowTests : IDisposable
         var row = await AddAsync(vm, probe, path, "h264");
 
         row.IntroEnd.Requested = S(11); // a 10/12 tie on the 2 s grid → snaps to the earlier 10 s
-        Settle(row);
+        await SettleAsync(row);
 
         row.ExactUnavailableReason.Should().Be(StartTimeReason);
         row.ExactCutApplies.Should().BeFalse();
@@ -633,7 +635,7 @@ public sealed class ExactFallbackRowTests : IDisposable
         var row = await AddAsync(vm, probe, path, "h264");
 
         row.IntroEnd.Requested = S(11); // a 10/12 tie on the 2 s grid → snaps to the earlier 10 s
-        Settle(row);
+        await SettleAsync(row);
 
         row.ExactUnavailableReason.Should().Be(ExtraStreamsReason);
         row.ExactCutApplies.Should().BeFalse();
