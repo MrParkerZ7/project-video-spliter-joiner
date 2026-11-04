@@ -6,7 +6,7 @@ namespace VideoSplitJoiner.Bench;
 
 /// <summary>
 /// The Exact-cut head variants the T-187 evidence compared against SmartCutEngine's own head (an input seek since T-191;
-/// since T-192 libx264 at <c>-preset veryfast -crf 20</c>): the OUTPUT seek the head used before T-191 and the input-seek head at
+/// since T-192 libx264 at <c>-preset veryfast</c> with the builder's <c>-crf</c>, <c>X264HeadCrf</c>: 20 from T-192, 18 from T-240): the OUTPUT seek the head used before T-191 and the input-seek head at
 /// the encoder defaults it had until T-192 (the "before" rows, so one run shows both), two libx264/libx265 presets, and NVENC
 /// with and without CUDA decode. Shared
 /// by the <c>smart</c> core scenario (timing only) and <c>alt smart2</c> (timing plus equivalence checks).

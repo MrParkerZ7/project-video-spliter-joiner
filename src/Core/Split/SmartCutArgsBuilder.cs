@@ -73,17 +73,22 @@ public static class SmartCutArgsBuilder
     public const string X264HeadPreset = "veryfast";
 
     /// <summary>
-    /// The x264 rate factor of an H.264 head (T-192, SPEC-001 I72). <c>veryfast</c> at the default 23 scores 1.2-1.6 dB PSNR below the
-    /// default head of the same frames. 20 is the largest whole value that keeps the floor - no more than 0.5 dB below a
-    /// default-settings head - on every fixture measured: the bench's <c>4k</c>, <c>1080</c> and <c>g10</c> (+0.8 to +1.0 dB) and the
-    /// test suite's 320x240 sources with a 2 s and a 10 s GOP (+0.09 and -0.01 dB); 21 held on the bench fixtures but is 0.76 dB below
-    /// on the 10 s GOP test source. The floor is measured on those fixtures only: the review of T-192 found flat screen-text content
-    /// at -1.9 dB, a 4:4:4 and a 10-bit source at -0.55 and -0.66 dB (the old head's PSNR is inflated when it re-quantises a source
-    /// that x264 medium crf 23 wrote), still 37 dB or more in absolute terms. The head's size grows by about a fifth on the bench
-    /// fixtures and up to about twice on noisy content, which does not matter at one GOP (a <c>FullReencode</c> head is the whole
-    /// output, bounded by the last GOP).
+    /// The x264 rate factor of an H.264 head (T-192, SPEC-001 I72; 20 until T-240). <c>veryfast</c> at the default 23 scores 1.2 to 4 dB
+    /// PSNR below the default head of the same frames. 18 keeps the floor - no more than 0.5 dB below a default-settings head - on
+    /// every source measured, and puts the head 0.51 to 1.61 dB ABOVE the default one on the six sources of the floor test:
+    /// 320x240 with a 2 s and a 10 s GOP, 4:4:4, 10-bit, a texture and flat screen-like content at 720p. T-192 chose 20 on the first
+    /// two and on the bench's <c>4k</c>, <c>1080</c> and <c>g10</c>; its review then found the floor missed on content nobody had
+    /// measured, and T-240 reproduced it: at 20 the last four were 0.54 to 1.31 dB below. The cause is the baseline, not the head: a
+    /// default head that re-encodes a source x264 wrote at medium crf 23 nearly reproduces its quantisation, so its PSNR is inflated
+    /// and the floor is relative to it. 19 held on the same six but by 0.06 dB on the texture, which is no margin.
+    ///
+    /// <para>The floor is a property of that set, not of every source. On a source of two flat levels the default head scores 60 dB
+    /// and the veryfast head swings between -5.7 and +2.4 dB across crf 14 to 21 with no trend (-2.3 dB at 18, 57.7 dB against the
+    /// source), so no rate factor is chosen for it; the test pins the head above 50 dB there instead. The head's size grows by a
+    /// quarter to two thirds on these sources and up to about twice on noisy content, which does not matter at one GOP (a
+    /// <c>FullReencode</c> head is the whole output, bounded by the last GOP).</para>
     /// </summary>
-    public const int X264HeadCrf = 20;
+    public const int X264HeadCrf = 18;
 
     /// <summary>
     /// Why Exact refuses a source whose format <c>start_time</c> is not zero (T-190), in the words the Bulk Cut row and the

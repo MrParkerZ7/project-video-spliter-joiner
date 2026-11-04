@@ -10,9 +10,10 @@ namespace VideoSplitJoiner.Core.Tests;
 /// T-192 (G-059, SPEC-001 I45 / I72) - an H.264 Exact head is encoded at x264 <c>veryfast</c> with a quality floor.
 ///
 /// <para>The head is at most one GOP, so its SIZE does not matter; its speed and its quality do. libx264 at its defaults
-/// (<c>medium</c>, crf 23) costs 1.54 s for the head at 104.5 s of the bench's 4K fixture, <c>veryfast</c> at crf 20 0.93 s (one bench run). The
-/// quality floor is relative, never a figure: the head must score no more than 0.5 dB PSNR below a default-settings head of the same
-/// frames, and its profile must never be lower than the source's (the concat output takes its <c>avcC</c> from the head, so the
+/// (<c>medium</c>, crf 23) costs 1.54 s for the head at 104.5 s of the bench's 4K fixture, <c>veryfast</c> at crf 20 0.93 s (one bench run;
+/// T-240 moved the crf to 18 for a quality floor that held on more sources, at about 3% more head time). The
+/// quality floor is relative, not a figure: the head must score no more than 0.5 dB PSNR below a default-settings head of the same
+/// frames (one case where no relative floor can apply pins an absolute visibility limit instead, T-240), and its profile must never be lower than the source's (the concat output takes its <c>avcC</c> from the head, so the
 /// declared profile must cover the copied part). <c>ultrafast</c> is rejected: it declares Constrained Baseline over a High source.</para>
 ///
 /// <para>This file is the unit half (the tokens, the profile comparator); the real-media half is

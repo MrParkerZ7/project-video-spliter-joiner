@@ -15,9 +15,10 @@ goal; `0.1.0` is the first end-to-end, shippable cut.
   out is asked for again the old way, so the pictures of ordinary MP4 and MOV files are the same ones as before.
 - **The piece an Exact cut re-encodes is made 1.5 to 1.9 times faster.** Exact re-encodes the few seconds between your cut and the
   next keyframe and copies the rest. That piece is now encoded with x264's `veryfast` setting at a quality factor chosen so that
-  it scores no more than half a decibel below the old piece (it scored equal or better on every test video measured), and its
-  profile is never lower than the video's own. On a 4K test video: 1.59 s to 0.90 s at 10.5 s, 5.23 s to 3.00 s for a 7.5-second
-  piece in a video with a 10-second keyframe gap. The piece is about a fifth larger, which does not matter at this length. The
+  it scores no more than half a decibel below the old piece (it scored equal or better on every kind of test video measured: plain,
+  4:4:4, 10-bit, textured and screen-like; only a picture of two flat levels, which the old piece copies almost exactly, can score
+  lower, and it stays far above anything the eye can tell apart), and its profile is never lower than the video's own. On a 4K test video: 1.59 s to 0.90 s at 10.5 s, 5.23 s to 3.00 s for a 7.5-second
+  piece in a video with a 10-second keyframe gap. The piece is about half as large again, which does not matter at this length. The
   batch bar and *~Ns left* weigh the piece accordingly.
 
 ### Fixed
