@@ -245,6 +245,11 @@ goal; `0.1.0` is the first end-to-end, shippable cut.
   log discards its older half when it fills, a test run could delete the drop line you were about to send
   before you ever opened the file. The tests now write to a temp folder of their own.
 ### Added
+- **The Bulk Cut Profiles card folds to its title line, and stays that way.** Click **Profiles** (the chevron beside it) and the
+  card shrinks to one line, *▸ Profiles · 3 saved*, so the preview and the list get the height back; click it again and everything
+  is as before. The app remembers the choice for next time, a first launch shows the card open, and nothing but your click ever
+  folds or opens it. A Save box that is open when you fold is closed without saving. The profiles, their pictures and the buttons
+  themselves are unchanged.
 - **Applying a profile re-takes its small picture at full size.** Most profiles saved by older versions have
   64–96-pixel pictures. When you apply such a profile, the app now grabs a new 640-pixel picture from the video you
   applied it to, at the profile's intro cut, and says so under the apply line — *Picture for "…" re-taken at full

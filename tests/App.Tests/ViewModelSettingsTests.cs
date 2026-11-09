@@ -58,6 +58,7 @@ public sealed class ViewModelSettingsTests : IDisposable
         public bool? BulkAutoDeleteOriginals { get; set; }
         public bool? BulkAutoEmptyRecycleBin { get; set; }
         public bool? BulkAutoClearAfterRun { get; set; }
+        public bool? BulkProfilesExpanded { get; set; }
 
         public bool? BulkOverwrite { get; set; }
 

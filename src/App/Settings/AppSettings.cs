@@ -51,6 +51,7 @@ public sealed class AppSettings : IAppSettings
     private bool? _bulkAutoDeleteOriginals;
     private bool? _bulkAutoEmptyRecycleBin;
     private bool? _bulkAutoClearAfterRun;
+    private bool? _bulkProfilesExpanded;
     private bool? _bulkOverwrite;
     private bool? _bulkExactCut;
     private bool? _bulkReplaceOriginals;
@@ -223,6 +224,20 @@ public sealed class AppSettings : IAppSettings
             if (!Nullable.Equals(_bulkAutoClearAfterRun, value))
             {
                 _bulkAutoClearAfterRun = value;
+                Save();
+            }
+        }
+    }
+
+    /// <inheritdoc />
+    public bool? BulkProfilesExpanded
+    {
+        get => _bulkProfilesExpanded;
+        set
+        {
+            if (!Nullable.Equals(_bulkProfilesExpanded, value))
+            {
+                _bulkProfilesExpanded = value;
                 Save();
             }
         }
@@ -446,6 +461,7 @@ public sealed class AppSettings : IAppSettings
                 _bulkAutoDeleteOriginals = dto.BulkAutoDeleteOriginals;   // absent -> null -> OFF
                 _bulkAutoEmptyRecycleBin = dto.BulkAutoEmptyRecycleBin;
                 _bulkAutoClearAfterRun = dto.BulkAutoClearAfterRun;       // absent -> null -> OFF
+                _bulkProfilesExpanded = dto.BulkProfilesExpanded;         // absent -> null -> OPEN (T-252)
                 _bulkOverwrite = dto.BulkOverwrite;                       // absent -> null -> OFF (T-186)
                 _bulkExactCut = dto.BulkExactCut;                         // absent -> null -> OFF (T-186)
                 _bulkReplaceOriginals = dto.BulkReplaceOriginals;         // absent -> null -> OFF (T-186)
@@ -608,6 +624,7 @@ public sealed class AppSettings : IAppSettings
                 SplitAutoEmptyRecycleBin = _splitAutoEmptyRecycleBin,
                 BulkAutoEmptyRecycleBin = _bulkAutoEmptyRecycleBin,
                 BulkAutoClearAfterRun = _bulkAutoClearAfterRun,
+                BulkProfilesExpanded = _bulkProfilesExpanded,
                 BulkOverwrite = _bulkOverwrite,
                 BulkExactCut = _bulkExactCut,
                 BulkReplaceOriginals = _bulkReplaceOriginals,
@@ -718,6 +735,8 @@ public sealed class AppSettings : IAppSettings
         public bool? BulkAutoEmptyRecycleBin { get; set; }
 
         public bool? BulkAutoClearAfterRun { get; set; }
+
+        public bool? BulkProfilesExpanded { get; set; }
 
         public bool? BulkOverwrite { get; set; }
 

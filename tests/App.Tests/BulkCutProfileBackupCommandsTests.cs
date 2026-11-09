@@ -150,6 +150,27 @@ public sealed class BulkCutProfileBackupCommandsTests : IDisposable
         vm.Operation.ResultSummary.Should().Contain("2");
     }
 
+    /// <summary>T-252 — a restore into a folded Profiles card moves the summary on its line, and leaves the card folded.</summary>
+    [Trait("serves-spec", "SPEC-011")]
+    [Fact]
+    public void ARestoreIntoAFoldedCard_MovesTheSummary_AndLeavesItFolded()
+    {
+        var (vm, _) = Build(Profile("Mine"));
+        vm.ProfilesExpanded = false;
+        vm.ProfilesSummary.Should().Be("1 saved", "precondition: one profile before the restore");
+        var raised = new List<string?>();
+        vm.PropertyChanged += (_, e) => raised.Add(e.PropertyName);
+
+        var src = Path_("backup.json");
+        ProfileBackup.Export(new[] { Profile("Anime OP", 90), Profile("Podcast", 12) }, src);
+        vm.ChooseProfileImportPath = () => src;
+        vm.ImportProfiles();
+
+        vm.ProfilesSummary.Should().Be("3 saved", "the folded line names the new count");
+        raised.Should().Contain(nameof(BulkCutViewModel.ProfilesSummary));
+        vm.ProfilesExpanded.Should().BeFalse("a restore is not the user's click on the caption");
+    }
+
     [Trait("serves-spec", "SPEC-007")]
     [Fact]
     public void CancellingTheImportDialogDoesNothingAtAll()

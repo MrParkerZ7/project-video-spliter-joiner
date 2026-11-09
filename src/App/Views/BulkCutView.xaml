@@ -348,6 +348,76 @@
             </Setter>
         </Style>
 
+        <!-- T-252: the Profiles card's caption as a disclosure toggle. Flat, tokens only, content-sized (not
+             full card width), the same look the plain caption had (small, SemiBold, TextSecondary) plus a
+             chevron that points down while the card is open and right while it is folded. Hover lifts both to
+             TextPrimary. The template sets the TextBlock's Foreground itself: the app-wide implicit TextBlock
+             style would otherwise paint it white. FocusVisualStyle is deliberately NOT set, so the default
+             keyboard focus visual stays and Tab + Space works. The tooltip names the action it will do. -->
+        <Style x:Key="ProfilesCaptionToggle" TargetType="ToggleButton">
+            <Setter Property="Foreground" Value="{StaticResource TextSecondaryBrush}" />
+            <Setter Property="Background" Value="Transparent" />
+            <Setter Property="FontFamily" Value="{StaticResource AppFontFamily}" />
+            <Setter Property="FontSize" Value="{StaticResource FontSizeSmall}" />
+            <Setter Property="FontWeight" Value="SemiBold" />
+            <Setter Property="Padding" Value="0" />
+            <Setter Property="Cursor" Value="Hand" />
+            <Setter Property="SnapsToDevicePixels" Value="True" />
+            <Setter Property="ToolTip" Value="Show profiles" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="ToggleButton">
+                        <StackPanel Orientation="Horizontal"
+                                    Background="Transparent"
+                                    SnapsToDevicePixels="True">
+                            <Path x:Name="Chevron"
+                                  Data="M2.5,4 L6,8 L9.5,4"
+                                  Stroke="{StaticResource TextSecondaryBrush}"
+                                  StrokeThickness="1.6"
+                                  StrokeStartLineCap="Round"
+                                  StrokeEndLineCap="Round"
+                                  StrokeLineJoin="Round"
+                                  Width="12" Height="12"
+                                  VerticalAlignment="Center"
+                                  Margin="0,0,5,0"
+                                  RenderTransformOrigin="0.5,0.5"
+                                  SnapsToDevicePixels="True"
+                                  UseLayoutRounding="True">
+                                <Path.RenderTransform>
+                                    <RotateTransform Angle="0" />
+                                </Path.RenderTransform>
+                            </Path>
+                            <TextBlock x:Name="CaptionText"
+                                       Text="Profiles"
+                                       Margin="{TemplateBinding Padding}"
+                                       VerticalAlignment="Center"
+                                       FontSize="{TemplateBinding FontSize}"
+                                       FontWeight="{TemplateBinding FontWeight}"
+                                       Foreground="{TemplateBinding Foreground}" />
+                        </StackPanel>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsChecked" Value="False">
+                                <Setter TargetName="Chevron" Property="RenderTransform">
+                                    <Setter.Value>
+                                        <RotateTransform Angle="-90" />
+                                    </Setter.Value>
+                                </Setter>
+                            </Trigger>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Chevron" Property="Stroke" Value="{StaticResource TextPrimaryBrush}" />
+                                <Setter TargetName="CaptionText" Property="Foreground" Value="{StaticResource TextPrimaryBrush}" />
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+            <Style.Triggers>
+                <Trigger Property="IsChecked" Value="True">
+                    <Setter Property="ToolTip" Value="Hide profiles" />
+                </Trigger>
+            </Style.Triggers>
+        </Style>
+
         <!-- Delete (muted → danger-on-hover) — lowest-priority action in the
              cluster: a muted ✕ glyph on a plain surface chip at rest, revealing a
              Danger border + Danger glyph only on hover so the destructive intent
@@ -426,262 +496,288 @@
                     BorderThickness="1"
                     CornerRadius="{StaticResource RadiusMd}">
                 <StackPanel>
-                    <!-- Section caption — names the grouped unit in both states. -->
-                    <TextBlock Text="Profiles"
-                               Margin="2,0,0,6"
-                               FontSize="{StaticResource FontSizeSmall}"
-                               FontWeight="SemiBold"
-                               Foreground="{StaticResource TextSecondaryBrush}" />
-
-                    <!-- T-136: a WrapPanel, not a horizontal StackPanel. A StackPanel neither wraps nor
-                         scrolls - it silently CLIPS whatever does not fit off the right edge, and this bar
-                         has grown to eight controls while the tab's split is user-resizable (G-039). The
-                         set-at-playhead row already uses this idiom. -->
-                    <!-- ROW 1 — the chip list, full width, WRAPPING (T-168, was a 420px scroller).
-                         T-161 capped this at MaxWidth=420 and scrolled it sideways, which kept it beside
-                         its actions but hid most profiles behind a scrollbar - the opposite of what the
-                         bar exists for (I95: pictures visible BEFORE you choose).
-
-                         Three attributes make the wrap work, and none is cosmetic:
-                           * ItemsPanel = WrapPanel        - a StackPanel neither wraps nor scrolls, it CLIPS (T-136).
-                           * Horizontal scrolling DISABLED - a WrapPanel inside a ScrollViewer whose
-                             horizontal scrolling is Auto OR Hidden is measured at INFINITE width and
-                             therefore never wraps. Only Disabled makes it wrap. Set this back to Auto and
-                             the bar silently stops wrapping while the diff still looks right.
-                           * MaxHeight + vertical scroll   - T-161's cap ROTATED onto the free axis. This
-                             card lives in the header, where T-141 already fought a row that grew until it
-                             pushed the tab off-screen; measured, an uncapped wrap grows the header 154px
-                             at 760x620 and pushes Run 74px off-screen against 72px of slack. "Too many
-                             profiles" still degrades into scrolling - downward now, on the axis where
-                             splitting the rows removed the displacement hazard. -->
-                    <ListBox x:Name="ProfileBar"
-                             MaxHeight="{StaticResource ProfileBarMaxHeight}"
-                             Background="Transparent"
-                             BorderThickness="0"
-                             Padding="0"
-                             ItemsSource="{Binding Profiles}"
-                             SelectedItem="{Binding SelectedProfile, Mode=TwoWay}"
-                             ItemTemplate="{StaticResource ProfileItemTemplate}"
-                             ItemContainerStyle="{StaticResource ProfileChipItem}"
-                             ScrollViewer.HorizontalScrollBarVisibility="Disabled"
-                             ScrollViewer.VerticalScrollBarVisibility="Auto"
-                             ToolTip="Click a saved cut profile to select it, then use Apply to selected / Apply to all"
-                             Visibility="{Binding HasProfiles, Converter={StaticResource BoolToVisibility}}">
-                        <ListBox.ItemsPanel>
-                            <ItemsPanelTemplate>
-                                <WrapPanel Orientation="Horizontal" />
-                            </ItemsPanelTemplate>
-                        </ListBox.ItemsPanel>
-                    </ListBox>
-
-                    <!-- ROW 2 — the actions, on their own full-width wrapping row (T-168).
-                         T-160's footer cure applied one region north: these used to share the chip list's
-                         WrapPanel, so they were whatever the bar left them.
-
-                         ORDER IS THE MECHANISM, not taste. Inside a WrapPanel adjacency is decided by flow
-                         order - HorizontalAlignment is inert (the T-146 trap) and a Grid column is not
-                         available. So:
-                           * Save is FIRST because it is the only ungated control: its position must not
-                             move when HasProfiles flips.
-                           * Delete is LAST, after even the rare backup pair, so the destructive control is
-                             never adjacent to the one people press repeatedly (I119/I147).
-                         The row itself carries NO Visibility gate - gating stays per-control (I110), or the
-                         whole row collapses and G-044 happens again. -->
-                    <WrapPanel x:Name="ProfileActions" Margin="0,8,0,0">
-                        <!-- PRIMARY: Save current row's cut as a named profile — accent
-                             (the create action), vector glyph in the app's icon style
-                             (matches Split's HeroButton add-cut). Themed inline popup,
-                             not a raw dialog. -->
-                        <Button x:Name="SaveProfileButton"
-                                Style="{StaticResource AccentButton}"
-                                Margin="0,0,8,6"
-                                Padding="12,5"
-                                VerticalAlignment="Center"
-                                ToolTip="Save the selected row's current intro/outro as a reusable named profile"
-                                IsEnabled="{Binding CanSaveProfile}"
-                                Click="OnSaveProfileClicked">
-                            <StackPanel Orientation="Horizontal">
-                                <Path Data="M6,0.5 L6,11.5 M0.5,6 L11.5,6"
-                                      Stroke="{StaticResource AccentTextBrush}"
-                                      StrokeThickness="2"
-                                      StrokeStartLineCap="Round"
-                                      StrokeEndLineCap="Round"
-                                      Width="12" Height="12"
-                                      VerticalAlignment="Center"
-                                      Margin="0,0,7,0"
-                                      SnapsToDevicePixels="True"
-                                      UseLayoutRounding="True" />
-                                <TextBlock Text="Save current as…"
-                                           VerticalAlignment="Center"
-                                           Foreground="{StaticResource AccentTextBrush}" />
-                            </StackPanel>
-                        </Button>
-
-                        <!-- Empty state: unobtrusive hint next to the always-present Save button -->
-                        <TextBlock Text="Save a cut profile"
-                                   Margin="2,0,8,6"
+                    <!-- T-252: the caption is the card's show/hide toggle, in place, so the thing that folds is
+                         labelled where it is. Folded, the card is this one line ("▸ Profiles · N saved");
+                         open, everything below is exactly as it was. The choice is remembered
+                         (BulkProfilesExpanded; absent = open) and only the user's click ever changes it - no
+                         HasProfiles, selection, run or apply state touches it. -->
+                    <StackPanel x:Name="ProfilesCaptionLine"
+                                Orientation="Horizontal"
+                                Margin="2,0,0,0">
+                        <ToggleButton x:Name="ProfilesToggle"
+                                      Style="{StaticResource ProfilesCaptionToggle}"
+                                      AutomationProperties.Name="Profiles"
+                                      IsChecked="{Binding ProfilesExpanded, Mode=TwoWay}"
+                                      Unchecked="OnProfilesFolded" />
+                        <!-- Folded only: a folded card must never hide that profiles exist (the G-044/T-136
+                             lesson), so the count stays on the line. -->
+                        <TextBlock x:Name="ProfilesSummaryText"
+                                   Margin="8,0,0,0"
                                    VerticalAlignment="Center"
                                    FontSize="{StaticResource FontSizeSmall}"
                                    Foreground="{StaticResource TextMutedBrush}"
-                                   Visibility="{Binding HasProfiles, Converter={StaticResource BoolToCollapsed}}" />
+                                   Text="{Binding ProfilesSummary}"
+                                   Visibility="{Binding ProfilesExpanded, Converter={StaticResource BoolToCollapsed}}" />
+                    </StackPanel>
 
-                        <!-- SECONDARY: Apply as a paired split-control — one bordered
-                             Surface2 container, two flat segments split by a 1px rule. -->
-                        <Border Margin="0,0,8,6"
-                                VerticalAlignment="Center"
-                                Background="{StaticResource Surface2Brush}"
-                                BorderBrush="{StaticResource BorderBrush}"
-                                BorderThickness="1"
-                                CornerRadius="{StaticResource RadiusSm}"
-                                SnapsToDevicePixels="True"
-                                Visibility="{Binding HasProfiles, Converter={StaticResource BoolToVisibility}}">
-                            <StackPanel Orientation="Horizontal">
-                                <Button Style="{StaticResource ProfileSegmentButton}"
-                                        Content="⧉ Apply to selected"
-                                        ToolTip="Apply the chosen profile to the selected row (re-snapped + re-validated)"
-                                        Command="{Binding ApplyProfileToSelectedCommand}" />
-                                <Rectangle Width="1" Fill="{StaticResource BorderBrush}" />
-                                <!-- Primary apply action — SemiBold marks "all" as the emphasised choice
-                                     of the pair; relabelled from the terse "all" so it reads unambiguously
-                                     as "apply to all" (T-116). -->
-                                <Button Style="{StaticResource ProfileSegmentButton}"
-                                        Content="⧉ Apply to all"
-                                        FontWeight="SemiBold"
-                                        ToolTip="Apply the chosen profile to every checked row (outro measured from the end so uneven lengths align)"
-                                        Command="{Binding ApplyProfileToAllCommand}" />
-                            </StackPanel>
-                        </Border>
+                    <!-- T-252: everything the fold hides. MUST be a Panel, never a Border: the layout tests find
+                         the card by walking up from ProfileBar to the first Border, and a wrapper Border would
+                         silently become "the card". Margin="0,6,0,0" is the caption-to-chips gap, moved here
+                         from the caption so it folds away with the body (a collapsed element's margin takes no
+                         space): open, the spacing is what it always was. -->
+                    <StackPanel x:Name="ProfilesBody"
+                                Margin="0,6,0,0"
+                                Visibility="{Binding ProfilesExpanded, Converter={StaticResource BoolToVisibility}}">
+                        <!-- T-136: a WrapPanel, not a horizontal StackPanel. A StackPanel neither wraps nor
+                             scrolls - it silently CLIPS whatever does not fit off the right edge, and this bar
+                             has grown to eight controls while the tab's split is user-resizable (G-039). The
+                             set-at-playhead row already uses this idiom. -->
+                        <!-- ROW 1 — the chip list, full width, WRAPPING (T-168, was a 420px scroller).
+                             T-161 capped this at MaxWidth=420 and scrolled it sideways, which kept it beside
+                             its actions but hid most profiles behind a scrollbar - the opposite of what the
+                             bar exists for (I95: pictures visible BEFORE you choose).
 
-                        <!-- T-129: change the selected profile's picture from the ALWAYS-VISIBLE profile
-                             bar. The upload/clear pair also lives inside the "Save current as…" popup, but
-                             that popup only opens when saving a NEW profile (and is itself gated on
-                             CanSaveProfile), so for a user who just wants to re-picture an existing profile
-                             the gesture was effectively unreachable — the likeliest reason it read as
-                             missing. Reuses the same handler as the popup's button. -->
-                        <!-- T-135: capture the frame on screen as this profile's picture. Sits beside the
-                             file-picker upload because they do the same job from different sources; the
-                             disabled reason is surfaced in the tooltip rather than leaving it inert. -->
-                        <Button Style="{StaticResource ProfileSegmentButton}"
-                                Content="📷 Use current frame"
-                                Margin="0,0,8,6"
-                                VerticalAlignment="Center"
-                                Command="{Binding SnapshotProfileThumbnailCommand}"
-                                ToolTip="{Binding SnapshotUnavailableReason, TargetNullValue='Make the frame showing in the preview this profile''s thumbnail'}" />
+                             Three attributes make the wrap work, and none is cosmetic:
+                               * ItemsPanel = WrapPanel        - a StackPanel neither wraps nor scrolls, it CLIPS (T-136).
+                               * Horizontal scrolling DISABLED - a WrapPanel inside a ScrollViewer whose
+                                 horizontal scrolling is Auto OR Hidden is measured at INFINITE width and
+                                 therefore never wraps. Only Disabled makes it wrap. Set this back to Auto and
+                                 the bar silently stops wrapping while the diff still looks right.
+                               * MaxHeight + vertical scroll   - T-161's cap ROTATED onto the free axis. This
+                                 card lives in the header, where T-141 already fought a row that grew until it
+                                 pushed the tab off-screen; measured, an uncapped wrap grows the header 154px
+                                 at 760x620 and pushes Run 74px off-screen against 72px of slack. "Too many
+                                 profiles" still degrades into scrolling - downward now, on the axis where
+                                 splitting the rows removed the displacement hazard. -->
+                        <ListBox x:Name="ProfileBar"
+                                 MaxHeight="{StaticResource ProfileBarMaxHeight}"
+                                 Background="Transparent"
+                                 BorderThickness="0"
+                                 Padding="0"
+                                 ItemsSource="{Binding Profiles}"
+                                 SelectedItem="{Binding SelectedProfile, Mode=TwoWay}"
+                                 ItemTemplate="{StaticResource ProfileItemTemplate}"
+                                 ItemContainerStyle="{StaticResource ProfileChipItem}"
+                                 ScrollViewer.HorizontalScrollBarVisibility="Disabled"
+                                 ScrollViewer.VerticalScrollBarVisibility="Auto"
+                                 ToolTip="Click a saved cut profile to select it, then use Apply to selected / Apply to all"
+                                 Visibility="{Binding HasProfiles, Converter={StaticResource BoolToVisibility}}">
+                            <ListBox.ItemsPanel>
+                                <ItemsPanelTemplate>
+                                    <WrapPanel Orientation="Horizontal" />
+                                </ItemsPanelTemplate>
+                            </ListBox.ItemsPanel>
+                        </ListBox>
 
-                        <Button Style="{StaticResource ProfileSegmentButton}"
-                                Content="🖼 Thumbnail…"
-                                Margin="0,0,8,6"
-                                VerticalAlignment="Center"
-                                ToolTip="Choose a picture for the selected profile's thumbnail. Save a profile first if none is selected."
-                                IsEnabled="{Binding HasSelectedProfile}"
-                                Click="OnUploadThumbnailClicked" />
+                        <!-- ROW 2 — the actions, on their own full-width wrapping row (T-168).
+                             T-160's footer cure applied one region north: these used to share the chip list's
+                             WrapPanel, so they were whatever the bar left them.
 
-                        <!-- T-139: removal moved here with the rest of the thumbnail editing. It used to
-                             live in the save popup, where it acted on the PREVIOUSLY selected profile. -->
-                        <Button Style="{StaticResource ProfileSegmentButton}"
-                                Content="✕ Picture"
-                                Margin="0,0,8,6"
-                                VerticalAlignment="Center"
-                                ToolTip="Remove the selected profile's picture (falls back to the placeholder)"
-                                IsEnabled="{Binding HasSelectedProfile}"
-                                Click="OnClearThumbnailClicked" />
-
-                        <!-- T-147: backup / restore. Profiles already survive an uninstall (the installer
-                             deletes nothing under the user profile, asserted by InstallerLeavesUserDataTests),
-                             but "survives IF you reinstall on the same machine" is not the same promise as
-                             "you can get them back" - a new PC, a wiped disk, or a profile you want to share
-                             all need a file. Near the end of the row because they are the rarest actions;
-                             plain segment styling because neither is destructive on its own (the restore's
-                             overwrite decision is gated separately). -->
-                        <Button Style="{StaticResource ProfileSegmentButton}"
-                                Content="⭳ Back up…"
-                                Margin="8,0,8,6"
-                                VerticalAlignment="Center"
-                                ToolTip="Save every profile, pictures included, to one file you can keep or move to another PC"
-                                Command="{Binding ExportProfilesCommand}" />
-
-                        <Button Style="{StaticResource ProfileSegmentButton}"
-                                Content="⭱ Restore…"
-                                Margin="0,0,8,6"
-                                VerticalAlignment="Center"
-                                ToolTip="Add profiles from a backup file. Profiles you already have are kept unless you say otherwise."
-                                Command="{Binding ImportProfilesCommand}" />
-
-                        <!-- MUTED: Delete — muted glyph, danger-on-hover. LAST in flow order: see the row
-                             comment above. Inside a WrapPanel this is the only expressible form of "not
-                             next to the button people press repeatedly". -->
-                        <Button Style="{StaticResource DangerButton}"
-                                Content="✕"
-                                Margin="16,0,0,6"
-                                VerticalAlignment="Center"
-                                ToolTip="Delete the selected profile"
-                                Command="{Binding DeleteProfileCommand}"
-                                Visibility="{Binding HasProfiles, Converter={StaticResource BoolToVisibility}}" />
-                    </WrapPanel>
-
-                    <!-- Themed inline name input (Popup anchored under the Save button) -->
-                    <!-- T-138 (second attempt). The first fix released mouse capture on close and did NOT
-                         solve it, so the mechanism is removed rather than cleaned up after:
-
-                         StaysOpen="False"      made WPF TAKE mouse capture so it could detect a click
-                                                outside. StaysOpen="True" never takes capture at all, so
-                                                there is nothing left to dangle. Dismissal is fully ours:
-                                                Save, Cancel and Escape all call CloseSaveProfilePopup().
-                         AllowsTransparency +   together these make the popup a LAYERED window with a
-                         PopupAnimation="Fade"  fade-out. A layered window whose animation does not finish
-                                                can sit invisibly over the app swallowing clicks - the same
-                                                symptom, by a different route. Neither is load-bearing for
-                                                a small name box, so both are gone.
-
-                         Trade-off accepted: clicking outside no longer dismisses. For a box you are typing
-                         a name into, not dismissing on a stray click is arguably the better behaviour. -->
-                    <Popup x:Name="SaveProfilePopup"
-                           PlacementTarget="{Binding ElementName=SaveProfileButton}"
-                           Placement="Bottom"
-                           StaysOpen="True">
-                        <Border Margin="0,4,0,0"
-                                Padding="10"
-                                Background="{StaticResource SurfaceBrush}"
-                                BorderBrush="{StaticResource BorderStrongBrush}"
-                                BorderThickness="1"
-                                CornerRadius="{StaticResource RadiusMd}">
-                            <StackPanel Width="240">
-                                <TextBlock Text="Name this cut profile"
-                                           Foreground="{StaticResource TextSecondaryBrush}"
-                                           FontSize="{StaticResource FontSizeSmall}" />
-                                <TextBox x:Name="ProfileNameBox"
-                                         Margin="0,6,0,0"
-                                         MaxLength="60"
-                                         KeyDown="OnProfileNameKeyDown" />
-
-                                <!-- ===== Thumbnail preview + manage (T-107) ===== -->
-                                <!-- T-139: the thumbnail controls used to live HERE, and they were bound to
-                                     SelectedProfile - which, while a NEW profile is being named, is still the
-                                     PREVIOUSLY selected profile. "Clear" therefore wiped a different
-                                     profile's picture, silently and unrecoverably. The picture is optional
-                                     and set automatically; editing it belongs in the profile bar, where it
-                                     acts on the profile actually selected. -->
-                                <TextBlock Text="The picture is taken from the intro-end frame automatically. You can change or remove it any time from the profile bar."
-                                           Margin="0,10,0,0"
-                                           TextWrapping="Wrap"
-                                           FontSize="{StaticResource FontSizeSmall}"
-                                           Foreground="{StaticResource TextMutedBrush}" />
-
-                                <StackPanel Orientation="Horizontal"
-                                            HorizontalAlignment="Right"
-                                            Margin="0,8,0,0">
-                                    <Button Content="Cancel"
-                                            Padding="10,4"
-                                            Click="OnCancelSaveProfileClicked" />
-                                    <Button Style="{StaticResource AccentButton}"
-                                            Content="Save"
-                                            Margin="6,0,0,0"
-                                            Padding="12,4"
-                                            Click="OnConfirmSaveProfileClicked" />
+                             ORDER IS THE MECHANISM, not taste. Inside a WrapPanel adjacency is decided by flow
+                             order - HorizontalAlignment is inert (the T-146 trap) and a Grid column is not
+                             available. So:
+                               * Save is FIRST because it is the only ungated control: its position must not
+                                 move when HasProfiles flips.
+                               * Delete is LAST, after even the rare backup pair, so the destructive control is
+                                 never adjacent to the one people press repeatedly (I119/I147).
+                             The row itself carries NO Visibility gate - gating stays per-control (I110), or the
+                             whole row collapses and G-044 happens again. -->
+                        <WrapPanel x:Name="ProfileActions" Margin="0,8,0,0">
+                            <!-- PRIMARY: Save current row's cut as a named profile — accent
+                                 (the create action), vector glyph in the app's icon style
+                                 (matches Split's HeroButton add-cut). Themed inline popup,
+                                 not a raw dialog. -->
+                            <Button x:Name="SaveProfileButton"
+                                    Style="{StaticResource AccentButton}"
+                                    Margin="0,0,8,6"
+                                    Padding="12,5"
+                                    VerticalAlignment="Center"
+                                    ToolTip="Save the selected row's current intro/outro as a reusable named profile"
+                                    IsEnabled="{Binding CanSaveProfile}"
+                                    Click="OnSaveProfileClicked">
+                                <StackPanel Orientation="Horizontal">
+                                    <Path Data="M6,0.5 L6,11.5 M0.5,6 L11.5,6"
+                                          Stroke="{StaticResource AccentTextBrush}"
+                                          StrokeThickness="2"
+                                          StrokeStartLineCap="Round"
+                                          StrokeEndLineCap="Round"
+                                          Width="12" Height="12"
+                                          VerticalAlignment="Center"
+                                          Margin="0,0,7,0"
+                                          SnapsToDevicePixels="True"
+                                          UseLayoutRounding="True" />
+                                    <TextBlock Text="Save current as…"
+                                               VerticalAlignment="Center"
+                                               Foreground="{StaticResource AccentTextBrush}" />
                                 </StackPanel>
-                            </StackPanel>
-                        </Border>
-                    </Popup>
+                            </Button>
+
+                            <!-- Empty state: unobtrusive hint next to the always-present Save button -->
+                            <TextBlock Text="Save a cut profile"
+                                       Margin="2,0,8,6"
+                                       VerticalAlignment="Center"
+                                       FontSize="{StaticResource FontSizeSmall}"
+                                       Foreground="{StaticResource TextMutedBrush}"
+                                       Visibility="{Binding HasProfiles, Converter={StaticResource BoolToCollapsed}}" />
+
+                            <!-- SECONDARY: Apply as a paired split-control — one bordered
+                                 Surface2 container, two flat segments split by a 1px rule. -->
+                            <Border Margin="0,0,8,6"
+                                    VerticalAlignment="Center"
+                                    Background="{StaticResource Surface2Brush}"
+                                    BorderBrush="{StaticResource BorderBrush}"
+                                    BorderThickness="1"
+                                    CornerRadius="{StaticResource RadiusSm}"
+                                    SnapsToDevicePixels="True"
+                                    Visibility="{Binding HasProfiles, Converter={StaticResource BoolToVisibility}}">
+                                <StackPanel Orientation="Horizontal">
+                                    <Button Style="{StaticResource ProfileSegmentButton}"
+                                            Content="⧉ Apply to selected"
+                                            ToolTip="Apply the chosen profile to the selected row (re-snapped + re-validated)"
+                                            Command="{Binding ApplyProfileToSelectedCommand}" />
+                                    <Rectangle Width="1" Fill="{StaticResource BorderBrush}" />
+                                    <!-- Primary apply action — SemiBold marks "all" as the emphasised choice
+                                         of the pair; relabelled from the terse "all" so it reads unambiguously
+                                         as "apply to all" (T-116). -->
+                                    <Button Style="{StaticResource ProfileSegmentButton}"
+                                            Content="⧉ Apply to all"
+                                            FontWeight="SemiBold"
+                                            ToolTip="Apply the chosen profile to every checked row (outro measured from the end so uneven lengths align)"
+                                            Command="{Binding ApplyProfileToAllCommand}" />
+                                </StackPanel>
+                            </Border>
+
+                            <!-- T-129: change the selected profile's picture from the ALWAYS-VISIBLE profile
+                                 bar. The upload/clear pair also lives inside the "Save current as…" popup, but
+                                 that popup only opens when saving a NEW profile (and is itself gated on
+                                 CanSaveProfile), so for a user who just wants to re-picture an existing profile
+                                 the gesture was effectively unreachable — the likeliest reason it read as
+                                 missing. Reuses the same handler as the popup's button. -->
+                            <!-- T-135: capture the frame on screen as this profile's picture. Sits beside the
+                                 file-picker upload because they do the same job from different sources; the
+                                 disabled reason is surfaced in the tooltip rather than leaving it inert. -->
+                            <Button Style="{StaticResource ProfileSegmentButton}"
+                                    Content="📷 Use current frame"
+                                    Margin="0,0,8,6"
+                                    VerticalAlignment="Center"
+                                    Command="{Binding SnapshotProfileThumbnailCommand}"
+                                    ToolTip="{Binding SnapshotUnavailableReason, TargetNullValue='Make the frame showing in the preview this profile''s thumbnail'}" />
+
+                            <Button Style="{StaticResource ProfileSegmentButton}"
+                                    Content="🖼 Thumbnail…"
+                                    Margin="0,0,8,6"
+                                    VerticalAlignment="Center"
+                                    ToolTip="Choose a picture for the selected profile's thumbnail. Save a profile first if none is selected."
+                                    IsEnabled="{Binding HasSelectedProfile}"
+                                    Click="OnUploadThumbnailClicked" />
+
+                            <!-- T-139: removal moved here with the rest of the thumbnail editing. It used to
+                                 live in the save popup, where it acted on the PREVIOUSLY selected profile. -->
+                            <Button Style="{StaticResource ProfileSegmentButton}"
+                                    Content="✕ Picture"
+                                    Margin="0,0,8,6"
+                                    VerticalAlignment="Center"
+                                    ToolTip="Remove the selected profile's picture (falls back to the placeholder)"
+                                    IsEnabled="{Binding HasSelectedProfile}"
+                                    Click="OnClearThumbnailClicked" />
+
+                            <!-- T-147: backup / restore. Profiles already survive an uninstall (the installer
+                                 deletes nothing under the user profile, asserted by InstallerLeavesUserDataTests),
+                                 but "survives IF you reinstall on the same machine" is not the same promise as
+                                 "you can get them back" - a new PC, a wiped disk, or a profile you want to share
+                                 all need a file. Near the end of the row because they are the rarest actions;
+                                 plain segment styling because neither is destructive on its own (the restore's
+                                 overwrite decision is gated separately). -->
+                            <Button Style="{StaticResource ProfileSegmentButton}"
+                                    Content="⭳ Back up…"
+                                    Margin="8,0,8,6"
+                                    VerticalAlignment="Center"
+                                    ToolTip="Save every profile, pictures included, to one file you can keep or move to another PC"
+                                    Command="{Binding ExportProfilesCommand}" />
+
+                            <Button Style="{StaticResource ProfileSegmentButton}"
+                                    Content="⭱ Restore…"
+                                    Margin="0,0,8,6"
+                                    VerticalAlignment="Center"
+                                    ToolTip="Add profiles from a backup file. Profiles you already have are kept unless you say otherwise."
+                                    Command="{Binding ImportProfilesCommand}" />
+
+                            <!-- MUTED: Delete — muted glyph, danger-on-hover. LAST in flow order: see the row
+                                 comment above. Inside a WrapPanel this is the only expressible form of "not
+                                 next to the button people press repeatedly". -->
+                            <Button Style="{StaticResource DangerButton}"
+                                    Content="✕"
+                                    Margin="16,0,0,6"
+                                    VerticalAlignment="Center"
+                                    ToolTip="Delete the selected profile"
+                                    Command="{Binding DeleteProfileCommand}"
+                                    Visibility="{Binding HasProfiles, Converter={StaticResource BoolToVisibility}}" />
+                        </WrapPanel>
+
+                        <!-- Themed inline name input (Popup anchored under the Save button) -->
+                        <!-- T-138 (second attempt). The first fix released mouse capture on close and did NOT
+                             solve it, so the mechanism is removed rather than cleaned up after:
+
+                             StaysOpen="False"      made WPF TAKE mouse capture so it could detect a click
+                                                    outside. StaysOpen="True" never takes capture at all, so
+                                                    there is nothing left to dangle. Dismissal is fully ours:
+                                                    Save, Cancel and Escape all call CloseSaveProfilePopup().
+                             AllowsTransparency +   together these make the popup a LAYERED window with a
+                             PopupAnimation="Fade"  fade-out. A layered window whose animation does not finish
+                                                    can sit invisibly over the app swallowing clicks - the same
+                                                    symptom, by a different route. Neither is load-bearing for
+                                                    a small name box, so both are gone.
+
+                             Trade-off accepted: clicking outside no longer dismisses. For a box you are typing
+                             a name into, not dismissing on a stray click is arguably the better behaviour. -->
+                        <Popup x:Name="SaveProfilePopup"
+                               PlacementTarget="{Binding ElementName=SaveProfileButton}"
+                               Placement="Bottom"
+                               StaysOpen="True">
+                            <Border Margin="0,4,0,0"
+                                    Padding="10"
+                                    Background="{StaticResource SurfaceBrush}"
+                                    BorderBrush="{StaticResource BorderStrongBrush}"
+                                    BorderThickness="1"
+                                    CornerRadius="{StaticResource RadiusMd}">
+                                <StackPanel Width="240">
+                                    <TextBlock Text="Name this cut profile"
+                                               Foreground="{StaticResource TextSecondaryBrush}"
+                                               FontSize="{StaticResource FontSizeSmall}" />
+                                    <TextBox x:Name="ProfileNameBox"
+                                             Margin="0,6,0,0"
+                                             MaxLength="60"
+                                             KeyDown="OnProfileNameKeyDown" />
+
+                                    <!-- ===== Thumbnail preview + manage (T-107) ===== -->
+                                    <!-- T-139: the thumbnail controls used to live HERE, and they were bound to
+                                         SelectedProfile - which, while a NEW profile is being named, is still the
+                                         PREVIOUSLY selected profile. "Clear" therefore wiped a different
+                                         profile's picture, silently and unrecoverably. The picture is optional
+                                         and set automatically; editing it belongs in the profile bar, where it
+                                         acts on the profile actually selected. -->
+                                    <TextBlock Text="The picture is taken from the intro-end frame automatically. You can change or remove it any time from the profile bar."
+                                               Margin="0,10,0,0"
+                                               TextWrapping="Wrap"
+                                               FontSize="{StaticResource FontSizeSmall}"
+                                               Foreground="{StaticResource TextMutedBrush}" />
+
+                                    <StackPanel Orientation="Horizontal"
+                                                HorizontalAlignment="Right"
+                                                Margin="0,8,0,0">
+                                        <Button Content="Cancel"
+                                                Padding="10,4"
+                                                Click="OnCancelSaveProfileClicked" />
+                                        <Button Style="{StaticResource AccentButton}"
+                                                Content="Save"
+                                                Margin="6,0,0,0"
+                                                Padding="12,4"
+                                                Click="OnConfirmSaveProfileClicked" />
+                                    </StackPanel>
+                                </StackPanel>
+                            </Border>
+                        </Popup>
+                    </StackPanel>
                 </StackPanel>
             </Border>
 
@@ -694,7 +790,8 @@
             <StackPanel Grid.Row="2">
 
                 <!-- ===== Apply report note — shared surface for apply-to-all (T-097) + profile apply (T-103) ===== -->
-                <Border Margin="0,8,0,0"
+                <Border x:Name="ApplyReportNote"
+                        Margin="0,8,0,0"
                         Padding="8,4"
                         Background="{StaticResource Surface2Brush}"
                         BorderBrush="{StaticResource BorderStrongBrush}"

@@ -1104,6 +1104,35 @@ public sealed class BulkCutViewModel : ObservableObject
         }
     }
 
+    /// <summary>
+    /// T-252 — whether the Profiles card is open or folded to its title line. Remembered across launches.
+    /// Absent = open, so a first launch after an upgrade does not hide a card the user knows is there.
+    ///
+    /// <para>The getter reads the setting, so constructing a view-model writes nothing and a key that is absent
+    /// stays absent until the user folds. Only the user's toggle sets this: no profile, selection, run or apply
+    /// state touches it. View state only, so it touches no command gate and a fold mid-run is harmless.</para>
+    /// </summary>
+    public bool ProfilesExpanded
+    {
+        get => _settings.BulkProfilesExpanded ?? true;
+        set
+        {
+            if (ProfilesExpanded == value)
+            {
+                return;
+            }
+
+            _settings.BulkProfilesExpanded = value;
+            OnPropertyChanged();
+        }
+    }
+
+    /// <summary>
+    /// T-252 — the muted summary the folded Profiles card shows beside its caption. A folded card never hides
+    /// that profiles exist (the G-044 / T-136 lesson: a control the user could not see read as a missing feature).
+    /// </summary>
+    public string ProfilesSummary => Profiles.Count == 0 ? "none saved" : $"{Profiles.Count} saved";
+
     /// <summary>The bin checkbox is only meaningful once auto-delete is on.</summary>
     public bool CanAutoEmptyRecycleBin => AutoDeleteOriginals;
 
@@ -2658,6 +2687,7 @@ public sealed class BulkCutViewModel : ObservableObject
         }
 
         OnPropertyChanged(nameof(HasProfiles));
+        OnPropertyChanged(nameof(ProfilesSummary));
         RaiseProfileCommandStates();
     }
 

@@ -114,6 +114,93 @@ public sealed class AppSettingsTests : IDisposable
         older.BulkAutoDeleteOriginals.Should().BeTrue("precondition: the file was read, only the new key is absent");
     }
 
+    /// <summary>
+    /// T-252 — whether the Bulk Cut Profiles card is folded round-trips under its own key, both ways, and
+    /// absent means open (null): an upgrade must not hide a card the user knows is there.
+    /// </summary>
+    [Trait("serves-spec", "SPEC-009")]
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void TheProfilesCardFold_RoundTripsUnderItsOwnKey(bool expanded)
+    {
+        var settings = new AppSettings(_file);
+        settings.BulkProfilesExpanded = expanded;
+
+        // No JsonPropertyName, like its T-156/T-171/T-186 siblings: the key is the property's own name.
+        File.ReadAllText(_file).Should().Contain($"\"BulkProfilesExpanded\": {(expanded ? "true" : "false")}", "it has a key of its own");
+        new AppSettings(_file).BulkProfilesExpanded.Should().Be(expanded);
+    }
+
+    [Trait("serves-spec", "SPEC-009")]
+    [Fact]
+    public void AFileWithoutTheFoldKey_LoadsNull_AndKeepsEverySiblingKey()
+    {
+        Directory.CreateDirectory(_dir);
+        File.WriteAllText(_file, "{ \"BulkAutoClearAfterRun\": true, \"lastInputDir\": \"D:\\\\videos\" }");
+
+        var settings = new AppSettings(_file);
+
+        settings.BulkProfilesExpanded.Should().BeNull("absent means open - null, never an invented false");
+        settings.BulkAutoClearAfterRun.Should().BeTrue("precondition: the file was read");
+        settings.LastInputDir.Should().Be(@"D:\videos", "every sibling key survives");
+    }
+
+    [Trait("serves-spec", "SPEC-009")]
+    [Fact]
+    public void ACorruptFile_LoadsTheFoldAsNull_SoTheCardOpens()
+    {
+        Directory.CreateDirectory(_dir);
+        File.WriteAllText(_file, "{ not json at all");
+
+        new AppSettings(_file).BulkProfilesExpanded.Should().BeNull("an unreadable file never hides the card");
+    }
+
+    [Trait("serves-spec", "SPEC-009")]
+    [Fact]
+    public void AssigningTheFoldItAlreadyHolds_WritesNothing()
+    {
+        var settings = new AppSettings(_file);
+
+        settings.BulkProfilesExpanded = null;   // the value it already holds
+        File.Exists(_file).Should().BeFalse("assigning the held value creates no file");
+
+        settings.BulkProfilesExpanded = false;
+        File.Exists(_file).Should().BeTrue("precondition: the first assignment was a change, so it wrote");
+
+        // Not a timestamp compare (two writes inside one clock tick look the same): remove the file, and a
+        // second assignment of the held value must not bring it back.
+        File.Delete(_file);
+        settings.BulkProfilesExpanded = false;
+        File.Exists(_file).Should().BeFalse("assigning the value it already holds does not write");
+
+        settings.BulkProfilesExpanded = true;
+        File.Exists(_file).Should().BeTrue("a real change still writes");
+    }
+
+    [Trait("serves-spec", "SPEC-009")]
+    [Fact]
+    public void AFoldThatCannotBeWritten_DoesNotThrow_AndIsKeptForTheSession()
+    {
+        // The store's parent is a file, so the write fails internally (the pattern of UnwritablePath_DoesNotThrow_KeepsValueInMemory).
+        var blocker = Path.Combine(Path.GetTempPath(), "vsj-settings-blocker-" + Guid.NewGuid().ToString("N"));
+        File.WriteAllText(blocker, "I am a file, not a directory");
+
+        try
+        {
+            var settings = new AppSettings(Path.Combine(blocker, "sub", "settings.json"));
+
+            Action act = () => settings.BulkProfilesExpanded = false;
+
+            act.Should().NotThrow("a failed write must never crash the click that folded the card");
+            settings.BulkProfilesExpanded.Should().BeFalse("the fold is kept for the session");
+        }
+        finally
+        {
+            try { File.Delete(blocker); } catch { /* best-effort */ }
+        }
+    }
+
     [Trait("serves-spec", "SPEC-009")]
     [Fact]
     public void ASettingsFileFromBeforeTheFeature_LeavesBothOff()

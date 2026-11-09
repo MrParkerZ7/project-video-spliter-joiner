@@ -439,6 +439,15 @@ internal sealed class FakeSettings : IAppSettings
     public bool? BulkAutoEmptyRecycleBin { get; set; }
     public bool? BulkAutoClearAfterRun { get; set; }
 
+    // T-252: the Profiles card's remembered fold counts its writes (the T-186 pattern below), so a test can prove
+    // that building the view-model, or setting the value it already holds, writes nothing.
+    private bool? _bulkProfilesExpanded;
+
+    public bool? BulkProfilesExpanded { get => _bulkProfilesExpanded; set { _bulkProfilesExpanded = value; ProfilesExpandedWrites++; } }
+
+    /// <summary>T-252 — how many times <see cref="BulkProfilesExpanded"/> was written.</summary>
+    public int ProfilesExpandedWrites { get; private set; }
+
     // T-186: the three remembered footer options count their writes, so a test can prove that building the view-model
     // (a restore) writes none of them back.
     private bool? _bulkOverwrite;

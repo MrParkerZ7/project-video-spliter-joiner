@@ -720,6 +720,410 @@ public sealed class BulkCutViewLayoutTests
             string.Join(Environment.NewLine, failures));
     }
 
+    // ---- T-252: the Profiles card folds to its title line ------------------------------------------------
+    //
+    // The harness lays out with no window, so IsVisible is false for EVERY element: these tests assert Visibility,
+    // never IsVisible. A fold goes through the real TwoWay binding (ProfilesToggle.IsChecked), then a fresh layout.
+    // Every open-state height is recorded BEFORE folding, because the children of a collapsed panel keep a stale
+    // ActualHeight.
+
+    private static (BulkCutView View, BulkCutViewModel Vm, FakeSettings Settings) BuildFoldRig(int count, bool? storedFold = null)
+    {
+        var settings = new FakeSettings { BulkProfilesExpanded = storedFold };
+        for (var i = 0; i < count; i++)
+        {
+            settings.SaveProfile(new VideoSplitJoiner.Core.Profiles.CutProfile(
+                $"Season {i + 1} opener", TimeSpan.FromSeconds(12), TimeSpan.FromSeconds(30)));
+        }
+
+        var vm = new BulkCutViewModel(
+            new BulkFakeProbe(), new ThrowingFakeSplitEngine(), new FakeThumbnailService(),
+            settings, new FakeBulkTrimEngine());
+        return (new BulkCutView { DataContext = vm }, vm, settings);
+    }
+
+    private static void SetFolded(BulkCutView view, bool folded, double w, double h)
+    {
+        Find<ToggleButton>(view, "ProfilesToggle")!.IsChecked = !folded;
+        LayOut(view, w, h);
+    }
+
+    private static double ChevronAngle(BulkCutView view)
+        => ((RotateTransform)Find<FrameworkElement>(view, "Chevron")!.RenderTransform).Angle;
+
+    [Trait("serves-spec", "SPEC-011")]
+    [Fact]
+    public void TheProfilesCardIsOpenByDefault_AndShowsTheOpenCaption()
+    {
+        var failures = new List<string>();
+
+        OnSta(() =>
+        {
+            foreach (var (w, h) in Sizes)
+            {
+                var (view, _, settings) = BuildFoldRig(3);
+                var writesBefore = settings.ProfilesExpandedWrites;   // the fake's own setup writes none, but measure rather than assume
+                LayOut(view, w, h);
+
+                var toggle = Find<ToggleButton>(view, "ProfilesToggle");
+                var body = Find<FrameworkElement>(view, "ProfilesBody");
+                var summary = Find<FrameworkElement>(view, "ProfilesSummaryText");
+                if (toggle is null || body is null || summary is null)
+                {
+                    failures.Add($"{w}x{h}: ProfilesToggle / ProfilesBody / ProfilesSummaryText not found - the card's shape changed");
+                    continue;
+                }
+
+                // Launching writes nothing back: a binding or Loaded change that stored `true` at launch would fail here.
+                if (settings.ProfilesExpandedWrites != writesBefore) failures.Add($"{w}x{h}: laying the view out wrote the fold setting {settings.ProfilesExpandedWrites - writesBefore} time(s)");
+                if (settings.BulkProfilesExpanded is not null) failures.Add($"{w}x{h}: an absent key became {settings.BulkProfilesExpanded}");
+
+                if (body.Visibility != Visibility.Visible) failures.Add($"{w}x{h}: open, but the body is {body.Visibility}");
+                if (summary.Visibility != Visibility.Collapsed) failures.Add($"{w}x{h}: open, but the summary is {summary.Visibility}");
+                if (ChevronAngle(view) != 0) failures.Add($"{w}x{h}: open, but the chevron is turned {ChevronAngle(view)}");
+                if (!Equals(toggle.ToolTip, "Hide profiles")) failures.Add($"{w}x{h}: open, but the tooltip is '{toggle.ToolTip}'");
+                if (toggle.IsChecked != true) failures.Add($"{w}x{h}: open, but the toggle is {toggle.IsChecked}");
+            }
+        });
+
+        failures.Should().BeEmpty("a settings file without the key opens the card:" + Environment.NewLine + string.Join(Environment.NewLine, failures));
+    }
+
+    [Trait("serves-spec", "SPEC-011")]
+    [Theory]
+    [InlineData(1)]
+    [InlineData(3)]
+    public void TheToggleDrivesTheViewModelAndTheSettings_BothWays(int count)
+    {
+        var failures = new List<string>();
+
+        OnSta(() =>
+        {
+            foreach (var (w, h) in Sizes)
+            {
+                var (view, vm, settings) = BuildFoldRig(count);
+                LayOut(view, w, h);
+                var body = Find<FrameworkElement>(view, "ProfilesBody")!;
+                var summary = Find<TextBlock>(view, "ProfilesSummaryText")!;
+
+                SetFolded(view, folded: true, w, h);
+                if (vm.ProfilesExpanded) failures.Add($"{w}x{h}: folded, but the view-model still says open");
+                if (settings.BulkProfilesExpanded != false) failures.Add($"{w}x{h}: folded, but the setting is {settings.BulkProfilesExpanded?.ToString() ?? "null"}");
+                if (body.Visibility != Visibility.Collapsed) failures.Add($"{w}x{h}: folded, but the body is {body.Visibility}");
+                if (summary.Text != $"{count} saved") failures.Add($"{w}x{h}: folded, the summary reads '{summary.Text}'");
+
+                SetFolded(view, folded: false, w, h);
+                if (!vm.ProfilesExpanded) failures.Add($"{w}x{h}: reopened, but the view-model still says folded");
+                if (settings.BulkProfilesExpanded != true) failures.Add($"{w}x{h}: reopened, but the setting is {settings.BulkProfilesExpanded?.ToString() ?? "null"}");
+                if (body.Visibility != Visibility.Visible) failures.Add($"{w}x{h}: reopened, but the body is {body.Visibility}");
+                if (summary.Visibility != Visibility.Collapsed) failures.Add($"{w}x{h}: reopened, but the summary is {summary.Visibility}");
+                if (ChevronAngle(view) != 0) failures.Add($"{w}x{h}: reopened, but the chevron is turned {ChevronAngle(view)}");
+                if (!Equals(Find<ToggleButton>(view, "ProfilesToggle")!.ToolTip, "Hide profiles")) failures.Add($"{w}x{h}: reopened, but the tooltip is not 'Hide profiles'");
+            }
+        });
+
+        failures.Should().BeEmpty("the toggle is bound TwoWay to the view-model, which writes the setting:" + Environment.NewLine + string.Join(Environment.NewLine, failures));
+    }
+
+    /// <summary>
+    /// The "remembered" half, through the real view: a view built over a settings object that already holds <c>false</c> comes up
+    /// FOLDED, and building and laying it out writes nothing back.
+    /// </summary>
+    [Trait("serves-spec", "SPEC-011")]
+    [Theory]
+    [InlineData(0)]
+    [InlineData(3)]
+    public void ALaunchOverAFoldedSetting_ComesUpFolded_AndWritesNothing(int count)
+    {
+        var failures = new List<string>();
+        var expected = count == 0 ? "none saved" : $"{count} saved";
+
+        OnSta(() =>
+        {
+            foreach (var (w, h) in Sizes)
+            {
+                var (view, vm, settings) = BuildFoldRig(count, storedFold: false);
+                var writesBefore = settings.ProfilesExpandedWrites;
+                LayOut(view, w, h);
+
+                var toggle = Find<ToggleButton>(view, "ProfilesToggle")!;
+                var body = Find<FrameworkElement>(view, "ProfilesBody")!;
+                var summary = Find<TextBlock>(view, "ProfilesSummaryText")!;
+
+                if (body.Visibility != Visibility.Collapsed) failures.Add($"{w}x{h}: stored folded, but the card launched with its body {body.Visibility}");
+                if (summary.Visibility != Visibility.Visible || summary.Text != expected) failures.Add($"{w}x{h}: stored folded, the summary is {summary.Visibility} and reads '{summary.Text}'");
+                if (ChevronAngle(view) != -90) failures.Add($"{w}x{h}: stored folded, the chevron is turned {ChevronAngle(view)}");
+                if (!Equals(toggle.ToolTip, "Show profiles")) failures.Add($"{w}x{h}: stored folded, the tooltip is '{toggle.ToolTip}'");
+                if (vm.ProfilesExpanded) failures.Add($"{w}x{h}: stored folded, the view-model says open");
+                if (settings.ProfilesExpandedWrites != writesBefore) failures.Add($"{w}x{h}: launching folded wrote the setting {settings.ProfilesExpandedWrites - writesBefore} time(s)");
+                if (settings.BulkProfilesExpanded != false) failures.Add($"{w}x{h}: launching folded left the setting at {settings.BulkProfilesExpanded?.ToString() ?? "null"}");
+            }
+        });
+
+        failures.Should().BeEmpty("a remembered fold is shown at launch, and showing it is not a write:" + Environment.NewLine + string.Join(Environment.NewLine, failures));
+    }
+
+    [Trait("serves-spec", "SPEC-011")]
+    [Fact]
+    public void TheSelectedProfile_SurvivesAFoldInTheView()
+    {
+        var failures = new List<string>();
+
+        OnSta(() =>
+        {
+            foreach (var (w, h) in Sizes)
+            {
+                var (view, vm, _) = BuildFoldRig(3);
+                LayOut(view, w, h);
+                var bar = Find<ListBox>(view, "ProfileBar")!;
+                bar.SelectedItem = vm.Profiles[1];
+                var second = vm.Profiles[1];
+                if (!ReferenceEquals(vm.SelectedProfile, second))
+                {
+                    failures.Add($"{w}x{h}: precondition - the bar did not drive the selection");
+                    continue;
+                }
+
+                SetFolded(view, folded: true, w, h);
+                SetFolded(view, folded: false, w, h);
+
+                if (!ReferenceEquals(bar.SelectedItem, second)) failures.Add($"{w}x{h}: the bar lost its selection across a fold");
+                if (!ReferenceEquals(vm.SelectedProfile, second)) failures.Add($"{w}x{h}: the view-model lost its selection across a fold");
+            }
+        });
+
+        failures.Should().BeEmpty(
+            "ProfileBar.SelectedItem is bound TwoWay, so hiding and re-showing the list is where a selection could be lost:"
+            + Environment.NewLine + string.Join(Environment.NewLine, failures));
+    }
+
+    [Trait("serves-spec", "SPEC-011")]
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(3)]
+    public void AFoldedCard_HidesTheBody_AndKeepsTheTitleLineWithItsCount(int count)
+    {
+        var failures = new List<string>();
+        var expected = count == 0 ? "none saved" : $"{count} saved";
+
+        OnSta(() =>
+        {
+            foreach (var (w, h) in Sizes)
+            {
+                var (view, _, _) = BuildFoldRig(count);
+                LayOut(view, w, h);
+                SetFolded(view, folded: true, w, h);
+
+                var toggle = Find<ToggleButton>(view, "ProfilesToggle")!;
+                var body = Find<FrameworkElement>(view, "ProfilesBody")!;
+                var summary = Find<TextBlock>(view, "ProfilesSummaryText")!;
+
+                if (body.Visibility != Visibility.Collapsed) failures.Add($"{w}x{h}: folded, but the body is {body.Visibility}");
+                if (toggle.Visibility != Visibility.Visible || toggle.ActualHeight <= 0) failures.Add($"{w}x{h}: folded, the caption toggle is gone ({toggle.Visibility}, {toggle.ActualHeight:0} high)");
+                if (summary.Visibility != Visibility.Visible || summary.ActualHeight <= 0) failures.Add($"{w}x{h}: folded, the summary is gone ({summary.Visibility}, {summary.ActualHeight:0} high)");
+                if (summary.Text != expected) failures.Add($"{w}x{h}: folded, the summary reads '{summary.Text}', not '{expected}'");
+                if (ChevronAngle(view) != -90) failures.Add($"{w}x{h}: folded, the chevron is turned {ChevronAngle(view)}, not -90");
+                if (!Equals(toggle.ToolTip, "Show profiles")) failures.Add($"{w}x{h}: folded, the tooltip is '{toggle.ToolTip}'");
+            }
+        });
+
+        failures.Should().BeEmpty("a folded card never hides that profiles exist:" + Environment.NewLine + string.Join(Environment.NewLine, failures));
+    }
+
+    [Trait("serves-spec", "SPEC-011")]
+    [Fact]
+    public void AFoldedCard_IsOneLine_AndGivesItsHeightBackToTheContent()
+    {
+        var failures = new List<string>();
+        var measured = new List<string>();
+
+        OnSta(() =>
+        {
+            foreach (var (w, h) in Sizes)
+            {
+                var (view, _, _) = BuildFoldRig(3);
+                LayOut(view, w, h);
+
+                var content = Find<FrameworkElement>(view, "BulkContentArea")!;
+                var bar = Find<FrameworkElement>(view, "ProfileBar")!;
+                var actions = Find<FrameworkElement>(view, "ProfileActions")!;
+                var card = CardBorderAround(bar) as Border;
+                if (card is null)
+                {
+                    failures.Add($"{w}x{h}: the card could not be located");
+                    continue;
+                }
+
+                // Everything open is recorded before the fold.
+                var contentOpen = content.ActualHeight;
+                var barOpen = bar.ActualHeight;
+                var actionsOpen = actions.ActualHeight;
+                var cardOpen = card.ActualHeight;
+
+                SetFolded(view, folded: true, w, h);
+
+                var line = Find<FrameworkElement>(view, "ProfilesCaptionLine")!;
+                var cardFolded = card.ActualHeight;
+                var contentFolded = content.ActualHeight;
+                measured.Add($"{w}x{h}: card {cardOpen:0.#} -> {cardFolded:0.#} (line {line.ActualHeight:0.#}); content {contentOpen:0.#} -> {contentFolded:0.#} (bar {barOpen:0.#}, actions {actionsOpen:0.#})");
+
+                // One line: the caption line + the card's padding (7 + 7) and border (1 + 1), and a pixel of layout rounding.
+                if (cardFolded > line.ActualHeight + 14 + 2 + 1)
+                {
+                    failures.Add($"{w}x{h}: the folded card is {cardFolded:0.#} high, more than its title line {line.ActualHeight:0.#} + 14 + 2 + 1");
+                }
+
+                // The card gave back at least what its body took (the body's 6 px gap and the action row's 8 px gap included).
+                var gaveBack = cardOpen - cardFolded;
+                if (gaveBack < barOpen + actionsOpen + 6 + 8 - 2)
+                {
+                    failures.Add($"{w}x{h}: the card shrank by only {gaveBack:0.#}, but its body was {barOpen + actionsOpen + 6 + 8:0.#} high");
+                }
+
+                // And the content area took it. The precondition is asserted, not skipped: the content row is '*' above its
+                // MinHeight floor, so it takes everything the header gives back - but sat ON the floor, an overflow would
+                // absorb the growth first and the arithmetic below would not hold.
+                if (contentOpen <= ContentFloor + 0.5)
+                {
+                    failures.Add($"{w}x{h}: precondition - the content area is {contentOpen:0.#}, on its {ContentFloor:0} floor, so this test cannot prove the space comes back");
+                }
+                else if (contentFolded - contentOpen < gaveBack - 2)
+                {
+                    failures.Add($"{w}x{h}: the content grew by {contentFolded - contentOpen:0.#}, not the {gaveBack:0.#} the card gave back");
+                }
+            }
+        });
+
+        failures.Should().BeEmpty(
+            "folding must hand its height to the preview and the list:" + Environment.NewLine +
+            string.Join(Environment.NewLine, failures) + Environment.NewLine + string.Join(Environment.NewLine, measured));
+        measured.Should().NotBeEmpty();
+    }
+
+    [Trait("serves-spec", "SPEC-011")]
+    [Fact]
+    public void With40Profiles_FoldingGivesBackAtLeastTheChipListsCap()
+    {
+        var failures = new List<string>();
+        var measured = new List<string>();
+
+        OnSta(() =>
+        {
+            foreach (var (w, h) in Sizes)
+            {
+                var (view, _, _) = BuildFoldRig(40);
+                LayOut(view, w, h);
+
+                var cap = (double)view.FindResource("ProfileBarMaxHeight");
+                var content = Find<FrameworkElement>(view, "BulkContentArea")!;
+                var card = (Border)CardBorderAround(Find<FrameworkElement>(view, "ProfileBar"))!;
+                var contentOpen = content.ActualHeight;
+                var cardOpen = card.ActualHeight;
+
+                SetFolded(view, folded: true, w, h);
+
+                var gaveBack = cardOpen - card.ActualHeight;
+                measured.Add($"{w}x{h}: card {cardOpen:0.#} -> {card.ActualHeight:0.#}; content {contentOpen:0.#} -> {content.ActualHeight:0.#} (cap {cap:0})");
+                if (gaveBack < cap - 2)
+                {
+                    failures.Add($"{w}x{h}: folding 40 profiles gave back {gaveBack:0.#}, less than the chip list's {cap:0} cap");
+                }
+            }
+        });
+
+        failures.Should().BeEmpty(
+            "the card's height is what a full list costs the header:" + Environment.NewLine +
+            string.Join(Environment.NewLine, failures) + Environment.NewLine + string.Join(Environment.NewLine, measured));
+    }
+
+    [Trait("serves-spec", "SPEC-011")]
+    [Fact]
+    public void TheFoldWrapperIsAPanelNotABorder_SoTheCardLookupStillFindsTheCard()
+    {
+        var failures = new List<string>();
+
+        OnSta(() =>
+        {
+            foreach (var (w, h) in Sizes)
+            {
+                var (view, _, _) = BuildFoldRig(1);
+                LayOut(view, w, h);
+
+                var body = Find<FrameworkElement>(view, "ProfilesBody");
+                if (body is not Panel)
+                {
+                    failures.Add($"{w}x{h}: ProfilesBody is a {body?.GetType().Name ?? "missing element"}, not a Panel - a Border would silently become 'the card'");
+                }
+
+                var card = CardBorderAround(Find<FrameworkElement>(view, "ProfileBar")) as Border;
+                if (card is null || VisualTreeHelper.GetParent(card) is not FrameworkElement host)
+                {
+                    failures.Add($"{w}x{h}: the card could not be located");
+                    continue;
+                }
+
+                if (ReferenceEquals(card, body))
+                {
+                    failures.Add($"{w}x{h}: the card lookup found the fold wrapper");
+                }
+
+                if (host.ActualWidth - card.ActualWidth > 2)
+                {
+                    failures.Add($"{w}x{h}: the card is {card.ActualWidth:0}px inside a {host.ActualWidth:0}px row");
+                }
+            }
+        });
+
+        failures.Should().BeEmpty("the T-168 width test measures the card, not a wrapper:" + Environment.NewLine + string.Join(Environment.NewLine, failures));
+    }
+
+    [Trait("serves-spec", "SPEC-011")]
+    [Fact]
+    public void TheApplyNoteIsOutsideTheFold_SoAFoldCannotHideIt()
+    {
+        var failures = new List<string>();
+
+        OnSta(() =>
+        {
+            foreach (var (w, h) in Sizes)
+            {
+                var (view, _, _) = BuildFoldRig(1);
+                LayOut(view, w, h);
+
+                var note = Find<FrameworkElement>(view, "ApplyReportNote");
+                var body = Find<FrameworkElement>(view, "ProfilesBody");
+                if (note is null || body is null)
+                {
+                    failures.Add($"{w}x{h}: ApplyReportNote / ProfilesBody not found");
+                    continue;
+                }
+
+                if (Descendants<FrameworkElement>(body).Contains(note))
+                {
+                    failures.Add($"{w}x{h}: the apply note sits inside the folding body - a fold would hide the report of what the user just did");
+                }
+            }
+        });
+
+        failures.Should().BeEmpty(string.Join(Environment.NewLine, failures));
+    }
+
+    [Trait("serves-spec", "SPEC-011")]
+    [Fact]
+    public void TheCaptionToggle_IsNamedForScreenReaders_AndKeepsItsKeyboardFocusVisual()
+    {
+        OnSta(() =>
+        {
+            var (view, _, _) = BuildFoldRig(1);
+            LayOut(view, 1280, 800);
+
+            var toggle = Find<ToggleButton>(view, "ProfilesToggle")!;
+            System.Windows.Automation.AutomationProperties.GetName(toggle).Should().Be("Profiles");
+            toggle.FocusVisualStyle.Should().NotBeNull("the default keyboard focus visual stays, so Tab + Space is visibly on the caption");
+        });
+    }
+
     /// <summary>
     /// Walks UP from the profile bar to the card <c>Border</c> that encloses it. The card has no
     /// <c>x:Name</c>, and giving it one purely for a test would be the test dictating the view's shape.

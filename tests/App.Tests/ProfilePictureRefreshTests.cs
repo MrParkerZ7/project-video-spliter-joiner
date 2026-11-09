@@ -107,6 +107,32 @@ public sealed class ProfilePictureRefreshTests : IDisposable
         rig.Vm.ProfilePictureRefreshKeptPath.Should().Be(kept, "Show old picture opens Explorer on the kept copy");
     }
 
+    /// <summary>
+    /// T-252 — a re-take that lands while the Profiles card is folded still re-selects the profile that was selected
+    /// (the refreshed instance, I117), and the fold is left as the user left it.
+    /// </summary>
+    [Trait("serves-spec", "SPEC-011")]
+    [Fact]
+    public async Task AReTakeThatLandsWhileTheCardIsFolded_KeepsTheSelection_AndTheFold()
+    {
+        var rig = Build(Profile(Series, intro: 11));
+        var row = await AddRowAsync(rig, PathA);
+        GivePicture(rig, Series, 64);
+        Select(rig, row, Series);
+        rig.Vm.ProfilesExpanded = false;
+
+        rig.Vm.ApplyProfileToSelected();
+        await rig.Vm.PendingPictureRefresh.WaitAsync(Bound);
+
+        var stored = Persisted(rig).ThumbnailPath!;
+        PixelWidth(stored).Should().Be(640, "precondition: the picture really was re-taken while the card was folded");
+        rig.Vm.SelectedProfile.Should().NotBeNull("the profile that was selected before is still selected");
+        rig.Vm.SelectedProfile!.Name.Should().Be(Series);
+        rig.Vm.SelectedProfile.ThumbnailPath.Should().Be(stored, "and it is the refreshed profile, carrying the new picture");
+        rig.Vm.Profiles.Should().Contain(rig.Vm.SelectedProfile, "the selection is the refreshed bar's profile, as with the card open");
+        rig.Vm.ProfilesExpanded.Should().BeFalse("a picture landing is not the user's click: the card stays folded");
+    }
+
     [Trait("serves-spec", "SPEC-007")]
     [Fact]
     public async Task ApplyToAll_TakesTheSelectedRow_WhenItIsATarget()

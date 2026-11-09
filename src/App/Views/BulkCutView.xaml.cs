@@ -419,6 +419,27 @@ public partial class BulkCutView : UserControl
 
     private void OnCancelSaveProfileClicked(object sender, RoutedEventArgs e) => CloseSaveProfilePopup();
 
+    /// <summary>
+    /// T-252 — the Profiles card was folded. The Save popup is <c>StaysOpen="True"</c> and anchored on a button
+    /// inside the body that just collapsed, so a popup left open would float with its anchor gone: close it
+    /// first, with Cancel semantics (nothing is saved, the typed name is discarded - the same result as the
+    /// Cancel button and Escape).
+    ///
+    /// <para>Acts only while the popup is open. A fold the binding applies at launch (settings already hold
+    /// false) therefore never moves focus. <see cref="CloseSaveProfilePopup"/> focuses the Save button, which
+    /// cannot take focus once collapsed, so focus goes to the caption toggle instead.</para>
+    /// </summary>
+    private void OnProfilesFolded(object sender, RoutedEventArgs e)
+    {
+        if (!SaveProfilePopup.IsOpen)
+        {
+            return;
+        }
+
+        CloseSaveProfilePopup();
+        ProfilesToggle.Focus();
+    }
+
     // ---- Profile thumbnail: upload / clear (T-107) ------------------------------------------
 
     /// <summary>

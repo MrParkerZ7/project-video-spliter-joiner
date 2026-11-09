@@ -127,6 +127,7 @@ public sealed class LastTabRestoreTests : IDisposable
         public bool? BulkAutoDeleteOriginals { get; set; }
         public bool? BulkAutoEmptyRecycleBin { get; set; }
         public bool? BulkAutoClearAfterRun { get; set; }
+        public bool? BulkProfilesExpanded { get; set; }
 
         public bool? BulkOverwrite { get; set; }
 
@@ -247,6 +248,14 @@ public sealed class LastTabRestoreTests : IDisposable
         (tracking.BulkOverwrite, tracking.BulkExactCut, tracking.BulkReplaceOriginals)
             .Should().Be(((bool?)true, (bool?)false, (bool?)true), "each reads back its own member");
         writes.Should().Be(3);
+
+        // T-252: the Profiles card's fold is routed to its own member too, and counts one write.
+        tracking.BulkProfilesExpanded = false;
+        inner.BulkProfilesExpanded.Should().BeFalse("the inner member took it");
+        tracking.BulkProfilesExpanded.Should().BeFalse("and it reads back its own member");
+        (inner.BulkAutoClearAfterRun, inner.BulkOverwrite, inner.BulkExactCut, inner.BulkReplaceOriginals)
+            .Should().Be(((bool?)null, (bool?)true, (bool?)false, (bool?)true), "no neighbouring member moved");
+        writes.Should().Be(4);
     }
 
     private sealed class WriteCountingSettings : IAppSettings
@@ -272,6 +281,7 @@ public sealed class LastTabRestoreTests : IDisposable
         public bool? BulkAutoDeleteOriginals { get => _inner.BulkAutoDeleteOriginals; set { _inner.BulkAutoDeleteOriginals = value; _onWrite(); } }
         public bool? BulkAutoEmptyRecycleBin { get => _inner.BulkAutoEmptyRecycleBin; set { _inner.BulkAutoEmptyRecycleBin = value; _onWrite(); } }
         public bool? BulkAutoClearAfterRun { get => _inner.BulkAutoClearAfterRun; set { _inner.BulkAutoClearAfterRun = value; _onWrite(); } }
+        public bool? BulkProfilesExpanded { get => _inner.BulkProfilesExpanded; set { _inner.BulkProfilesExpanded = value; _onWrite(); } }
 
         public bool? BulkOverwrite { get => _inner.BulkOverwrite; set { _inner.BulkOverwrite = value; _onWrite(); } }
 

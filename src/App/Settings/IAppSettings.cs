@@ -116,6 +116,15 @@ public interface IAppSettings
     bool? BulkAutoClearAfterRun { get; set; }
 
     /// <summary>
+    /// T-252 — whether the Bulk Cut <b>Profiles</b> card is open (<c>true</c>) or folded to its title line
+    /// (<c>false</c>), remembered across launches.
+    ///
+    /// <para>null/absent = <b>open</b> (shown) — a first launch after an upgrade must not hide a card the user
+    /// knows is there. Only the user's own toggle ever writes it; the app never folds or opens the card.</para>
+    /// </summary>
+    bool? BulkProfilesExpanded { get; set; }
+
+    /// <summary>
     /// T-186 — Bulk Cut's <b>Overwrite existing output</b>, remembered. Destructive — it writes over an existing
     /// <c>_trimmed</c> file in place, with no confirmation and no Recycle Bin — so null/absent = OFF, and while it is
     /// on (and Replace originals is off) a red note in the footer names it before Run.
