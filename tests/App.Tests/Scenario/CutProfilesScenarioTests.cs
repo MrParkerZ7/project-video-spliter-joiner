@@ -1,0 +1,621 @@
+using System;
+using System.IO;
+using System.Linq;
+using System.Text;
+using System.Text.Json;
+using System.Threading;
+using System.Threading.Tasks;
+using FluentAssertions;
+using VideoSplitJoiner.App.Io;
+using VideoSplitJoiner.App.Settings;
+using VideoSplitJoiner.App.ViewModels;
+using VideoSplitJoiner.Core.Profiles;
+using Xunit;
+
+namespace VideoSplitJoiner.App.Tests.Scenario;
+
+/// <summary>
+/// G-060 / T-259 — the cut-profile rules (SPEC-007) that nothing proved at the scenario layer, through the real
+/// <see cref="CutProfileApplier"/> over real <see cref="BulkItemViewModel"/> rows, a real <see cref="AppSettings"/> over
+/// a real temp file, real <see cref="ProfileThumbnailStore"/> roots, <see cref="ProfileBackup"/> and the real
+/// <see cref="BulkCutViewModel"/> profile gestures. Only the media probe, the frame grab and the engines are faked,
+/// with the doubles the existing tests already use (<see cref="BulkFakeProbe"/>, <see cref="FakeThumbnailService"/>,
+/// <see cref="FakeBulkTrimEngine"/>, <see cref="ThrowingFakeSplitEngine"/>).
+///
+/// <para>One test per case line of the ticket; each carries <c>[Trait("case", id)]</c> and
+/// <c>[Trait("serves-spec", "SPEC-007")]</c>, and its method name starts with the case id (<c>-</c> as <c>_</c>).
+/// Nothing reads a clock: a write is detected by deleting the settings file and checking it is not recreated, never by
+/// a timestamp or a sleep. The one property case draws from <c>new Random(20261110)</c>.</para>
+///
+/// <para>Every <see cref="AppSettings"/> and every <see cref="ProfileThumbnailStore"/> gets an explicit path under one
+/// fresh <c>vsj-sc-profiles-&lt;guid&gt;</c> folder, deleted in <see cref="Dispose"/>: the user's settings file and
+/// picture folder are never touched. A store root that can never be created is an existing FILE at the root path.</para>
+/// </summary>
+public sealed class CutProfilesScenarioTests : IDisposable
+{
+    private readonly string _dir = Path.Combine(Path.GetTempPath(), "vsj-sc-profiles-" + Guid.NewGuid().ToString("N"));
+    private readonly BulkFakeProbe _probe = new();
+    private readonly SemaphoreSlim _gate = new(3, 3);
+
+    // Park the per-row thumbnail grab in its debounce window forever, so a background row grab can never reach the
+    // fake thumbnail service (the profile cases are about the PROFILE picture and the cut times, never a row's frame).
+    private static readonly TaskCompletionSource ParkedForever = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    public CutProfilesScenarioTests() => Directory.CreateDirectory(_dir);
+
+    public void Dispose()
+    {
+        try { Directory.Delete(_dir, recursive: true); } catch { /* best-effort */ }
+    }
+
+    // ---- helpers ----------------------------------------------------------------------------------
+
+    private static TimeSpan Sec(double seconds) => TimeSpan.FromSeconds(seconds);
+
+    private static Task NeverSettles(TimeSpan delay, CancellationToken ct) => ParkedForever.Task.WaitAsync(ct);
+
+    private string SettingsFile(string name = "settings.json") => Path.Combine(_dir, name);
+
+    private string Source(string name, byte[] bytes)
+    {
+        var folder = Path.Combine(_dir, "src");
+        Directory.CreateDirectory(folder);
+        var path = Path.Combine(folder, name);
+        File.WriteAllBytes(path, bytes);
+        return path;
+    }
+
+    private static byte[] Ascii(string text) => Encoding.ASCII.GetBytes(text);
+
+    /// <summary>Waits (bounded) for any picture re-take the gesture started, so no background work outlives or races the assertions.</summary>
+    private static Task SettledAsync(BulkCutViewModel vm) => vm.PendingPictureRefresh.WaitAsync(TimeSpan.FromSeconds(10));
+
+    private static readonly byte[] PngSignature = { 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A };
+
+    /// <summary>A probed row whose keyframe scan has landed (keyframes every 2 s), as <c>CutProfileApplierTests.MakeRowAsync</c> builds one.</summary>
+    private async Task<BulkItemViewModel> ReadyRowAsync(string path, double durationSeconds)
+    {
+        _probe.SetUniform(path, Sec(durationSeconds), 2);
+        var row = new BulkItemViewModel(path, _probe, _gate) { Duration = Sec(durationSeconds) };
+        await row.StartKeyframeScanAsync();
+        row.KeyframesReady.Should().BeTrue("precondition: the row's keyframe scan has landed");
+        return row;
+    }
+
+    /// <summary>The Bulk Cut view model the profile-thumbnail tests build (<c>BulkCutProfileThumbnailTests.BuildWith</c>), over the given real settings.</summary>
+    private BulkCutViewModel NewVm(AppSettings settings, string? storeRoot = null) =>
+        new(
+            _probe,
+            new ThrowingFakeSplitEngine(),
+            new FakeThumbnailService(),
+            settings,
+            new FakeBulkTrimEngine(),
+            thumbnailStore: new ProfileThumbnailStore(storeRoot ?? Path.Combine(_dir, "store")),
+            thumbnailDelay: NeverSettles);
+
+    private async Task<BulkItemViewModel> AddRowAsync(
+        BulkCutViewModel vm, string path, double durationSeconds, double stepSeconds,
+        double? introSeconds = null, double? outroSeconds = null)
+    {
+        _probe.SetUniform(path, Sec(durationSeconds), stepSeconds);
+        await vm.AddFilesAsync(new[] { path });
+        var row = vm.Items.Single(i => i.Path == path);
+        await row.CurrentScanTask;
+        if (introSeconds is double intro)
+        {
+            row.IntroEnd.Requested = Sec(intro);
+        }
+
+        if (outroSeconds is double outro)
+        {
+            row.AddOutro(Sec(outro));
+        }
+
+        return row;
+    }
+
+    // ---- SPEC-007 I15: deleting what is not there changes nothing ---------------------------------
+
+    [Fact]
+    [Trait("case", "SC-cut-profiles-R15-F1")]
+    [Trait("serves-spec", "SPEC-007")]
+    public void SC_cut_profiles_R15_F1_DeleteOfAnUnknownName_ThrowsNothing_AndWritesNothing()
+    {
+        var path = SettingsFile();
+        var settings = new AppSettings(path);
+        settings.SaveProfile(new CutProfile("Keep", Sec(5), null));
+        File.Exists(path).Should().BeTrue("precondition: the save wrote the file, so its absence below can only mean no rewrite happened");
+        File.Delete(path); // a rewrite would bring it back
+
+        Action act = () => settings.DeleteProfile("does-not-exist");
+
+        act.Should().NotThrow();
+        File.Exists(path).Should().BeFalse("deleting a name nobody holds must not rewrite the file");
+        settings.CutProfiles.Select(p => p.Name).Should().Equal("Keep");
+    }
+
+    [Fact]
+    [Trait("case", "SC-cut-profiles-R15-F2")]
+    [Trait("serves-spec", "SPEC-007")]
+    public void SC_cut_profiles_R15_F2_DeleteOfABlankName_ThrowsNothing_AndWritesNothing()
+    {
+        var path = SettingsFile();
+        var settings = new AppSettings(path);
+        settings.SaveProfile(new CutProfile("Keep", Sec(5), null));
+        File.Exists(path).Should().BeTrue("precondition: the save wrote the file, so its absence below can only mean no rewrite happened");
+        File.Delete(path);
+
+        Action act = () =>
+        {
+            settings.DeleteProfile("   ");
+            settings.DeleteProfile(string.Empty);
+        };
+
+        act.Should().NotThrow();
+        File.Exists(path).Should().BeFalse("a blank name is a no-op: nothing is rewritten");
+        settings.CutProfiles.Select(p => p.Name).Should().Equal("Keep");
+    }
+
+    // ---- SPEC-007 I20 / I21: the intro and the outro are clamped into the file ---------------------
+
+    [Theory]
+    [InlineData(59, 59)]
+    [InlineData(60, 60)]
+    [InlineData(61, 60)]
+    [Trait("case", "SC-cut-profiles-R20-B1")]
+    [Trait("serves-spec", "SPEC-007")]
+    public async Task SC_cut_profiles_R20_B1_TheIntroIsClampedToTheDuration_AtOneSecondEitherSide(double introSeconds, double expectedSeconds)
+    {
+        var row = await ReadyRowAsync("C:/v/row.mp4", 60);
+        row.IntroEnd.Requested = Sec(4);
+
+        var report = CutProfileApplier.ApplyProfile(new CutProfile("P", Sec(introSeconds), null), new[] { row });
+
+        row.IntroEnd.Requested.Should().Be(Sec(expectedSeconds), "the intro is the profile's time from the start, never past the duration");
+        report.AppliedCount.Should().Be(1);
+    }
+
+    [Fact]
+    [Trait("case", "SC-cut-profiles-R20-B2")]
+    [Trait("serves-spec", "SPEC-007")]
+    public async Task SC_cut_profiles_R20_B2_AnIntroOfZero_IsAppliedAsZero()
+    {
+        var row = await ReadyRowAsync("C:/v/row.mp4", 60);
+        row.IntroEnd.Requested = Sec(4);
+        row.IntroEnd.Requested.Should().Be(Sec(4), "precondition: the row starts away from zero, so the apply has to move it");
+
+        var report = CutProfileApplier.ApplyProfile(new CutProfile("P", TimeSpan.Zero, null), new[] { row });
+
+        row.IntroEnd.Requested.Should().Be(TimeSpan.Zero);
+        report.AppliedCount.Should().Be(1);
+    }
+
+    [Fact]
+    [Trait("case", "SC-cut-profiles-R21-S1")]
+    [Trait("serves-spec", "SPEC-007")]
+    public async Task SC_cut_profiles_R21_S1_ATailMovesARowsExistingOutro_ToTheDurationMinusTheTail()
+    {
+        var row = await ReadyRowAsync("C:/v/row.mp4", 100);
+        row.IntroEnd.Requested = Sec(4);
+        row.AddOutro(Sec(80));
+        row.HasOutro.Should().BeTrue("precondition: the row already has an outro, which the apply must bring to the profile's");
+
+        var report = CutProfileApplier.ApplyProfile(new CutProfile("P", Sec(10), Sec(10)), new[] { row });
+
+        row.HasOutro.Should().BeTrue();
+        row.OutroStart!.Requested.Should().Be(Sec(90), "the outro is measured from the END: 100 s - a 10 s tail");
+        report.AppliedCount.Should().Be(1);
+        report.InvalidatedRows.Should().BeEmpty();
+    }
+
+    [Theory]
+    [InlineData(59, 1)]
+    [InlineData(60, 0)]
+    [InlineData(61, 0)]
+    [Trait("case", "SC-cut-profiles-R21-B1")]
+    [Trait("serves-spec", "SPEC-007")]
+    public async Task SC_cut_profiles_R21_B1_ATailAsLongAsTheFile_ClampsTheOutroAtZero(double tailSeconds, double expectedSeconds)
+    {
+        var row = await ReadyRowAsync("C:/v/row.mp4", 60);
+        row.HasOutro.Should().BeFalse("precondition: the row has no outro");
+
+        var report = CutProfileApplier.ApplyProfile(new CutProfile("P", TimeSpan.Zero, Sec(tailSeconds)), new[] { row });
+
+        row.HasOutro.Should().BeTrue("a profile with a tail gives the row an outro");
+        row.OutroStart!.Requested.Should().Be(Sec(expectedSeconds), "60 s - the tail, never below zero");
+        report.AppliedCount.Should().Be(1);
+    }
+
+    [Fact]
+    [Trait("case", "SC-cut-profiles-R21-B2")]
+    [Trait("serves-spec", "SPEC-007")]
+    public async Task SC_cut_profiles_R21_B2_AZeroTail_PutsTheOutroAtTheDuration()
+    {
+        var row = await ReadyRowAsync("C:/v/row.mp4", 60);
+        row.HasOutro.Should().BeFalse("precondition: the row has no outro");
+
+        CutProfileApplier.ApplyProfile(new CutProfile("P", TimeSpan.Zero, TimeSpan.Zero), new[] { row });
+
+        row.HasOutro.Should().BeTrue("a tail of zero is still a tail: the profile has an outro");
+        row.OutroStart!.Requested.Should().Be(Sec(60), "Duration - 0");
+    }
+
+    // ---- SPEC-007 I27: the report counts exactly what happened ------------------------------------
+
+    [Fact]
+    [Trait("case", "SC-cut-profiles-R27-S1")]
+    [Trait("serves-spec", "SPEC-007")]
+    public void SC_cut_profiles_R27_S1_NoTargets_GiveAnAllZeroReport()
+    {
+        var report = CutProfileApplier.ApplyProfile(new CutProfile("P", Sec(10), null), Array.Empty<BulkItemViewModel>());
+
+        report.AppliedCount.Should().Be(0);
+        report.InvalidatedRows.Should().BeEmpty();
+        report.InvalidStillScanningCount.Should().Be(0);
+        report.PendingSnapRows.Should().BeEmpty();
+        report.SkippedNotLoadedCount.Should().Be(0);
+    }
+
+    [Fact]
+    [Trait("case", "SC-cut-profiles-R27-D1")]
+    [Trait("serves-spec", "SPEC-007")]
+    public async Task SC_cut_profiles_R27_D1_EachTargetIsCountedUnderItsOwnHeading_InOneReport()
+    {
+        var ready100 = await ReadyRowAsync("C:/v/a.mp4", 100);
+        var ready40 = await ReadyRowAsync("C:/v/b.mp4", 40);
+        var notLoaded = new BulkItemViewModel("C:/v/n.mp4", _probe, _gate);
+
+        const string scanningPath = "C:/v/s.mp4";
+        _probe.SetUniform(scanningPath, Sec(100), 2);
+        _probe.GatedPaths.Add(scanningPath);
+        var scanning100 = new BulkItemViewModel(scanningPath, _probe, _gate) { Duration = Sec(100) };
+        var scan = scanning100.StartKeyframeScanAsync();
+
+        try
+        {
+            scanning100.KeyframesReady.Should().BeFalse("precondition: the row is probed but its keyframe scan is held open");
+
+            var report = CutProfileApplier.ApplyProfile(
+                new CutProfile("P", Sec(50), null), new[] { ready100, ready40, notLoaded, scanning100 });
+
+            report.AppliedCount.Should().Be(3, "the two ready rows and the scanning one were written to; the not-loaded one was not");
+            report.InvalidatedRows.Should().Equal(new[] { ready40 }, "50 s overshoots the 40 s file: it is invalid, and reported rather than dropped");
+            report.InvalidStillScanningCount.Should().Be(0, "the scanning row is only waiting: no snap-proof reason makes it invalid");
+            report.PendingSnapRows.Should().Equal(new[] { scanning100 }, "its scan decides what the cut becomes");
+            report.SkippedNotLoadedCount.Should().Be(1);
+            notLoaded.IntroEnd.Requested.Should().Be(TimeSpan.Zero, "a row with no duration is untouched");
+        }
+        finally
+        {
+            _probe.ReleaseScans();
+            await scan;
+        }
+    }
+
+    // ---- SPEC-007 I28: BuildProfileFromRow is the inverse of apply --------------------------------
+
+    [Fact]
+    [Trait("case", "SC-cut-profiles-R28-S1")]
+    [Trait("serves-spec", "SPEC-007")]
+    public async Task SC_cut_profiles_R28_S1_TheProfileCapturesTheRequestedIntro_NotTheSnappedOne()
+    {
+        var row = await ReadyRowAsync("C:/v/row.mp4", 100);
+        row.IntroEnd.Requested = Sec(11);
+        row.IntroEnd.Snapped.Should().NotBe(Sec(11), "precondition: 11 s is between keyframes, so the snapped time differs from the requested one");
+
+        var profile = CutProfileApplier.BuildProfileFromRow("Cap", row);
+
+        profile.IntroFromStart.Should().Be(Sec(11), "the profile keeps what the user asked for, not where it snapped");
+        profile.OutroFromEnd.Should().BeNull("a row with no outro captures no tail");
+    }
+
+    [Fact]
+    [Trait("case", "SC-cut-profiles-R28-B1")]
+    [Trait("serves-spec", "SPEC-007")]
+    public async Task SC_cut_profiles_R28_B1_AnOutroAtTheVeryEnd_CapturesAZeroTail()
+    {
+        var row = await ReadyRowAsync("C:/v/row.mp4", 100);
+        row.IntroEnd.Requested = Sec(10);
+        row.AddOutro(Sec(100));
+
+        var profile = CutProfileApplier.BuildProfileFromRow("Cap", row);
+
+        profile.OutroFromEnd.Should().Be(TimeSpan.Zero, "100 s - 100 s: a tail of zero, which is not the same as no tail");
+    }
+
+    [Fact]
+    [Trait("case", "SC-cut-profiles-R28-S2")]
+    [Trait("serves-spec", "SPEC-007")]
+    public async Task SC_cut_profiles_R28_S2_ApplyThenBuild_GivesBackTheSameProfile_OnFiftyDrawnCuts()
+    {
+        var rng = new Random(20261110);
+
+        for (var i = 0; i < 50; i++)
+        {
+            var duration = rng.Next(10, 3601);
+            var intro = rng.Next(0, duration + 1);
+            TimeSpan? tail = i % 2 == 0 ? Sec(rng.Next(0, duration - intro + 1)) : null;
+
+            var row = await ReadyRowAsync("C:/v/p" + i + ".mp4", duration);
+            var profile = new CutProfile("Prop", Sec(intro), tail);
+
+            CutProfileApplier.ApplyProfile(profile, new[] { row });
+
+            CutProfileApplier.BuildProfileFromRow("Prop", row).Should().Be(
+                profile, "draw {0}: duration {1} s, intro {2} s", i, duration, intro);
+        }
+    }
+
+    // ---- SPEC-007 I43 / I44 / I45: what the store keeps of a picture ------------------------------
+
+    [Theory]
+    [InlineData("f.JPEG", ".jpeg")]
+    [InlineData("f.BMP", ".bmp")]
+    [InlineData("f.GIF", ".gif")]
+    [InlineData("f.WEBP", ".webp")]
+    [InlineData("f.TIF", ".tif")]
+    [InlineData("f.TIFF", ".tiff")]
+    [Trait("case", "SC-cut-profiles-R43-S1")]
+    [Trait("serves-spec", "SPEC-007")]
+    public void SC_cut_profiles_R43_S1_ARecognizedExtension_IsKeptLowercased_AndTheBytesAreUntouched(string fileName, string expectedExtension)
+    {
+        var store = new ProfileThumbnailStore(Path.Combine(_dir, "root"));
+
+        var stored = store.Save("Ext", Source(fileName, Ascii("pic")));
+
+        Path.GetExtension(stored).Should().Be(expectedExtension);
+        File.ReadAllBytes(stored).Should().Equal(Ascii("pic"));
+    }
+
+    [Fact]
+    [Trait("case", "SC-cut-profiles-R44-S1")]
+    [Trait("serves-spec", "SPEC-007")]
+    public void SC_cut_profiles_R44_S1_ASourceWithNoExtension_IsStoredAsPng()
+    {
+        var store = new ProfileThumbnailStore(Path.Combine(_dir, "root"));
+
+        var stored = store.Save("NoExt", Source("capture", Ascii("pic")));
+
+        stored.Should().EndWith(".png");
+        File.ReadAllBytes(stored).Should().Equal(Ascii("pic"));
+    }
+
+    [Fact]
+    [Trait("case", "SC-cut-profiles-R45-S1")]
+    [Trait("serves-spec", "SPEC-007")]
+    public void SC_cut_profiles_R45_S1_ASaveUnderAnotherExtension_LeavesExactlyOneFileForTheProfile()
+    {
+        var store = new ProfileThumbnailStore(Path.Combine(_dir, "root"));
+        var first = store.Save("Series", Source("a.jpg", Ascii("first")));
+
+        var second = store.Save("series", Source("b.png", Ascii("second"))); // the same name in another casing
+
+        Directory.GetFiles(store.Root).Should().Equal(new[] { second }, "one thumbnail per profile survives a save, and it is the new one");
+        second.Should().EndWith(".png");
+        File.ReadAllBytes(second).Should().Equal(Ascii("second"));
+        File.Exists(first).Should().BeFalse("the prior picture under the other extension is displaced");
+    }
+
+    // ---- SPEC-007 I69: an upload that fails says so, with the copyable detail exactly as stated ----
+
+    [Fact]
+    [Trait("case", "SC-cut-profiles-R69-F1")]
+    [Trait("serves-spec", "SPEC-007")]
+    public void SC_cut_profiles_R69_F1_NoProfile_ReportsThePathAlone()
+    {
+        var vm = NewVm(new AppSettings(SettingsFile()));
+        var image = Source("cover.png", PngSignature.Concat(Ascii("img")).ToArray());
+
+        vm.UploadThumbnail(null, image).Should().BeFalse("there is no profile to hang the picture off");
+
+        var error = vm.Operation.Error;
+        error.Should().NotBeNull();
+        error!.Message.Should().Contain("No cut profile is selected");
+        error.Hint.Should().NotBeNullOrWhiteSpace();
+        error.RawTail.Should().Be(image, "the copyable detail is the chosen path and nothing else: no second line");
+    }
+
+    [Fact]
+    [Trait("case", "SC-cut-profiles-R69-F2")]
+    [Trait("serves-spec", "SPEC-007")]
+    public async Task SC_cut_profiles_R69_F2_NoImageChosen_ReportsAnEmptyDetail()
+    {
+        var vm = NewVm(new AppSettings(SettingsFile()));
+        vm.SelectedItem = await AddRowAsync(vm, "C:/v/ep01.mp4", 100, 2);
+        vm.SaveProfile("Series");
+        vm.SelectedProfile.Should().NotBeNull("precondition: the profile is saved and selected");
+
+        vm.UploadThumbnail(vm.SelectedProfile, "   ").Should().BeFalse("a blank pick is no image");
+
+        var error = vm.Operation.Error;
+        error.Should().NotBeNull();
+        error!.Message.Should().Contain("No image was chosen");
+        error.Hint.Should().NotBeNullOrWhiteSpace();
+        error.RawTail.Should().Be(string.Empty, "there is neither a path nor an exception message to copy");
+    }
+
+    [Fact]
+    [Trait("case", "SC-cut-profiles-R69-F3")]
+    [Trait("serves-spec", "SPEC-007")]
+    public void SC_cut_profiles_R69_F3_AProfileThatWasNeverSaved_ReportsThePathAlone()
+    {
+        var vm = NewVm(new AppSettings(SettingsFile()));
+        var image = Source("cover.png", PngSignature.Concat(Ascii("img")).ToArray());
+
+        vm.UploadThumbnail(new CutProfile("never-saved", Sec(1), null, null), image).Should().BeFalse();
+
+        var error = vm.Operation.Error;
+        error.Should().NotBeNull();
+        error!.Message.Should().Contain("never-saved").And.Contain("not a saved profile");
+        error.Hint.Should().NotBeNullOrWhiteSpace();
+        error.RawTail.Should().Be(image, "the copyable detail is the chosen path and nothing else: no second line");
+    }
+
+    // ---- SPEC-007 I81 / I86 / I87 / I91: the backup file ------------------------------------------
+
+    [Fact]
+    [Trait("case", "SC-cut-profiles-R81-S1")]
+    [Trait("serves-spec", "SPEC-007")]
+    public void SC_cut_profiles_R81_S1_ExportIsOneFile_WithThePictureInlineAndAVersion()
+    {
+        var picture = Source("p.jpg", Ascii("JPG"));
+        var backup = Path.Combine(_dir, "backup.json");
+
+        var counts = ProfileBackup.Export(
+            new[] { new CutProfile("WithPic", Sec(10), Sec(5), picture), new CutProfile("NoPic", Sec(3), null) }, backup);
+
+        counts.Should().Be((2, 1), "two profiles written, one of them carrying a picture");
+        Directory.GetFiles(_dir).Should().Equal(new[] { backup }, "the export is ONE self-contained file: the picture travels inside it");
+
+        using var doc = JsonDocument.Parse(File.ReadAllText(backup));
+        var root = doc.RootElement;
+        root.GetProperty("version").GetInt32().Should().Be(1);
+        var profiles = root.GetProperty("profiles");
+        profiles.GetArrayLength().Should().Be(2);
+        profiles[0].GetProperty("name").GetString().Should().Be("WithPic");
+        profiles[0].GetProperty("imageExtension").GetString().Should().Be(".jpg");
+        profiles[0].GetProperty("imageBase64").GetString().Should().Be(Convert.ToBase64String(Ascii("JPG")));
+        profiles[1].TryGetProperty("imageBase64", out _).Should().BeFalse("a profile with no picture carries no picture field");
+    }
+
+    [Fact]
+    [Trait("case", "SC-cut-profiles-R86-F1")]
+    [Trait("serves-spec", "SPEC-007")]
+    public void SC_cut_profiles_R86_F1_ARowWhoseOffsetOverflows_IsSkipped_NotTheWholeFile()
+    {
+        var backup = Path.Combine(_dir, "backup.json");
+        File.WriteAllText(backup, """{"version":1,"profiles":[{"name":"Huge","introSeconds":1e300},{"name":"Fine","introSeconds":5}]}""");
+
+        var plan = ProfileBackup.Plan(backup, Array.Empty<CutProfile>());
+
+        plan.Failed.Should().BeFalse("one bad row does not condemn the file");
+        plan.New.Select(p => p.Name).Should().Equal("Fine");
+        plan.Colliding.Should().BeEmpty();
+    }
+
+    [Fact]
+    [Trait("case", "SC-cut-profiles-R87-F1")]
+    [Trait("serves-spec", "SPEC-007")]
+    public void SC_cut_profiles_R87_F1_APictureThatCannotBeStored_LeavesTheProfileInPlaceWithNone()
+    {
+        var picture = Convert.ToBase64String(Ascii("PNG-BYTES"));
+        var backup = Path.Combine(_dir, "backup.json");
+        File.WriteAllText(backup, $$"""{"version":1,"profiles":[{"name":"Pic","introSeconds":10,"imageBase64":"{{picture}}","imageExtension":".png"}]}""");
+        var plan = ProfileBackup.Plan(backup, Array.Empty<CutProfile>());
+        plan.Images.Should().ContainKey("Pic", "precondition: the picture decoded at plan time, so only the store can fail it");
+
+        var blockedRoot = Path.Combine(_dir, "blocked-root");
+        File.WriteAllText(blockedRoot, "occupied"); // a file where the root folder must go: the store can never create it
+        var settings = new AppSettings(SettingsFile());
+
+        Func<(int Profiles, int Images)> apply = () =>
+            ProfileBackup.Apply(plan, settings, new ProfileThumbnailStore(blockedRoot), includeColliding: false);
+
+        var result = apply.Should().NotThrow().Which;
+
+        result.Should().Be((1, 0), "the profile was written; its picture was not");
+        var saved = settings.CutProfiles.Should().ContainSingle().Which;
+        saved.Name.Should().Be("Pic");
+        saved.ThumbnailPath.Should().BeNull("the profile stays, with no picture");
+    }
+
+    [Fact]
+    [Trait("case", "SC-cut-profiles-R91-S1")]
+    [Trait("serves-spec", "SPEC-007")]
+    public void SC_cut_profiles_R91_S1_ARestoredPicture_LandsInTheReceivingStore_ByteForByte()
+    {
+        var rootA = Path.Combine(_dir, "rootA");
+        var rootB = Path.Combine(_dir, "rootB");
+        var original = new ProfileThumbnailStore(rootA).Save("Anime OP", Source("op.png", Ascii("PIC")));
+        var backup = Path.Combine(_dir, "b.json");
+        ProfileBackup.Export(new[] { new CutProfile("Anime OP", Sec(90), Sec(30), original) }, backup);
+        var settingsB = new AppSettings(SettingsFile("settingsB.json"));
+
+        var result = ProfileBackup.Apply(
+            ProfileBackup.Plan(backup, Array.Empty<CutProfile>()), settingsB, new ProfileThumbnailStore(rootB), includeColliding: false);
+
+        result.Should().Be((1, 1));
+        var restored = settingsB.CutProfiles.Single();
+        restored.ThumbnailPath.Should().StartWith(rootB + Path.DirectorySeparatorChar, "the picture lives in the receiving machine's own store");
+        restored.ThumbnailPath.Should().NotBe(original, "ThumbnailPath is rewritten, not carried over");
+        File.ReadAllBytes(restored.ThumbnailPath!).Should().Equal(Ascii("PIC"), "byte-identical to what was exported");
+    }
+
+    // ---- SPEC-007 I97: a click selects, it never applies ------------------------------------------
+
+    /// <summary>Two saved profiles before the view model exists, two rows with their own cuts, the first row selected.</summary>
+    private async Task<(BulkCutViewModel Vm, BulkItemViewModel R1, BulkItemViewModel R2)> SelectionScenarioAsync()
+    {
+        var settings = new AppSettings(SettingsFile());
+        settings.SaveProfile(new CutProfile("A", Sec(10), Sec(10)));
+        settings.SaveProfile(new CutProfile("B", Sec(30), null));
+        var vm = NewVm(settings);
+
+        var r1 = await AddRowAsync(vm, "C:/v/r1.mp4", 100, 2, introSeconds: 4, outroSeconds: 80);
+        var r2 = await AddRowAsync(vm, "C:/v/r2.mp4", 100, 2, introSeconds: 6);
+        vm.SelectedItem = r1;
+        vm.Profiles.Select(p => p.Name).Should().Equal("A", "B");
+
+        vm.SelectedProfile = vm.Profiles.Single(p => p.Name == "A");
+        vm.SelectedProfile = vm.Profiles.Single(p => p.Name == "B");
+        return (vm, r1, r2);
+    }
+
+    [Fact]
+    [Trait("case", "SC-cut-profiles-R97-F1")]
+    [Trait("serves-spec", "SPEC-007")]
+    public async Task SC_cut_profiles_R97_F1_SelectingAProfile_ChangesNoRowsCut()
+    {
+        var (vm, r1, r2) = await SelectionScenarioAsync();
+        await SettledAsync(vm);
+
+        vm.SelectedProfile!.Name.Should().Be("B", "precondition: the selection moved from A to B");
+        r1.IntroEnd.Requested.Should().Be(Sec(4), "selecting is not applying");
+        r1.OutroStart!.Requested.Should().Be(Sec(80));
+        r2.IntroEnd.Requested.Should().Be(Sec(6));
+        r2.HasOutro.Should().BeFalse();
+    }
+
+    [Fact]
+    [Trait("case", "SC-cut-profiles-R97-S1")]
+    [Trait("serves-spec", "SPEC-007")]
+    public async Task SC_cut_profiles_R97_S1_TheApplyCommand_StillAppliesTheSelectedProfile_ToTheSelectedRowOnly()
+    {
+        var (vm, r1, r2) = await SelectionScenarioAsync();
+
+        var report = vm.ApplyProfileToSelected();
+        await SettledAsync(vm);
+
+        report.Should().NotBeNull();
+        report!.AppliedCount.Should().Be(1);
+        r1.IntroEnd.Requested.Should().Be(Sec(30), "B's intro, applied to the selected row");
+        r1.HasOutro.Should().BeFalse("B has no outro, so the row's outro is cleared");
+        r2.IntroEnd.Requested.Should().Be(Sec(6), "the other row is untouched");
+    }
+
+    // ---- SPEC-007 I107: normalization is best-effort ----------------------------------------------
+
+    [Fact]
+    [Trait("case", "SC-cut-profiles-R107-S1")]
+    [Trait("serves-spec", "SPEC-007")]
+    public async Task SC_cut_profiles_R107_S1_APictureThatCannotBeReEncoded_IsStoredAsItWas()
+    {
+        var settings = new AppSettings(SettingsFile());
+        var vm = NewVm(settings);
+        vm.SelectedItem = await AddRowAsync(vm, "C:/v/ep01.mp4", 100, 2);
+        vm.SaveProfile("Series");
+
+        var bytes = PngSignature.Concat(Ascii("png-bytes")).ToArray();
+        var source = Source("cover.png", bytes); // passes the signature check, cannot be decoded
+        ImageSignature.IsImage(source).Should().BeTrue("precondition: the upload gate lets it through");
+        ImageNormalizer.ShrinkToWidth(source, BulkCutViewModel.ProfileThumbnailWidth).Should().BeNull(
+            "precondition: it cannot be re-encoded, so the normalizer has nothing to hand over");
+
+        vm.UploadThumbnail(vm.SelectedProfile, source).Should().BeTrue("a picture that cannot be re-encoded is still a picture");
+
+        var stored = settings.CutProfiles.Single().ThumbnailPath;
+        stored.Should().NotBeNullOrEmpty();
+        File.ReadAllBytes(stored!).Should().Equal(bytes, "the original is stored byte for byte, not only under the same extension");
+        vm.Operation.Error.Should().BeNull("a best-effort step that fails is not a failure the user is told about");
+    }
+}
