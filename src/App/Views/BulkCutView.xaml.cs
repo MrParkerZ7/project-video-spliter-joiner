@@ -35,7 +35,8 @@ public partial class BulkCutView : UserControl
         {
             if (e.NewValue is BulkCutViewModel vm)
             {
-                vm.ConfirmReplaceOriginals = ConfirmReplaceOriginals;
+                // T-253: a run pressed while rows still scan says "up to N" - a row its scan shows cannot be cut is left out.
+                vm.ConfirmReplaceOriginals = count => ConfirmReplaceOriginals(count, vm.RunWaitsForScans);
                 vm.ConfirmDeleteOriginals = ConfirmDeleteOriginals;
 
                 // T-147: the profile backup/restore file pickers and the overwrite gate. The VM defaults
@@ -145,13 +146,23 @@ public partial class BulkCutView : UserControl
         return result == MessageBoxResult.Yes;
     }
 
-    private static bool ConfirmReplaceOriginals(int count)
+    /// <summary>
+    /// The Replace-originals question (T-123). <paramref name="upTo"/> (T-253) says "up to" when the run will wait for scans
+    /// that may leave rows out, so the count stays true.
+    /// </summary>
+    internal static string ReplaceConfirmationText(int count, bool upTo)
     {
         var noun = count == 1 ? "file" : "files";
-        var result = MessageBox.Show(
-            $"This will REPLACE {count} original {noun} with the trimmed result." + Environment.NewLine + Environment.NewLine +
+        var amount = upTo ? "up to " + count.ToString(System.Globalization.CultureInfo.InvariantCulture) : count.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        return $"This will REPLACE {amount} original {noun} with the trimmed result." + Environment.NewLine + Environment.NewLine +
             "Each replaced original is sent to the Recycle Bin, so you can restore it if something " +
-            "looks wrong. Continue?",
+            "looks wrong. Continue?";
+    }
+
+    private static bool ConfirmReplaceOriginals(int count, bool upTo)
+    {
+        var result = MessageBox.Show(
+            ReplaceConfirmationText(count, upTo),
             "Replace originals?",
             MessageBoxButton.YesNo,
             MessageBoxImage.Warning,

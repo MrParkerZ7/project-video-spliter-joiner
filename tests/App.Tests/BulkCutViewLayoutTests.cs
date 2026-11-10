@@ -1225,4 +1225,49 @@ public sealed class BulkCutViewLayoutTests
     private static IEnumerable<T> Descendants<T>(DependencyObject root)
         where T : DependencyObject
         => StaViewHarness.Descendants<T>(root);
+
+    // ---- T-253: the run options are greyed while a run waits or runs (SPEC-011) ------------------------
+
+    /// <summary>
+    /// A24 — the three footer options take their enabled state from the run lock, by binding (read off the binding itself,
+    /// never off IsVisible or focus): Exact cut and Replace originals from CanChangeRunOptions, Overwrite from
+    /// CanChangeOverwrite (which also folds in Replace making it inert).
+    /// </summary>
+    [Trait("serves-spec", "SPEC-011")]
+    [Fact]
+    public void TheRunOptions_AreBoundToTheRunLock()
+    {
+        var failures = new List<string>();
+
+        OnSta(() =>
+        {
+            var view = BuildViewWithProfiles(0);
+            var (w, h) = Sizes[0];
+            LayOut(view, w, h);
+
+            foreach (var (name, path) in new[]
+            {
+                ("ExactCutCheckBox", nameof(BulkCutViewModel.CanChangeRunOptions)),
+                ("ReplaceOriginalCheckBox", nameof(BulkCutViewModel.CanChangeRunOptions)),
+                ("OverwriteCheckBox", nameof(BulkCutViewModel.CanChangeOverwrite)),
+            })
+            {
+                var box = Find<CheckBox>(view, name);
+                if (box is null)
+                {
+                    failures.Add($"{name} is missing from the view");
+                    continue;
+                }
+
+                var bound = System.Windows.Data.BindingOperations
+                    .GetBindingExpression(box, UIElement.IsEnabledProperty)?.ParentBinding.Path.Path;
+                if (bound != path)
+                {
+                    failures.Add($"{name}.IsEnabled is bound to '{bound ?? "nothing"}', not {path}");
+                }
+            }
+        });
+
+        failures.Should().BeEmpty();
+    }
 }

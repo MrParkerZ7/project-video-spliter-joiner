@@ -6,6 +6,7 @@ using System.ComponentModel;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using VideoSplitJoiner.App.Media;
@@ -29,6 +30,12 @@ public enum BulkBatchState
 {
     /// <summary>No run yet, or reset.</summary>
     Idle,
+
+    /// <summary>
+    /// Run was pressed while rows in its scope were still settling; the batch starts by itself when they have (T-253,
+    /// SPEC-011).
+    /// </summary>
+    WaitingForScans,
 
     /// <summary>Building the runnable list + seeding the estimate (before the engine loop starts).</summary>
     Preparing,
@@ -174,8 +181,16 @@ public sealed class BulkCutViewModel : ObservableObject
 
     // T-108 — a SEPARATE bounded gate shared into every row so a large batch caps concurrent ffmpeg
     // cut-point frame grabs at 3. Deliberately NOT the scan gate: frame thumbnails are eye-candy, and
-    // sharing the scan gate would let ffmpeg grabs starve the ffprobe keyframe scans that gate CanRunBatch.
+    // sharing the scan gate would let ffmpeg grabs starve the ffprobe keyframe scans a run waits for (T-253).
     private readonly SemaphoreSlim _thumbnailGate = new(3, 3);
+
+    // T-253 (SPEC-011): the rows a Run pressed while some of them still scanned will cut, fixed at the click; a row removed
+    // while the run waits leaves it (OnItemsChanged). Null when no such run is waiting or running.
+    private List<BulkItemViewModel>? _runScope;
+
+    // T-253: completed by RaiseRunState so a waiting run re-checks its scope. Created with RunContinuationsAsynchronously
+    // and awaited with the context captured, so the re-check never runs inside the row's own call stack.
+    private TaskCompletionSource? _settled;
 
     // T-108 test seams: the per-row grab debounce + delay func, forwarded into each row. Null ⇒ each row
     // uses its production defaults (BulkItemViewModel.DefaultThumbnailDebounce over Task.Delay).
@@ -460,15 +475,52 @@ public sealed class BulkCutViewModel : ObservableObject
     public BulkBatchState BatchState
     {
         get => _batchState;
-        private set => SetProperty(ref _batchState, value);
+        private set
+        {
+            if (SetProperty(ref _batchState, value))
+            {
+                OnPropertyChanged(nameof(RunScopeSummary));   // T-253: a waiting run's line describes that run
+            }
+        }
     }
 
     /// <summary>How output-path collisions are resolved (default <see cref="CollisionPolicy.AutoSuffix"/>).</summary>
     public CollisionPolicy CollisionPolicy
     {
         get => _collisionPolicy;
-        set => SetProperty(ref _collisionPolicy, value);
+        set
+        {
+            if (RefuseRunOptionWrite())
+            {
+                return;
+            }
+
+            SetProperty(ref _collisionPolicy, value);
+        }
     }
+
+    /// <summary>
+    /// T-253 (SPEC-011): a run uses the options it was pressed with. While a run waits or runs, a write to one of the four
+    /// run options is refused — no value change, no settings write — and the property is raised so a bound control snaps
+    /// back. The lock is needed for the wait (rows are judged under the live precision, and Replace turned on then would skip
+    /// its consent); an ordinary run already read its options at the click, so locking it too is visible but harmless.
+    /// </summary>
+    private bool RefuseRunOptionWrite([System.Runtime.CompilerServices.CallerMemberName] string? propertyName = null)
+    {
+        if (!Operation.IsRunning)
+        {
+            return false;
+        }
+
+        OnPropertyChanged(propertyName);
+        return true;
+    }
+
+    /// <summary>T-253: whether the run options can be changed now — not while a run waits or runs (the view greys them).</summary>
+    public bool CanChangeRunOptions => !Operation.IsRunning;
+
+    /// <summary>T-253: Overwrite is greyed while a run waits or runs, and while Replace originals makes it inert.</summary>
+    public bool CanChangeOverwrite => CanChangeRunOptions && !CollisionIsInert;
 
     /// <summary>
     /// Overwrite toggle — when true the run uses <see cref="CollisionPolicy.Overwrite"/>. Remembered since T-186
@@ -481,6 +533,11 @@ public sealed class BulkCutViewModel : ObservableObject
         get => _overwrite;
         set
         {
+            if (RefuseRunOptionWrite())
+            {
+                return;
+            }
+
             if (SetProperty(ref _overwrite, value))
             {
                 _settings.BulkOverwrite = value;
@@ -503,10 +560,16 @@ public sealed class BulkCutViewModel : ObservableObject
         get => _replaceOriginal;
         set
         {
+            if (RefuseRunOptionWrite())
+            {
+                return;
+            }
+
             if (SetProperty(ref _replaceOriginal, value))
             {
                 _settings.BulkReplaceOriginals = value;   // T-186: remembered; every batch still asks before it replaces
                 OnPropertyChanged(nameof(CollisionIsInert));
+                OnPropertyChanged(nameof(CanChangeOverwrite));   // T-253: Replace makes Overwrite inert, so it greys
                 OnPropertyChanged(nameof(OutputNote));
                 OnPropertyChanged(nameof(OverwriteOutputNote));   // Replace makes Overwrite inert
             }
@@ -555,6 +618,11 @@ public sealed class BulkCutViewModel : ObservableObject
         get => _exactCut;
         set
         {
+            if (RefuseRunOptionWrite())
+            {
+                return;
+            }
+
             if (SetProperty(ref _exactCut, value))
             {
                 _settings.BulkExactCut = value;   // T-186: remembered
@@ -734,11 +802,18 @@ public sealed class BulkCutViewModel : ObservableObject
     /// <summary>The shared thumbnail service (per-row hover preview, rendered by T-097).</summary>
     public IThumbnailService Thumbnails => _thumbnails;
 
-    /// <summary>Run is enabled with ≥1 enabled+valid row, no run in flight, and every enabled row keyframes-ready.</summary>
-    public bool CanRunBatch =>
-        Items.Any(i => i.IsEnabled && i.IsValidCut)
-        && !Operation.IsRunning
-        && Items.Where(i => i.IsEnabled).All(i => i.KeyframesReady);
+    /// <summary>
+    /// Run is enabled when no run is waiting or in flight and at least one row is in <b>Run's scope</b>
+    /// (<see cref="BulkItemViewModel.IsInRunScope"/>, SPEC-011 I37). Since T-253 a row still scanning no longer holds Run
+    /// disabled: a run pressed while rows in its scope still scan waits for them, then starts by itself.
+    /// </summary>
+    public bool CanRunBatch => !Operation.IsRunning && Items.Any(i => i.IsInRunScope);
+
+    /// <summary>
+    /// T-253: a run is waiting (or, at the Replace consent, about to wait) for rows of its scope to settle — the Replace
+    /// dialog then says "up to N", since a row whose scan shows it cannot be cut will be left out.
+    /// </summary>
+    public bool RunWaitsForScans => _runScope is { } scope && scope.Any(r => r.IsVerdictPending);
 
     /// <summary>
     /// T-134 — what Run will actually do, said BEFORE it is pressed. Null when every row will be cut (there
@@ -765,7 +840,13 @@ public sealed class BulkCutViewModel : ObservableObject
                 return null;
             }
 
-            var willCut = Items.Count(i => i.IsEnabled && i.IsValidCut);
+            if (_batchState == BulkBatchState.WaitingForScans && _runScope is { } scope)
+            {
+                return WaitingRunSummary(scope, total);
+            }
+
+            // T-253: a row whose verdict is still pending is counted under "still scanning", never as a row that will be cut.
+            var willCut = Items.Count(i => !i.IsVerdictPending && i.IsEnabled && i.IsValidCut);
             if (willCut == total)
             {
                 return null; // everything runs — saying so would be noise
@@ -773,8 +854,10 @@ public sealed class BulkCutViewModel : ObservableObject
 
             var parts = new List<string>();
 
+            // T-253: a row whose verdict is pending reads provisionally (an Exact row whose IDR answer is out can read
+            // excluded for a moment); it is counted once, under "still scanning" below, never also under a reason.
             foreach (var group in Items
-                .Where(i => i.ExclusionReason is not null)
+                .Where(i => i.ExclusionReason is not null && !i.IsVerdictPending)
                 .GroupBy(i => i.ExclusionReason!, StringComparer.Ordinal)
                 .OrderByDescending(g => g.Count()))
             {
@@ -787,10 +870,36 @@ public sealed class BulkCutViewModel : ObservableObject
                 parts.Add(string.Create(CultureInfo.InvariantCulture, $"{unticked} not ticked"));
             }
 
-            var scanning = Items.Count(i => i.IsCheckedByUser && !i.KeyframesReady);
-            if (scanning > 0)
+            // T-253 (SPEC-011): the ticked rows whose verdict is still pending, split by whether a Run pressed now would wait for
+            // them. A load-failed row is never pending, so it is counted only under its own reason (before T-253 it also
+            // read as still scanning, because it never gets a duration).
+            var waitedFor = 0;
+            var notInRun = 0;
+            foreach (var row in Items)
             {
-                parts.Add(string.Create(CultureInfo.InvariantCulture, $"{scanning} still scanning"));
+                if (!row.IsCheckedByUser || !row.IsVerdictPending)
+                {
+                    continue;
+                }
+
+                if (row.IsInRunScope)
+                {
+                    waitedFor++;
+                }
+                else
+                {
+                    notInRun++;
+                }
+            }
+
+            if (waitedFor > 0)
+            {
+                parts.Add(string.Create(CultureInfo.InvariantCulture, $"{waitedFor} still scanning — Run waits for them"));
+            }
+
+            if (notInRun > 0)
+            {
+                parts.Add(string.Create(CultureInfo.InvariantCulture, $"{notInRun} still scanning — not in this run"));
             }
 
             var head = string.Create(CultureInfo.InvariantCulture, $"Will cut {willCut} of {total}");
@@ -799,15 +908,66 @@ public sealed class BulkCutViewModel : ObservableObject
     }
 
     /// <summary>
+    /// T-253 (SPEC-011): while a run waits, the line describes that run — <c>Will cut up to S of T — M still scanning, Run waits
+    /// for them · P not in this run</c>: S is the run's scope, M its rows still settling, P every row outside it. Each part is
+    /// shown only when it is non-zero.
+    /// </summary>
+    private static string WaitingRunSummary(IReadOnlyCollection<BulkItemViewModel> scope, int total)
+    {
+        var parts = new List<string>();
+        var pending = scope.Count(r => r.IsVerdictPending);
+        if (pending > 0)
+        {
+            parts.Add(string.Create(CultureInfo.InvariantCulture, $"{pending} still scanning, Run waits for them"));
+        }
+
+        var outside = total - scope.Count;
+        if (outside > 0)
+        {
+            parts.Add(string.Create(CultureInfo.InvariantCulture, $"{outside} not in this run"));
+        }
+
+        var head = string.Create(CultureInfo.InvariantCulture, $"Will cut up to {scope.Count} of {total}");
+        return parts.Count == 0 ? head : head + " — " + string.Join(" · ", parts);
+    }
+
+    /// <summary>
     /// T-134 — whether the shortfall deserves visual weight. A row the user TICKED but the app is excluding
     /// is the surprising case; rows they unticked themselves are not, and alarming them about their own
     /// choice would teach them to ignore the line.
     /// </summary>
-    public bool RunScopeIsWarning => Items.Any(i => i.IsExcludedDespiteBeingChecked);
+    public bool RunScopeIsWarning => Items.Any(i => i.IsExcludedDespiteBeingChecked && !i.IsVerdictPending);
 
-    /// <summary>Count-aware primary-button label: <c>"Run bulk cut (N)"</c> over the enabled+valid rows.</summary>
-    public string RunLabel =>
-        string.Create(CultureInfo.InvariantCulture, $"Run bulk cut ({Items.Count(i => i.IsEnabled && i.IsValidCut)})");
+    /// <summary>
+    /// Count-aware primary-button label: <c>"Run bulk cut (N)"</c> over the settled enabled+valid rows, or
+    /// <c>"Run bulk cut (N + M scanning)"</c> while M rows of Run's scope are still settling (T-253, SPEC-011 I38).
+    /// </summary>
+    public string RunLabel
+    {
+        get
+        {
+            var settled = 0;
+            var scanning = 0;
+            foreach (var row in Items)
+            {
+                if (row.IsVerdictPending)
+                {
+                    if (row.IsInRunScope)
+                    {
+                        scanning++;
+                    }
+                }
+                else if (row.IsEnabled && row.IsValidCut)
+                {
+                    settled++;
+                }
+            }
+
+            return scanning > 0
+                ? string.Create(CultureInfo.InvariantCulture, $"Run bulk cut ({settled} + {scanning} scanning)")
+                : string.Create(CultureInfo.InvariantCulture, $"Run bulk cut ({settled})");
+        }
+    }
 
     /// <summary>
     /// T-144 - the rows whose ORIGINAL can be binned right now. Every clause is a way this feature could
@@ -2722,11 +2882,21 @@ public sealed class BulkCutViewModel : ObservableObject
     /// <see cref="IBulkTrimEngine.RunAsync"/> through the aggregate op, fanning per-item + weighted-monotonic
     /// overall progress and the returned ledger back onto the rows. Contains NO batch loop / collision /
     /// disk-preflight / cancel-sweep — all inherited from T-095.
+    /// <para>T-253 (SPEC-011): pressed while rows in Run's scope are still settling, the run waits for them inside its
+    /// operation, then starts the batch by itself (<see cref="RunAfterScansAsync"/>). With every scope row settled it runs
+    /// at once, exactly as before.</para>
     /// </summary>
     public async Task RunBatchAsync()
     {
         if (!CanRunBatch)
         {
+            return;
+        }
+
+        var scope = Items.Where(i => i.IsInRunScope).ToList();
+        if (scope.Exists(i => i.IsVerdictPending))
+        {
+            await RunAfterScansAsync(scope).ConfigureAwait(true);
             return;
         }
 
@@ -2824,6 +2994,221 @@ public sealed class BulkCutViewModel : ObservableObject
         RunAutoClearIfArmed(rows); // T-171 — after the delete, never before: the delete acts on the rows
     }
 
+    /// <summary>T-253: the status line while a run waits for K rows of its scope (SPEC-011).</summary>
+    internal static string WaitingForScansStatus(int left) =>
+        string.Create(CultureInfo.InvariantCulture, $"Waiting for scans… ({left} left)");
+
+    /// <summary>T-253 (SPEC-011): what a run that waited says when none of the rows it waited for can be cut.</summary>
+    internal static readonly UserFacingError NothingToCutError = new(
+        ErrorCategory.InvalidArgument,
+        "Nothing was cut — none of the videos Run was waiting for can be cut as set.",
+        string.Empty,
+        "Each row says why. Fix the cut and press Run again.");
+
+    /// <summary>
+    /// T-253 test seam: how many times a waiting run has woken from a signal and re-checked its scope — counted after the
+    /// wait returns normally, never on cancellation. A test reads it to know that a wake has really run before it asserts
+    /// that something did not happen.
+    /// </summary>
+    internal int RunWaitWakes { get; private set; }
+
+    /// <summary>
+    /// T-253 (SPEC-011): Run pressed while rows in its scope are still settling. The scope is fixed at the click (so the
+    /// Replace consent, asked here with "up to N", stays true); the aggregate operation starts in a waiting stage
+    /// (<see cref="BulkBatchState.WaitingForScans"/>, "Waiting for scans… (K left)", Cancel live, no fraction so the bar
+    /// pulses, no engine call), and when every scope row still in the list has settled the batch starts with no further
+    /// gesture, from the scope's rows as they are then — exactly as a Run pressed at that moment would.
+    /// <para>The engine never uses a row's snap (it re-derives each cut from the shared keyframe cache), so what the wait
+    /// buys is the batch's verdicts: which rows run, their <c>MinKeptSpan</c>, no no-op handed over as Skipped, and the
+    /// weights and the time left from resolved keyframes.</para>
+    /// </summary>
+    private async Task RunAfterScansAsync(List<BulkItemViewModel> scope)
+    {
+        _runScope = scope;
+        var rows = new List<BulkItemViewModel>();
+        try
+        {
+            // I85: the counted consent, exactly once, when Run is pressed — ahead of any wait, the preview release, Preparing
+            // and any item build. RunWaitsForScans is already true here, so the dialog says "up to N".
+            if (_replaceOriginal && !ConfirmReplaceOriginals(scope.Count))
+            {
+                return;
+            }
+
+            _runReport = null;
+            ApplyToAllReport = null;
+            LastFailedItems = Array.Empty<BulkTrimItemResult>();
+            LastRunOutputPath = null;
+
+            BatchResult? batch = null;
+
+            await Operation.RunWithResultAsync<BatchResult?>(
+                work: async (overallProgress, ct) =>
+                {
+                    try
+                    {
+                        BatchState = BulkBatchState.WaitingForScans;
+                        await WaitForRunScopeAsync(ct).ConfigureAwait(true);
+                        ct.ThrowIfCancellationRequested();
+
+                        // The batch starts. The preview stayed usable for fixing cuts while the run waited; stop it now, and
+                        // cancel a debounced open still pending so it cannot land after the Unload and hold the file again
+                        // under Replace (T-115, T-122).
+                        CancelPendingOpen();
+                        if (_replaceOriginal)
+                        {
+                            Player.Unload();
+                        }
+                        else
+                        {
+                            Player.Stop();
+                        }
+
+                        BatchState = BulkBatchState.Preparing;
+
+                        // I-C: the scope's rows as they are now — an edit made during the wait is cut, a row its scan showed
+                        // cannot be cut is left out with its reason and its tick.
+                        var waitedFor = _runScope!;
+                        var inScope = new HashSet<BulkItemViewModel>(waitedFor);
+                        rows.AddRange(waitedFor.Where(i => i.IsEnabled && i.IsValidCut));
+                        if (rows.Count == 0)
+                        {
+                            return null; // I-E: nothing to cut is said, not done
+                        }
+
+                        var clauses = WaitedRunClauses(
+                            notCut: waitedFor.Count - rows.Count,
+                            notInRun: Items.Count(i => !inScope.Contains(i) && !i.IsVerdictPending && i.IsEnabled && i.IsValidCut));
+
+                        var items = rows.Select(r => r.BuildBulkTrimItem()).ToList();
+                        var weights = rows.Select(RowWeight).ToList();
+                        foreach (var row in rows)
+                        {
+                            row.MarkQueued();
+                        }
+
+                        // I-D: the wait is never counted in the time left.
+                        Operation.RestartEstimate(TimeSpan.FromSeconds(rows.Sum(r => r.KeptDuration!.Value.TotalSeconds)));
+                        Operation.StatusText = "Trimming…";
+
+                        lock (_progressLock)
+                        {
+                            _lastOverall = 0d;
+                        }
+
+                        // The options were locked from the click (I-G), so these are the options Run was pressed with.
+                        var options = new BulkTrimOptions(
+                            Overwrite ? CollisionPolicy.Overwrite : CollisionPolicy,
+                            _replaceOriginal ? OutputMode.ReplaceOriginal : OutputMode.NewFile,
+                            _exactCut ? CutPrecision.Exact : CutPrecision.Lossless);
+
+                        BatchState = BulkBatchState.Running;
+                        var engineProgress = new Progress<BulkTrimProgress>(p => OnBatchProgress(p, weights, rows, overallProgress));
+                        batch = await _bulkTrimEngine.RunAsync(items, options, engineProgress, ct).ConfigureAwait(true);
+
+                        ApplyLedger(batch, rows, clauses);
+
+                        if (batch.Outcome == BatchOutcome.Cancelled)
+                        {
+                            ct.ThrowIfCancellationRequested();
+                        }
+
+                        return batch;
+                    }
+                    finally
+                    {
+                        // Cleared here, before the operation leaves Running, so a run started the moment this one
+                        // ends never finds its own scope or signal cleared by this one's cleanup.
+                        _runScope = null;
+                        _settled = null;
+                    }
+                },
+                failureSelector: b => b is null
+                    ? NothingToCutError
+                    : b.Outcome == BatchOutcome.Blocked
+                        ? new UserFacingError(
+                            ErrorCategory.DiskFull,
+                            "Not enough space to trim these videos.",
+                            string.Empty,
+                            "Free up disk space and try again.")
+                        : null,
+                runningStatus: WaitingForScansStatus(scope.Count(r => r.IsVerdictPending))).ConfigureAwait(true);
+
+            // I-F: cancelled while waiting (or every row it waited for removed) — no batch ran, nothing was touched.
+            BatchState = batch is not null
+                ? MapOutcome(batch)
+                : Operation.State == OperationState.Cancelled ? BulkBatchState.Cancelled : BulkBatchState.Idle;
+            _runReport = BatchState == BulkBatchState.Completed ? Operation.ResultSummary : null;
+        }
+        finally
+        {
+            // A declined consent (or a failure before the wait) leaves the scope set at the click; the run's own work clears
+            // it otherwise. Only this run's scope is ever cleared here.
+            if (ReferenceEquals(_runScope, scope))
+            {
+                _runScope = null;
+                OnPropertyChanged(nameof(RunWaitsForScans));
+            }
+        }
+
+        RaiseRunState();
+        RunAutoDeleteIfArmed();    // T-156 — no-op unless armed, and only on a clean batch
+        RunAutoClearIfArmed(rows); // T-171 — the rows the batch cut; a scope row left out is "not in this run"
+    }
+
+    /// <summary>
+    /// T-253: wait, inside the run's operation, until every row of its scope still in the list has settled. Each change to a
+    /// row or to the list completes <see cref="_settled"/> (<see cref="RaiseRunState"/>); the wake is posted to the captured
+    /// context, so it runs after the row's whole synchronous step, and it re-checks before doing anything: a row reads settled
+    /// for an instant between its keyframes landing and its Exact head's question being asked (T-223), and the re-check sees
+    /// the question and waits on. The scope emptied by Remove ends the run Cancelled.
+    /// </summary>
+    private async Task WaitForRunScopeAsync(CancellationToken ct)
+    {
+        while (true)
+        {
+            var scope = _runScope!;
+            if (scope.Count == 0)
+            {
+                throw new OperationCanceledException("Every row the run was waiting for was removed.", ct);
+            }
+
+            var left = scope.Count(r => r.IsVerdictPending);
+            if (left == 0)
+            {
+                return;
+            }
+
+            Operation.StatusText = WaitingForScansStatus(left);
+            _settled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            await _settled.Task.WaitAsync(ct).ConfigureAwait(true);
+            RunWaitWakes++;
+        }
+    }
+
+    /// <summary>
+    /// T-253 (SPEC-011): the run line's clauses in a run that waited — the scope rows its scans showed cannot be cut, and
+    /// the ticked rows outside the scope that could be cut when the batch started (given a cut, or added, after Run was
+    /// pressed). A run that did not wait says nothing new: its scope was announced beside the button (T-134).
+    /// </summary>
+    private static string WaitedRunClauses(int notCut, int notInRun)
+    {
+        var text = new StringBuilder();
+        if (notCut > 0)
+        {
+            text.Append(notCut == 1
+                ? " · 1 not cut — its row says why"
+                : string.Create(CultureInfo.InvariantCulture, $" · {notCut} not cut — each row says why"));
+        }
+
+        if (notInRun > 0)
+        {
+            text.Append(string.Create(CultureInfo.InvariantCulture, $" · {notInRun} not in this run — no cut when Run was pressed"));
+        }
+
+        return text.ToString();
+    }
+
     /// <summary>
     /// Progress fan-out: forward the current row's fraction (+ Running) and report the VM-computed,
     /// kept-duration-weighted, monotonic-clamped overall bar (D-004 "monotonic overall" risk).
@@ -2879,8 +3264,10 @@ public sealed class BulkCutViewModel : ObservableObject
     /// <summary>
     /// Ledger fan-out: route each <see cref="BulkTrimItemResult"/> back to its row by <c>Tag</c>
     /// (terminal RowState / Warning / OutputPath / SizeAfter / Error), and set the aggregate result summary.
+    /// <para>T-253: <paramref name="runClauses"/> (a run that waited: what it left out, <see cref="WaitedRunClauses"/>) is
+    /// appended to the line here, before the run's report is captured, so the report I162 keeps carries it.</para>
     /// </summary>
-    private void ApplyLedger(BatchResult batch, IReadOnlyList<BulkItemViewModel> rows)
+    private void ApplyLedger(BatchResult batch, IReadOnlyList<BulkItemViewModel> rows, string runClauses = "")
     {
         foreach (var result in batch.Items)
         {
@@ -2897,9 +3284,9 @@ public sealed class BulkCutViewModel : ObservableObject
         Operation.ResultSummary = batch.Outcome switch
         {
             BatchOutcome.CompletedWithFailures =>
-                string.Create(CultureInfo.InvariantCulture, $"Trimmed {batch.DoneCount}, {batch.FailedCount} failed"),
+                string.Create(CultureInfo.InvariantCulture, $"Trimmed {batch.DoneCount}, {batch.FailedCount} failed") + runClauses,
             BatchOutcome.Completed =>
-                string.Create(CultureInfo.InvariantCulture, $"Trimmed {batch.DoneCount}"),
+                string.Create(CultureInfo.InvariantCulture, $"Trimmed {batch.DoneCount}") + runClauses,
             _ => Operation.ResultSummary,
         };
     }
@@ -2927,7 +3314,29 @@ public sealed class BulkCutViewModel : ObservableObject
 
     // ---- Plumbing ---------------------------------------------------------------------------
 
-    private void OnItemsChanged(object? sender, NotifyCollectionChangedEventArgs e) => RaiseRunState();
+    private void OnItemsChanged(object? sender, NotifyCollectionChangedEventArgs e)
+    {
+        // T-253: a row removed while a run waits leaves that run's scope (SPEC-011); a row added never joins it.
+        if (_runScope is { } scope)
+        {
+            if (e.Action == NotifyCollectionChangedAction.Reset)
+            {
+                scope.RemoveAll(r => !Items.Contains(r));
+            }
+            else if (e.OldItems is { } removed)
+            {
+                foreach (var row in removed.OfType<BulkItemViewModel>())
+                {
+                    if (!Items.Contains(row))
+                    {
+                        scope.Remove(row);
+                    }
+                }
+            }
+        }
+
+        RaiseRunState();
+    }
 
     private void OnItemChanged(object? sender, PropertyChangedEventArgs e)
     {
@@ -2936,7 +3345,8 @@ public sealed class BulkCutViewModel : ObservableObject
             or nameof(BulkItemViewModel.IsEnabled)
             or nameof(BulkItemViewModel.IsCheckedByUser)
             or nameof(BulkItemViewModel.RowState)
-            or nameof(BulkItemViewModel.KeptDuration))
+            or nameof(BulkItemViewModel.KeptDuration)
+            or nameof(BulkItemViewModel.IsVerdictPending))   // T-253: an Exact head's question asked or answered
         {
             RaiseRunState();
         }
@@ -2957,7 +3367,14 @@ public sealed class BulkCutViewModel : ObservableObject
             return;
         }
 
+        // T-253: a waiting run re-checks its scope on every change (one signal at the END of a suspended block). The
+        // completion runs its continuation asynchronously, posted to the context the run captured — never inline here.
+        _settled?.TrySetResult();
+
         OnPropertyChanged(nameof(CanRunBatch));
+        OnPropertyChanged(nameof(RunWaitsForScans));
+        OnPropertyChanged(nameof(CanChangeRunOptions));
+        OnPropertyChanged(nameof(CanChangeOverwrite));
         OnPropertyChanged(nameof(RunLabel));
         OnPropertyChanged(nameof(RunScopeSummary));   // T-134: same inputs as RunLabel
         OnPropertyChanged(nameof(RunScopeIsWarning));

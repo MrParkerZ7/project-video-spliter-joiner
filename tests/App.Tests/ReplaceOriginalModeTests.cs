@@ -325,4 +325,197 @@ public sealed class ReplaceOriginalModeTests
         player.UnloadCount.Should().Be(
             0, "nothing is being overwritten, so the preview keeps the file open — Stop is the whole story");
     }
+
+    // ---- T-253: Run pressed while rows still scan (SPEC-011) -------------------------------------------
+    // These tests wait under a pump standing in for the dispatcher, so they never await while it is installed.
+
+    private static BulkItemViewModel AddUnderPump(
+        BulkPumpContext pump, BulkCutViewModel vm, BulkFakeProbe probe, string path, bool scanning, double intro = 13)
+    {
+        probe.SetUniform(path, TimeSpan.FromSeconds(60), 6);
+        if (scanning)
+        {
+            probe.GateOnly(path);
+        }
+
+        var add = vm.AddFilesAsync(new[] { path });
+        pump.RunUntil(() => add.IsCompleted, BulkPumpContext.Deadline);
+        var row = vm.Items.Single(i => i.Path == path);
+        if (!scanning)
+        {
+            pump.RunUntil(() => row.KeyframesReady, BulkPumpContext.Deadline);
+        }
+
+        row.IntroEnd.Requested = TimeSpan.FromSeconds(intro);
+        pump.DrainToEmpty();
+        return row;
+    }
+
+    private static void FinishUnderPump(BulkPumpContext pump, Task run)
+    {
+        pump.RunUntil(() => run.IsCompleted, BulkPumpContext.Deadline);
+        pump.DrainToEmpty();
+        run.GetAwaiter().GetResult();
+    }
+
+    /// <summary>A16 — the consent is asked once, at the click, for the whole scope and saying "up to"; declined, nothing starts.</summary>
+    [Trait("serves-spec", "SPEC-011")]
+    [Fact]
+    public void ReplaceConsent_IsAskedOnceAtTheClick_ForTheWholeScope_AndDecliningStartsNothing()
+    {
+        using var pump = BulkPumpContext.Install();
+        var (vm, probe, engine) = Build();
+        AddUnderPump(pump, vm, probe, @"C:\v\a.mp4", scanning: false);
+        AddUnderPump(pump, vm, probe, @"C:\v\b.mp4", scanning: true);
+        AddUnderPump(pump, vm, probe, @"C:\v\c.mp4", scanning: true);
+        AddUnderPump(pump, vm, probe, @"C:\v\d.mp4", scanning: false, intro: 0); // ticked, no cut: outside the scope
+        vm.ReplaceOriginal = true;
+
+        var asked = new List<(int Count, BulkBatchState State, bool UpTo)>();
+        vm.ConfirmReplaceOriginals = n =>
+        {
+            asked.Add((n, vm.BatchState, vm.RunWaitsForScans));
+            return false;
+        };
+
+        var run = vm.RunBatchAsync();
+        pump.DrainToEmpty();
+
+        asked.Should().Equal(new[] { (3, BulkBatchState.Idle, true) },
+            "asked once, before anything starts, counting the scope (1 ready + 2 still scanning, not the ticked row with no "
+            + "cut) and saying \"up to\"");
+        run.IsCompleted.Should().BeTrue("declined: nothing starts and nothing waits");
+        engine.CallCount.Should().Be(0);
+        vm.BatchState.Should().Be(BulkBatchState.Idle);
+        vm.Operation.State.Should().Be(OperationState.Idle);
+
+        probe.ReleaseScan(@"C:\v\b.mp4");
+        probe.ReleaseScan(@"C:\v\c.mp4");
+        pump.RunUntil(() => vm.Items.All(i => i.KeyframesReady), BulkPumpContext.Deadline);
+    }
+
+    /// <summary>A21a — safe mode: the preview stays usable while the run waits; it stops when the batch starts.</summary>
+    [Trait("serves-spec", "SPEC-011")]
+    [Fact]
+    public void WhileTheRunWaits_ThePreviewStaysUsable_AndItStopsWhenTheBatchStarts()
+    {
+        using var pump = BulkPumpContext.Install();
+        var (vm, probe, engine, player) = BuildWithPlayer();
+        AddUnderPump(pump, vm, probe, @"C:\v\a.mp4", scanning: false);   // auto-selected and opened
+        AddUnderPump(pump, vm, probe, @"C:\v\b.mp4", scanning: true);
+        var c = AddUnderPump(pump, vm, probe, @"C:\v\c.mp4", scanning: false);
+
+        var run = vm.RunBatchAsync();
+        pump.DrainToEmpty();
+        vm.BatchState.Should().Be(BulkBatchState.WaitingForScans, "precondition: the run waits for b.mp4");
+        player.StopCount.Should().Be(0, "the preview is not stopped at the click");
+        player.UnloadCount.Should().Be(0);
+
+        var opens = player.OpenCount;
+        vm.SelectedItem = c;
+        pump.DrainToEmpty();
+        player.OpenCount.Should().BeGreaterThan(opens, "a row selected while the run waits opens, so cuts can be fixed");
+
+        probe.ReleaseScan(@"C:\v\b.mp4");
+        FinishUnderPump(pump, run);
+
+        engine.CallCount.Should().Be(1);
+        player.StopCount.Should().Be(1, "the preview stops when the batch starts");
+        player.UnloadCount.Should().Be(0);
+    }
+
+    /// <summary>A21b — under Replace the preview is unloaded when the batch starts (as for a run that did not wait).</summary>
+    [Trait("serves-spec", "SPEC-011")]
+    [Fact]
+    public void UnderReplace_ARunThatWaited_UnloadsThePreviewWhenTheBatchStarts()
+    {
+        using var pump = BulkPumpContext.Install();
+        var (vm, probe, engine, player) = BuildWithPlayer();
+        AddUnderPump(pump, vm, probe, @"C:\v\a.mp4", scanning: false);
+        AddUnderPump(pump, vm, probe, @"C:\v\b.mp4", scanning: true);
+        vm.ReplaceOriginal = true;
+        vm.ConfirmReplaceOriginals = _ => true;
+
+        var run = vm.RunBatchAsync();
+        pump.DrainToEmpty();
+        player.UnloadCount.Should().Be(0, "nothing is released while the run waits");
+
+        probe.ReleaseScan(@"C:\v\b.mp4");
+        FinishUnderPump(pump, run);
+
+        engine.CallCount.Should().Be(1);
+        player.UnloadCount.Should().BeGreaterThanOrEqualTo(1, "the file handle is released before anything is replaced");
+        player.StopCount.Should().Be(0);
+    }
+
+    /// <summary>A preview-open debounce that parks each open until <see cref="ReleaseAll"/>, completing inline.</summary>
+    private sealed class ParkedOpens
+    {
+        private readonly List<TaskCompletionSource> _parked = new();
+
+        public Task Delay(TimeSpan _, CancellationToken ct)
+        {
+            var parked = new TaskCompletionSource(); // inline: a release runs (or posts) the open right here
+            ct.Register(() => parked.TrySetCanceled(ct));
+            _parked.Add(parked);
+            return parked.Task;
+        }
+
+        public void ReleaseAll()
+        {
+            foreach (var parked in _parked.ToList())
+            {
+                parked.TrySetResult();
+            }
+        }
+    }
+
+    /// <summary>
+    /// A21c — an open selected while the run waits is still parked in its debounce when the batch starts; the batch cancels
+    /// it, so releasing the debounce afterwards opens nothing (under Replace, nothing re-holds the file after the Unload).
+    /// </summary>
+    [Trait("serves-spec", "SPEC-011")]
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AnOpenParkedWhileTheRunWaits_IsCancelledWhenTheBatchStarts(bool replace)
+    {
+        using var pump = BulkPumpContext.Install();
+        var probe = new BulkFakeProbe();
+        var engine = new FakeBulkTrimEngine();
+        var player = new RecordingMediaPlayer();
+        var parked = new ParkedOpens();
+        var vm = new BulkCutViewModel(
+            probe, new ThrowingFakeSplitEngine(), new FakeThumbnailService(), new FakeSettings(), engine,
+            player, selectionOpenDelay: parked.Delay);
+        AddUnderPump(pump, vm, probe, @"C:\v\a.mp4", scanning: false);
+        AddUnderPump(pump, vm, probe, @"C:\v\b.mp4", scanning: true);
+        var c = AddUnderPump(pump, vm, probe, @"C:\v\c.mp4", scanning: false);
+        if (replace)
+        {
+            vm.ReplaceOriginal = true;
+            vm.ConfirmReplaceOriginals = _ => true;
+        }
+
+        var run = vm.RunBatchAsync();
+        pump.DrainToEmpty();
+        vm.SelectedItem = c;                 // its open parks in the debounce
+        pump.DrainToEmpty();
+
+        probe.ReleaseScan(@"C:\v\b.mp4");
+        FinishUnderPump(pump, run);
+        engine.CallCount.Should().Be(1, "precondition: the batch ran");
+
+        var opens = player.OpenCount;
+        parked.ReleaseAll();
+        pump.DrainToEmpty();
+
+        player.OpenCount.Should().Be(opens, "the batch start cancelled the open still parked in its debounce");
+        if (replace)
+        {
+            var lastUnload = player.Calls.LastIndexOf("Unload");
+            lastUnload.Should().BeGreaterThanOrEqualTo(0, "precondition: the batch released the preview");
+            player.Calls.Skip(lastUnload).Should().NotContain("Open", "no open re-holds the file after the Unload");
+        }
+    }
 }

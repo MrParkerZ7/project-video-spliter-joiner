@@ -245,6 +245,11 @@ goal; `0.1.0` is the first end-to-end, shippable cut.
   log discards its older half when it fills, a test run could delete the drop line you were about to send
   before you ever opened the file. The tests now write to a temp folder of their own.
 ### Added
+- **Run in Bulk Cut can be pressed while videos are still scanning.** The run waits for the videos it will cut — the status
+  line says `Waiting for scans… (N left)` and Cancel stops it — then starts by itself. It cuts the ticked videos that had a cut
+  when you pressed Run; one given a cut while it waits, or added then, is left for the next Run, and the summary says so. A video
+  whose scan shows it cannot be cut is left out with its reason on the row. Exact cut, Replace originals and Overwrite cannot be
+  changed while a run waits or runs.
 - **The Bulk Cut Profiles card folds to its title line, and stays that way.** Click **Profiles** (the chevron beside it) and the
   card shrinks to one line, *▸ Profiles · 3 saved*, so the preview and the list get the height back; click it again and everything
   is as before. The app remembers the choice for next time, a first launch shows the card open, and nothing but your click ever

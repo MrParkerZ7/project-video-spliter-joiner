@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
 using System.Threading;
@@ -106,6 +107,21 @@ internal sealed class BulkFakeProbe : IMediaProbe
 
     public void ReleaseScans() => ScanGate.TrySetResult();
 
+    // T-253: per-path scan gates, so a test releases (or fails) ONE row's scan while the others stay open. A per-path gate
+    // wins over GatedPaths / GateEverything for its path; everything else keeps working as before.
+    private readonly ConcurrentDictionary<string, TaskCompletionSource<IReadOnlyList<TimeSpan>?>> _pathGates =
+        new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>T-253: hold the keyframe scan of <paramref name="path"/> (only) until <see cref="ReleaseScan"/> or <see cref="FailScan"/>.</summary>
+    public void GateOnly(string path) =>
+        _pathGates[path] = new TaskCompletionSource<IReadOnlyList<TimeSpan>?>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    /// <summary>T-253: let the scan of <paramref name="path"/> land with its scripted keyframes.</summary>
+    public void ReleaseScan(string path) => _pathGates[path].TrySetResult(null);
+
+    /// <summary>T-253: make the scan of <paramref name="path"/> fail with <paramref name="ex"/> (the row falls back on identity snaps).</summary>
+    public void FailScan(string path, Exception ex) => _pathGates[path].TrySetException(ex);
+
     public Task<ProbeResult> ProbeAsync(string path, CancellationToken ct = default)
     {
         if (FailProbePaths.Contains(path))
@@ -136,7 +152,11 @@ internal sealed class BulkFakeProbe : IMediaProbe
 
         try
         {
-            if (GateEverything || GatedPaths.Contains(path))
+            if (_pathGates.TryGetValue(path, out var pathGate))
+            {
+                await pathGate.Task.WaitAsync(ct).ConfigureAwait(false);
+            }
+            else if (GateEverything || GatedPaths.Contains(path))
             {
                 await ScanGate.Task.WaitAsync(ct).ConfigureAwait(false);
             }
@@ -209,6 +229,12 @@ internal sealed class FakeBulkTrimEngine : IBulkTrimEngine
     /// <summary>Builds the returned ledger; default = one <see cref="ItemOutcome.Done"/> per item.</summary>
     public Func<IReadOnlyList<BulkTrimItem>, CancellationToken, BatchResult>? ResultFactory { get; set; }
 
+    /// <summary>
+    /// T-253: when set, the run parks on it after the progress script and <see cref="BeforeReturn"/>, before the result —
+    /// so a test can let posted progress apply while the batch is still running. Null keeps the synchronous return.
+    /// </summary>
+    public TaskCompletionSource? RunGate { get; set; }
+
     public Task<BatchResult> RunAsync(
         IReadOnlyList<BulkTrimItem> items,
         BulkTrimOptions options,
@@ -226,8 +252,19 @@ internal sealed class FakeBulkTrimEngine : IBulkTrimEngine
 
         BeforeReturn?.Invoke();
 
+        if (RunGate is { } gate)
+        {
+            return ResultAfterGateAsync(gate, items, ct);
+        }
+
         var result = ResultFactory?.Invoke(items, ct) ?? AllDone(items);
         return Task.FromResult(result);
+    }
+
+    private async Task<BatchResult> ResultAfterGateAsync(TaskCompletionSource gate, IReadOnlyList<BulkTrimItem> items, CancellationToken ct)
+    {
+        await gate.Task.ConfigureAwait(false);
+        return ResultFactory?.Invoke(items, ct) ?? AllDone(items);
     }
 
     /// <summary>Default all-Done ledger: output = each item's desired path, no error, no warnings.</summary>
@@ -490,4 +527,148 @@ internal sealed class FakeSettings : IAppSettings
 
     public void DeleteProfile(string name) =>
         _cutProfiles.RemoveAll(p => string.Equals(p.Name, name, StringComparison.OrdinalIgnoreCase));
+}
+
+/// <summary>
+/// T-223 / T-253: the Bulk fake probe plus the frame question, scripted (moved here from OpenGopRowTests so the run-while-scanning
+/// tests share it): the answer per keyframe time (true when not listed), and an optional gate.
+/// </summary>
+internal sealed class BulkIdrProbe : IMediaProbe, IVideoFrameProbe
+{
+    public BulkFakeProbe Inner { get; } = new();
+
+    /// <summary>The answer for a keyframe time; a time not listed is an IDR (true).</summary>
+    public Dictionary<TimeSpan, bool?> Answers { get; } = new();
+
+    /// <summary>When set, the next answers wait for it - the row must read as before until it is released.</summary>
+    public TaskCompletionSource? Gate { get; set; }
+
+    public List<TimeSpan> Asked { get; } = new();
+
+    public Task<ProbeResult> ProbeAsync(string path, CancellationToken ct = default) => Inner.ProbeAsync(path, ct);
+
+    public Task<IReadOnlyList<TimeSpan>> GetKeyframesAsync(string path, CancellationToken ct = default) => Inner.GetKeyframesAsync(path, ct);
+
+    public KeyframeSnap SnapToNearestKeyframe(IReadOnlyList<TimeSpan> keyframes, TimeSpan requested) => Inner.SnapToNearestKeyframe(keyframes, requested);
+
+    public TimeSpan AverageGop(IReadOnlyList<TimeSpan> keyframes) => Inner.AverageGop(keyframes);
+
+    public Task<TimeSpan?> FirstVideoFrameAtOrAfterAsync(string path, TimeSpan time, CancellationToken ct = default) => Task.FromResult<TimeSpan?>(time);
+
+    public Task<IReadOnlyList<TimeSpan>?> GetVideoFrameTimesAsync(string path, TimeSpan from, TimeSpan to, CancellationToken ct = default) =>
+        Task.FromResult<IReadOnlyList<TimeSpan>?>(null);
+
+    public async Task<bool?> IsIdrKeyframeAsync(string path, TimeSpan keyframeTime, CancellationToken ct = default)
+    {
+        Asked.Add(keyframeTime);
+        if (Gate is { } gate)
+        {
+            await gate.Task.WaitAsync(ct).ConfigureAwait(false);
+        }
+
+        return Answers.TryGetValue(keyframeTime, out var answer) ? answer : true;
+    }
+}
+
+/// <summary>
+/// T-253: a single-threaded synchronization context standing in for the WPF dispatcher, for the tests of a Bulk Cut run
+/// that waits for its scans. The row's scan, its keyframe-kind answer and the run's wake all post their continuations
+/// here, so the test decides exactly when each runs. Modelled on the blocking pump of
+/// <c>SplitViewModelNonBlockingLoadTests</c> and the guarded uninstall of <c>BulkCutViewModelDebouncedPreviewTests</c>.
+/// <para>A test that installs it never awaits an unfinished task while it is installed: it starts the work and runs the
+/// pump. Every deadline is a deadlock guard, not a timing assertion (T-137).</para>
+/// </summary>
+internal sealed class BulkPumpContext : SynchronizationContext, IDisposable
+{
+    private readonly BlockingCollection<(SendOrPostCallback Callback, object? State)> _queue = new();
+
+    private BulkPumpContext()
+    {
+    }
+
+    /// <summary>The deadline every waiting test uses: long enough never to fire on a healthy run.</summary>
+    public static readonly TimeSpan Deadline = TimeSpan.FromSeconds(30);
+
+    /// <summary>Install a new pump on the current thread (uninstalled by <see cref="Dispose"/>).</summary>
+    public static BulkPumpContext Install()
+    {
+        var pump = new BulkPumpContext();
+        SetSynchronizationContext(pump);
+        return pump;
+    }
+
+    /// <summary>How many posted items are waiting to run.</summary>
+    public int Queued => _queue.Count;
+
+    public override void Post(SendOrPostCallback d, object? state) => _queue.Add((d, state));
+
+    public override void Send(SendOrPostCallback d, object? state) => d(state);
+
+    public override SynchronizationContext CreateCopy() => this;
+
+    /// <summary>Run posted items, blocking up to 50 ms for each, until <paramref name="done"/> holds; throws past the deadline.</summary>
+    public void RunUntil(Func<bool> done, TimeSpan deadline)
+    {
+        var until = DateTime.UtcNow + deadline;
+        while (!done())
+        {
+            if (DateTime.UtcNow > until)
+            {
+                throw new TimeoutException("BulkPumpContext.RunUntil: the condition did not hold before the deadline.");
+            }
+
+            if (_queue.TryTake(out var item, TimeSpan.FromMilliseconds(50)))
+            {
+                item.Callback(item.State);
+            }
+        }
+    }
+
+    /// <summary>Run exactly one posted item, waiting for it up to the deadline.</summary>
+    public void RunOne(TimeSpan deadline)
+    {
+        if (!_queue.TryTake(out var item, deadline))
+        {
+            throw new TimeoutException("BulkPumpContext.RunOne: nothing was posted before the deadline.");
+        }
+
+        item.Callback(item.State);
+    }
+
+    /// <summary>Block, running nothing, until at least <paramref name="count"/> items are queued.</summary>
+    public void WaitUntilQueued(int count, TimeSpan deadline)
+    {
+        var until = DateTime.UtcNow + deadline;
+        while (_queue.Count < count)
+        {
+            if (DateTime.UtcNow > until)
+            {
+                throw new TimeoutException("BulkPumpContext.WaitUntilQueued: the items were not posted before the deadline.");
+            }
+
+            Thread.Sleep(1);
+        }
+    }
+
+    /// <summary>Run what is queued now, and whatever those post in turn, until the queue is empty.</summary>
+    public void DrainToEmpty()
+    {
+        while (_queue.TryTake(out var item))
+        {
+            item.Callback(item.State);
+        }
+    }
+
+    /// <summary>
+    /// Uninstall THIS pump, and only this pump: where the context the thread holds is no longer this one (xUnit restored its
+    /// own), clearing it would tear out someone else's. The queue is never disposed, so a late post from the thread pool
+    /// after the test ends lands in it harmlessly instead of throwing on a pool thread.
+    /// </summary>
+    public void Dispose()
+    {
+        if (ReferenceEquals(Current, this))
+        {
+            SetSynchronizationContext(null);
+        }
+    }
 }

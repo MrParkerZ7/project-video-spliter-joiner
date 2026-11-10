@@ -47,47 +47,9 @@ public sealed class OpenGopRowTests : IDisposable
     private static Task Immediate(TimeSpan _, CancellationToken ct) =>
         ct.IsCancellationRequested ? Task.FromCanceled(ct) : Task.CompletedTask;
 
-    /// <summary>The Bulk fake probe plus the frame question, scripted: the answer per keyframe time (true when not listed), and an optional gate.</summary>
-    private sealed class IdrProbe : IMediaProbe, IVideoFrameProbe
+    private static (BulkCutViewModel Vm, BulkIdrProbe Probe, FakeThumbnailService Thumbs) Build()
     {
-        public BulkFakeProbe Inner { get; } = new();
-
-        /// <summary>The answer for a keyframe time; a time not listed is an IDR (true).</summary>
-        public Dictionary<TimeSpan, bool?> Answers { get; } = new();
-
-        /// <summary>When set, the next answers wait for it - the row must read as before until it is released.</summary>
-        public TaskCompletionSource? Gate { get; set; }
-
-        public List<TimeSpan> Asked { get; } = new();
-
-        public Task<ProbeResult> ProbeAsync(string path, CancellationToken ct = default) => Inner.ProbeAsync(path, ct);
-
-        public Task<IReadOnlyList<TimeSpan>> GetKeyframesAsync(string path, CancellationToken ct = default) => Inner.GetKeyframesAsync(path, ct);
-
-        public KeyframeSnap SnapToNearestKeyframe(IReadOnlyList<TimeSpan> keyframes, TimeSpan requested) => Inner.SnapToNearestKeyframe(keyframes, requested);
-
-        public TimeSpan AverageGop(IReadOnlyList<TimeSpan> keyframes) => Inner.AverageGop(keyframes);
-
-        public Task<TimeSpan?> FirstVideoFrameAtOrAfterAsync(string path, TimeSpan time, CancellationToken ct = default) => Task.FromResult<TimeSpan?>(time);
-
-        public Task<IReadOnlyList<TimeSpan>?> GetVideoFrameTimesAsync(string path, TimeSpan from, TimeSpan to, CancellationToken ct = default) =>
-            Task.FromResult<IReadOnlyList<TimeSpan>?>(null);
-
-        public async Task<bool?> IsIdrKeyframeAsync(string path, TimeSpan keyframeTime, CancellationToken ct = default)
-        {
-            Asked.Add(keyframeTime);
-            if (Gate is { } gate)
-            {
-                await gate.Task.WaitAsync(ct).ConfigureAwait(false);
-            }
-
-            return Answers.TryGetValue(keyframeTime, out var answer) ? answer : true;
-        }
-    }
-
-    private static (BulkCutViewModel Vm, IdrProbe Probe, FakeThumbnailService Thumbs) Build()
-    {
-        var probe = new IdrProbe();
+        var probe = new BulkIdrProbe();
         var thumbs = new FakeThumbnailService { ThumbnailFactory = (_, time, _) => $"frame-{time.TotalSeconds}.jpg" };
         var vm = new BulkCutViewModel(
             probe, new ThrowingFakeSplitEngine(), thumbs, new FakeSettings(), new FakeBulkTrimEngine(),
@@ -96,7 +58,7 @@ public sealed class OpenGopRowTests : IDisposable
         return (vm, probe, thumbs);
     }
 
-    private static async Task<BulkItemViewModel> AddAsync(BulkCutViewModel vm, IdrProbe probe, string path, string videoCodec = "h264")
+    private static async Task<BulkItemViewModel> AddAsync(BulkCutViewModel vm, BulkIdrProbe probe, string path, string videoCodec = "h264")
     {
         probe.Inner.SetUniform(path, S(60), 2);
         probe.Inner.SetCodecs(path, videoCodec);

@@ -151,11 +151,36 @@ public sealed class RunScopeSummaryTests
         await vm.AddFilesAsync(new[] { @"C:\v\slow.mp4" });
 
         vm.RunScopeSummary.Should().Contain("still scanning", "a row mid-scan is not excluded — it is not ready yet");
+        vm.RunScopeSummary.Should().Contain(
+            "1 still scanning — not in this run", "the slow row has no cut, so Run would neither wait for it nor cut it (T-253)");
 
         probe.ReleaseScans();
         await vm.Items.Single(i => i.Path == @"C:\v\slow.mp4").CurrentScanTask;
 
         vm.RunScopeSummary.Should().NotContain("still scanning", "and the wording follows the real state");
+    }
+
+    // T-253: the sibling of the test above — given a cut, the scanning row is one Run would wait for, and the line says so.
+    [Trait("serves-spec", "SPEC-011")]
+    [Fact]
+    public async Task AStillScanningRowWithACut_IsNamedAsOneRunWaitsFor()
+    {
+        var (vm, probe) = Build();
+        var a = await AddAsync(vm, probe, @"C:\v\a.mp4");
+        a.IntroEnd.Requested = TimeSpan.FromSeconds(30);
+
+        probe.SetUniform(@"C:\v\slow.mp4", TimeSpan.FromSeconds(600), 1);
+        probe.GateEverything = true;                        // hold this row's scan open
+        await vm.AddFilesAsync(new[] { @"C:\v\slow.mp4" });
+        var slow = vm.Items.Single(i => i.Path == @"C:\v\slow.mp4");
+        slow.IntroEnd.Requested = TimeSpan.FromSeconds(30);
+
+        vm.RunScopeSummary.Should().Contain("1 still scanning — Run waits for them");
+
+        probe.ReleaseScans();
+        await slow.CurrentScanTask;
+
+        vm.RunScopeSummary.Should().BeNull("both rows are settled and will be cut");
     }
 
     // ---- It stays fresh ----------------------------------------------------------------------------

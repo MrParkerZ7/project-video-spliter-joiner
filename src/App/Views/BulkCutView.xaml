@@ -1422,12 +1422,14 @@
                                VerticalAlignment="Center"
                                Foreground="{StaticResource TextMutedBrush}" />
                     <!-- Collision policy: inert (greyed) while replace-original owns the destination. -->
-                    <CheckBox Content="Overwrite existing output"
+                    <!-- T-253: greyed while a run waits or runs too (CanChangeOverwrite), so a run uses the options it was pressed with. -->
+                    <CheckBox x:Name="OverwriteCheckBox"
+                              Content="Overwrite existing output"
                               Margin="14,0,0,0"
                               VerticalAlignment="Center"
                               IsChecked="{Binding Overwrite, Mode=TwoWay}"
-                              IsEnabled="{Binding CollisionIsInert, Converter={StaticResource InverseBool}}"
-                              ToolTip="Replace an existing _trimmed output in place instead of writing _trimmed_2, _trimmed_3 … — not recoverable. Remembered the next time you open the app. Ignored while &quot;Replace originals&quot; is on — the destination is the source file." />
+                              IsEnabled="{Binding CanChangeOverwrite}"
+                              ToolTip="Replace an existing _trimmed output in place instead of writing _trimmed_2, _trimmed_3 … — not recoverable. Remembered the next time you open the app. Ignored while &quot;Replace originals&quot; is on — the destination is the source file. Fixed while a run waits or runs." />
 
                     <Rectangle Width="1"
                                Height="16"
@@ -1437,11 +1439,13 @@
 
                     <!-- ===== Group 2: how the cut is made ===== -->
                     <!-- T-125: cut precision. Default (unchecked) keeps the lossless identity. -->
-                    <CheckBox Margin="16,0,0,0"
+                    <CheckBox x:Name="ExactCutCheckBox"
+                              Margin="16,0,0,0"
                               VerticalAlignment="Center"
                               Content="Exact cut"
                               IsChecked="{Binding ExactCut, Mode=TwoWay}"
-                              ToolTip="Cut exactly where you set the handles instead of snapping to the nearest keyframe. Re-encodes about a second of video per cut; the rest is still copied untouched." />
+                              IsEnabled="{Binding CanChangeRunOptions}"
+                              ToolTip="Cut exactly where you set the handles instead of snapping to the nearest keyframe. Re-encodes about a second of video per cut; the rest is still copied untouched. Fixed while a run waits or runs." />
                     <!-- T-190: the note names six file types (792 px unwrapped at this size), so it WRAPS: a WrapPanel moves a
                          child to the next line but never shrinks it, and a TextBlock wider than the footer is clipped. -->
                     <TextBlock x:Name="PrecisionNoteText"
@@ -1480,10 +1484,12 @@
                     <!-- ===== Group 4: the irreversible ones, together =====
                          Each is deliberately NOT a look-alike peer of the neutral checkboxes above -
                          danger colour-role + warning glyph + bold weight (three differentiators). -->
-                    <CheckBox Margin="16,0,0,0"
+                    <CheckBox x:Name="ReplaceOriginalCheckBox"
+                              Margin="16,0,0,0"
                               VerticalAlignment="Center"
                               IsChecked="{Binding ReplaceOriginal, Mode=TwoWay}"
-                              ToolTip="Write each trimmed result OVER its original file. Replaced originals go to the Recycle Bin. You will be asked to confirm before the batch runs.">
+                              IsEnabled="{Binding CanChangeRunOptions}"
+                              ToolTip="Write each trimmed result OVER its original file. Replaced originals go to the Recycle Bin. You will be asked to confirm before the batch runs. Fixed while a run waits or runs.">
                         <StackPanel Orientation="Horizontal">
                             <TextBlock Text="⚠" Margin="0,0,5,0" Foreground="{StaticResource DangerBrush}" />
                             <TextBlock Text="Replace originals"

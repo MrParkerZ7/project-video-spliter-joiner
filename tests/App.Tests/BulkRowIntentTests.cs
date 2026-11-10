@@ -58,7 +58,8 @@ public sealed class BulkRowIntentTests
         ct.IsCancellationRequested ? Task.FromCanceled(ct) : Task.CompletedTask;
 
     private static (BulkCutViewModel Vm, BulkFakeProbe Probe, FakeThumbnailService Thumbs) Build(
-        Func<TimeSpan, CancellationToken, Task>? thumbnailDelay = null)
+        Func<TimeSpan, CancellationToken, Task>? thumbnailDelay = null,
+        FakeBulkTrimEngine? engine = null)
     {
         var probe = new BulkFakeProbe();
         var thumbs = new FakeThumbnailService();
@@ -67,7 +68,7 @@ public sealed class BulkRowIntentTests
             new ThrowingFakeSplitEngine(),
             thumbs,
             new FakeSettings(),
-            new FakeBulkTrimEngine(),
+            engine ?? new FakeBulkTrimEngine(),
             thumbnailDebounce: TimeSpan.FromMilliseconds(1),
             thumbnailDelay: thumbnailDelay ?? NeverSettles);
         return (vm, probe, thumbs);
@@ -349,7 +350,7 @@ public sealed class BulkRowIntentTests
         row.KeyframesReady.Should().BeFalse("the scan is held open");
         row.IsCheckedByUser.Should().BeTrue();
         row.IsEnabled.Should().BeTrue(
-            "a still-scanning row is not yet judged ineligible — CanRunBatch waits on it instead");
+            "a still-scanning row is not yet judged ineligible — a run pressed while it scans waits for it instead (T-253)");
         row.ExclusionReason.Should().BeNull("still scanning is not an exclusion, it is just not an answer yet");
         row.IsExcludedDespiteBeingChecked.Should().BeFalse();
         ReasonAndFlagAgree(row);
@@ -506,15 +507,19 @@ public sealed class BulkRowIntentTests
     // I38's conjunction is load-bearing for exactly ONE row shape. For a SETTLED row `IsEnabled &&
     // IsValidCut` is redundant — IsAutoDisabled already folds in !IsValidCut, so `Items.Count(i =>
     // i.IsEnabled)` would answer identically and the whole suite above would stay green. The one row where
-    // the two terms disagree is a STILL-LOADING one: loading is deliberately NOT auto-disabled (I13 — the
-    // run gate WAITS on it instead of judging it), so IsEnabled is true, while IsValidCut is false because
+    // the two terms disagree is a STILL-LOADING one: loading is deliberately NOT auto-disabled (I13 — a run
+    // WAITS for it instead of judging it, T-253), so IsEnabled is true, while IsValidCut is false because
     // the keyframes have not landed. Nothing read the run projections mid-scan, so the button was free to
     // advertise a row the app has not finished reading.
+    //
+    // T-253 rewrote the gate half (it was …_AndCanRunBatchWaitsForIt): B has no cut, so it is outside Run's scope and
+    // holds nothing; a press runs A at once. The sibling below gives B a cut, and then the press waits.
     [Fact]
     [Trait("serves-spec", "SPEC-011")]
-    public async Task RunLabel_DoesNotCountAStillScanningRow_AndCanRunBatchWaitsForIt()
+    public async Task RunLabel_DoesNotCountAStillScanningRow_AndOneWithNoCutDoesNotHoldRun()
     {
-        var (vm, probe, _) = Build();
+        var engine = new FakeBulkTrimEngine();
+        var (vm, probe, _) = Build(engine: engine);
         var settled = await AddRowAsync(vm, probe, PathA);
         SetRealCut(settled);
 
@@ -538,9 +543,9 @@ public sealed class BulkRowIntentTests
             "Run bulk cut (1)",
             "the label counts ELIGIBLE AND VALID rows — counting the still-scanning row would advertise a "
             + "batch size the run cannot honour, on a row the app has not finished reading");
-        vm.CanRunBatch.Should().BeFalse(
-            "the run gate waits on every enabled row's keyframes — starting now would cut the second row "
-            + "against an empty keyframe list");
+        vm.CanRunBatch.Should().BeTrue(
+            "B has no cut, so it is outside Run's scope: Run neither waits for it nor cuts it against an empty keyframe "
+            + "list (T-253, I37)");
 
         // PERFORMANCE: projecting the run state is a pass over rows already in memory. Reading it must do no
         // I/O at all — and above all must not restart the very scan it is waiting on.
@@ -554,6 +559,21 @@ public sealed class BulkRowIntentTests
             2, "one keyframe scan per row and no more — 50 run-state projections must not fire a single one");
         probe.PeakScans.Should().BeLessThanOrEqualTo(3, "the bounded scan gate is never re-entered by a projection");
 
+        var states = new List<BulkBatchState>();
+        vm.PropertyChanged += (_, e) =>
+        {
+            if (e.PropertyName == nameof(BulkCutViewModel.BatchState))
+            {
+                states.Add(vm.BatchState);
+            }
+        };
+
+        await vm.RunBatchAsync();
+
+        engine.CallCount.Should().Be(1, "a press runs A at once");
+        engine.ReceivedItems.Should().ContainSingle().Which.Tag.Should().BeSameAs(settled);
+        states.Should().NotContain(BulkBatchState.WaitingForScans, "nothing in Run's scope was still scanning");
+
         probe.ReleaseScans();
         await loading.CurrentScanTask;
 
@@ -562,6 +582,56 @@ public sealed class BulkRowIntentTests
         vm.RunLabel.Should().Be(
             "Run bulk cut (1)", "the row that finished scanning has nothing to trim, so it still does not count");
         vm.CanRunBatch.Should().BeTrue("no enabled row is waiting on keyframes any more");
+    }
+
+    // T-253: the sibling of the test above. Given a cut while its scan is held open, B is in Run's scope: the label counts it
+    // apart ("+ 1 scanning"), Run is enabled, and a press waits for B's scan, then cuts both. It waits under a pump standing in
+    // for the dispatcher, so this test never awaits while it is installed.
+    [Fact]
+    [Trait("serves-spec", "SPEC-011")]
+    public void RunLabel_CountsAScanningRowWithACutApart_AndAPressWaitsForIt()
+    {
+        using var pump = BulkPumpContext.Install();
+        var engine = new FakeBulkTrimEngine();
+        var (vm, probe, _) = Build(engine: engine);
+        var settled = Settle(pump, AddRowAsync(vm, probe, PathA));
+        SetRealCut(settled);
+
+        probe.SetUniform(PathB, TimeSpan.FromSeconds(60), 2);
+        probe.GateOnly(PathB);
+        var addB = vm.AddFilesAsync(new[] { PathB });
+        pump.RunUntil(() => addB.IsCompleted, BulkPumpContext.Deadline);
+        var loading = vm.Items.Single(i => i.Path == PathB);
+        SetRealCut(loading);
+        pump.DrainToEmpty();
+
+        loading.KeyframesReady.Should().BeFalse("precondition: the scan is held open");
+        vm.RunLabel.Should().Be("Run bulk cut (1 + 1 scanning)", "B is in Run's scope but not settled, so it is counted apart");
+        vm.CanRunBatch.Should().BeTrue();
+
+        var run = vm.RunBatchAsync();
+        pump.DrainToEmpty();
+        vm.BatchState.Should().Be(BulkBatchState.WaitingForScans, "the press waits for B's scan");
+        engine.CallCount.Should().Be(0);
+
+        probe.ReleaseScan(PathB);
+        Settle(pump, run);
+
+        engine.CallCount.Should().Be(1);
+        engine.ReceivedItems.Should().HaveCount(2, "both rows are cut once B's scan has landed");
+    }
+
+    /// <summary>T-253: run a task to completion under the pump (never awaited while the pump is installed).</summary>
+    private static T Settle<T>(BulkPumpContext pump, Task<T> task)
+    {
+        pump.RunUntil(() => task.IsCompleted, BulkPumpContext.Deadline);
+        return task.GetAwaiter().GetResult();
+    }
+
+    private static void Settle(BulkPumpContext pump, Task task)
+    {
+        pump.RunUntil(() => task.IsCompleted, BulkPumpContext.Deadline);
+        task.GetAwaiter().GetResult();
     }
 
     // ---- T-152: the guarantee that replaced "no ticked-but-excluded state exists" -------------------

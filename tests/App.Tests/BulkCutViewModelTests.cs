@@ -80,10 +80,13 @@ public sealed class BulkCutViewModelTests
 
     // ---- CanRunBatch gate -------------------------------------------------------------------
 
+    // T-253 rewrote this test (it was CanRunBatch_False_WhileAnEnabledRowStillIndexing): a row still indexing no longer
+    // holds Run. B has no cut (intro 0), so it is outside Run's scope: Run neither waits for it nor cuts it.
     [Fact]
-    public async Task CanRunBatch_False_WhileAnEnabledRowStillIndexing()
+    [Trait("serves-spec", "SPEC-011")]
+    public async Task CanRunBatch_True_WhileOnlyARowWithNoCutStillIndexes_AndAPressRunsTheReadyRowAtOnce()
     {
-        var (vm, probe, _, _) = Build();
+        var (vm, probe, _, engine) = Build();
         probe.SetUniform(@"C:\v\a.mp4", TimeSpan.FromSeconds(60), 2);
         probe.SetUniform(@"C:\v\b.mp4", TimeSpan.FromSeconds(60), 2);
         probe.GatedPaths.Add(@"C:\v\b.mp4"); // b's scan stays open
@@ -95,7 +98,22 @@ public sealed class BulkCutViewModelTests
 
         rowA.KeyframesReady.Should().BeTrue();
         rowB.KeyframesReady.Should().BeFalse();
-        vm.CanRunBatch.Should().BeFalse("row B is enabled but still indexing keyframes");
+        vm.CanRunBatch.Should().BeTrue("B is still indexing but has no cut, so it is outside Run's scope (T-253, I37)");
+
+        var states = new List<BulkBatchState>();
+        vm.PropertyChanged += (_, e) =>
+        {
+            if (e.PropertyName == nameof(BulkCutViewModel.BatchState))
+            {
+                states.Add(vm.BatchState);
+            }
+        };
+
+        await vm.RunBatchAsync();
+
+        engine.CallCount.Should().Be(1, "a press runs the ready row at once");
+        engine.ReceivedItems.Should().ContainSingle().Which.Tag.Should().BeSameAs(rowA);
+        states.Should().NotContain(BulkBatchState.WaitingForScans, "nothing in Run's scope was still scanning");
 
         probe.ReleaseScans();
         await rowB.CurrentScanTask;

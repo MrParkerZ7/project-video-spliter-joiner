@@ -417,6 +417,47 @@ public sealed class BulkItemViewModel : ObservableObject
     /// </summary>
     internal bool IsCutHopelessBeforeSnap => OutroStart is { } outro && outro.Requested <= IntroEnd.Requested;
 
+    // ---- Run's scope (T-253, SPEC-011) --------------------------------------------------------
+
+    /// <summary>
+    /// T-253: this row's verdict can still change without an edit — it has not <b>settled</b>. A row settles when it is
+    /// <see cref="KeyframesReady"/> (probe and keyframe scan over, a failed scan included) <b>and</b> no keyframe-kind question
+    /// about its Exact head is in flight (T-223: the answer can switch it to its snapped cut). A load-failed row is never
+    /// pending: nothing will ever land for it, and a run waiting on it would wait forever.
+    /// <para>Raised only when whether a question is in flight changes (<see cref="PublishKindInFlight"/>); a change of
+    /// <see cref="KeyframesReady"/> already reaches the list through its own raise.</para>
+    /// </summary>
+    internal bool IsVerdictPending => !_loadFailed && (!KeyframesReady || _kindAskedFor is not null);
+
+    /// <summary>T-253: the row has a cut set — an intro past the start, or an outro.</summary>
+    internal bool HasCutSet => IntroEnd.Requested > TimeSpan.Zero || HasOutro;
+
+    /// <summary>
+    /// T-253: whether a Run pressed now would take this row (SPEC-011 I37). A settled row is in when it is enabled and valid;
+    /// a pending row (<see cref="IsVerdictPending"/>) is judged on the user's intent instead, since its eligibility is not
+    /// known yet: ticked, not binned, with a cut set, and not hopeless before its snap. Read, never raised.
+    /// </summary>
+    internal bool IsInRunScope => IsVerdictPending
+        ? _isEnabledByUser && !_originalDeleted && HasCutSet && !IsCutHopelessBeforeSnap
+        : IsEnabled && IsValidCut;
+
+    // T-253: whether a keyframe-kind question was in flight at the last IsVerdictPending raise, so that property is raised
+    // on a net change only. Checked at the END of RefreshKeyframeKind and of AskKeyframeKindAsync, never inside
+    // CancelKindQuery: that clears the question moments before RefreshKeyframeKind asks the next one.
+    private bool _publishedKindInFlight;
+
+    private void PublishKindInFlight()
+    {
+        var inFlight = _kindAskedFor is not null;
+        if (inFlight == _publishedKindInFlight)
+        {
+            return;
+        }
+
+        _publishedKindInFlight = inFlight;
+        OnPropertyChanged(nameof(IsVerdictPending));
+    }
+
     // ---- Computed cut state -----------------------------------------------------------------
 
     private TimeSpan IntroEndSnapped => IntroEnd.Snapped;
@@ -598,8 +639,21 @@ public sealed class BulkItemViewModel : ObservableObject
     /// before Run what the run would say. Called whenever one of its inputs changes: Exact switched, the keyframes landed, a
     /// handle moved. The probe is asked once per keyframe (the answer is kept), latest-wins, off the UI thread's critical path;
     /// until it answers the row reads as before, like a row whose probe has not said yet.
+    /// <para>T-253: every exit says whether a question is now in flight (<see cref="IsVerdictPending"/>, on a net change).</para>
     /// </summary>
     private void RefreshKeyframeKind()
+    {
+        try
+        {
+            RefreshKeyframeKindCore();
+        }
+        finally
+        {
+            PublishKindInFlight();
+        }
+    }
+
+    private void RefreshKeyframeKindCore()
     {
         if (!_exactCut
             || !_isH264
@@ -663,36 +717,45 @@ public sealed class BulkItemViewModel : ObservableObject
 
     private async Task AskKeyframeKindAsync(IVideoFrameProbe frames, TimeSpan headEnd, CancellationTokenSource cts)
     {
-        bool? idr;
         try
         {
-            idr = await frames.IsIdrKeyframeAsync(Path, headEnd, cts.Token).ConfigureAwait(true);
-        }
-        catch (OperationCanceledException)
-        {
-            return;
-        }
-        catch
-        {
-            idr = null; // a probe that throws cannot say: the engine falls back on that too
-        }
+            bool? idr;
+            try
+            {
+                idr = await frames.IsIdrKeyframeAsync(Path, headEnd, cts.Token).ConfigureAwait(true);
+            }
+            catch (OperationCanceledException)
+            {
+                return;
+            }
+            catch
+            {
+                idr = null; // a probe that throws cannot say: the engine falls back on that too
+            }
 
-        if (!ReferenceEquals(_kindCts, cts))
-        {
-            return; // superseded by a newer keyframe, a precision flip or a removal
-        }
+            if (!ReferenceEquals(_kindCts, cts))
+            {
+                return; // superseded by a newer keyframe, a precision flip or a removal
+            }
 
-        _kindAskedFor = null;
-        if (idr is { } answer)
-        {
-            _idrByHeadEnd[headEnd] = answer;
-        }
-        else
-        {
-            _kindUnknownFor = headEnd; // not cached for good: see RefreshKeyframeKind
-        }
+            _kindAskedFor = null;
+            if (idr is { } answer)
+            {
+                _idrByHeadEnd[headEnd] = answer;
+            }
+            else
+            {
+                _kindUnknownFor = headEnd; // not cached for good: see RefreshKeyframeKind
+            }
 
-        RefreshKeyframeKind();
+            RefreshKeyframeKind();
+        }
+        finally
+        {
+            // T-253: an answer of "it is an IDR" changes no visible property (SetKeyframeKindReason returns early on the
+            // same reason), so this net-change raise is the only signal a run waiting for this row gets (SPEC-011).
+            PublishKindInFlight();
+        }
     }
 
     private void CancelKindQuery()
@@ -910,11 +973,12 @@ public sealed class BulkItemViewModel : ObservableObject
 
     /// <summary>
     /// Whether this row will actually be run: the user wants it AND the app judges it usable. Read-only —
-    /// the engine and <c>CanRunBatch</c> filter on this; the user toggles <see cref="IsCheckedByUser"/>.
+    /// the batch and, for a settled row, Run's scope (<see cref="IsInRunScope"/>) filter on this; the user toggles
+    /// <see cref="IsCheckedByUser"/>.
     /// </summary>
     public bool IsEnabled => _isEnabledByUser && !IsAutoDisabled;
 
-    // Auto-disabled once the row is known-ineligible (Loading is NOT auto-disabled — CanRunBatch waits on it).
+    // Auto-disabled once the row is known-ineligible (Loading is NOT auto-disabled — a run pressed while it scans waits for it, T-253).
     private bool IsAutoDisabled => _originalDeleted || _loadFailed || (KeyframesReady && (IsNoOpTrim || !IsValidCut));
 
     /// <summary>

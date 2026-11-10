@@ -915,4 +915,96 @@ public sealed class AutoClearAfterRunTests
     }
 
     private static DependencyProperty ToggleButton_IsChecked => System.Windows.Controls.Primitives.ToggleButton.IsCheckedProperty;
+
+    // ---- T-253: a run that waited for its scans (SPEC-011) --------------------------------------------
+    // These tests wait under a pump standing in for the dispatcher, so they never await while it is installed.
+
+    private static BulkItemViewModel AddUnderPump(
+        BulkPumpContext pump, BulkCutViewModel vm, BulkFakeProbe probe, string path, bool scanning, double intro,
+        double? outro = null)
+    {
+        probe.SetUniform(path, TimeSpan.FromSeconds(60), 2);
+        if (scanning)
+        {
+            probe.GateOnly(path);
+        }
+
+        var add = vm.AddFilesAsync(new[] { path });
+        pump.RunUntil(() => add.IsCompleted, BulkPumpContext.Deadline);
+        var row = vm.Items.Single(i => i.Path == path);
+        if (!scanning)
+        {
+            pump.RunUntil(() => row.KeyframesReady, BulkPumpContext.Deadline);
+        }
+
+        row.IntroEnd.Requested = TimeSpan.FromSeconds(intro);
+        if (outro is double o)
+        {
+            row.AddOutro(TimeSpan.FromSeconds(o));
+        }
+
+        pump.DrainToEmpty();
+        return row;
+    }
+
+    private static void PressAndRelease(BulkPumpContext pump, BulkCutViewModel vm, BulkFakeProbe probe, string scanningPath)
+    {
+        var run = vm.RunBatchAsync();
+        pump.DrainToEmpty();
+        vm.BatchState.Should().Be(BulkBatchState.WaitingForScans, "precondition: the run waits for the scan");
+        probe.ReleaseScan(scanningPath);
+        pump.RunUntil(() => run.IsCompleted, BulkPumpContext.Deadline);
+        pump.DrainToEmpty();
+        run.GetAwaiter().GetResult();
+    }
+
+    /// <summary>
+    /// A9b — with both armed, a scope row its scan showed cannot be cut (intro 50 s and outro 51 s snap together on a 2 s
+    /// grid) stays in the list as not in this run, and only the original of the row that was cut is binned.
+    /// </summary>
+    [Trait("serves-spec", "SPEC-011")]
+    [Fact]
+    public void ARunThatWaited_LeavesTheRowItCouldNotCutInTheList_AndBinsOnlyTheCutRowsOriginal()
+    {
+        using var pump = BulkPumpContext.Install();
+        var disposer = new RecordingDisposer();
+        var (vm, probe, engine, _) = Build(disposer);
+        var cut = AddUnderPump(pump, vm, probe, MakeVideo("a.mp4"), scanning: false, intro: 10);
+        var leftOut = AddUnderPump(pump, vm, probe, MakeVideo("f.mp4"), scanning: true, intro: 50, outro: 51);
+        NewFileOutputs(engine, MakeVideo("a_trimmed.mp4"));
+        vm.AutoDeleteOriginals = true;
+        vm.AutoClearAfterRun = true;
+
+        PressAndRelease(pump, vm, probe, leftOut.Path);
+
+        engine.ReceivedItems.Should().ContainSingle().Which.Tag.Should().BeSameAs(cut);
+        vm.Items.Should().Contain(leftOut, "a row the batch left out is not cleared");
+        vm.Operation.ResultSummary.Should().Contain("1 not in this run");
+        disposer.Disposed.Should().Equal(new[] { cut.Path }, "only the originals of the rows that were cut are binned");
+    }
+
+    /// <summary>
+    /// A10, armed half — nothing to cut, with both armed: nothing is cleared and nothing is binned. A regression guard: with
+    /// nothing cut there is no Done row to bin or clear; the run's Failed state and Idle batch state are what catch a mutant.
+    /// </summary>
+    [Trait("serves-spec", "SPEC-011")]
+    [Fact]
+    public void ARunThatWaited_WithNothingToCut_ClearsNothing_AndBinsNothing()
+    {
+        using var pump = BulkPumpContext.Install();
+        var disposer = new RecordingDisposer();
+        var (vm, probe, engine, _) = Build(disposer);
+        var row = AddUnderPump(pump, vm, probe, MakeVideo("f.mp4"), scanning: true, intro: 50, outro: 51);
+        vm.AutoDeleteOriginals = true;
+        vm.AutoClearAfterRun = true;
+        var count = vm.Items.Count;
+
+        PressAndRelease(pump, vm, probe, row.Path);
+
+        engine.CallCount.Should().Be(0);
+        vm.Operation.State.Should().Be(OperationState.Failed);
+        vm.BatchState.Should().Be(BulkBatchState.Idle);
+        vm.Items.Should().HaveCount(count, "nothing was cleared");
+        disposer.Disposed.Should().BeEmpty("nothing was binned");
+    }
 }

@@ -498,23 +498,51 @@ public sealed class ApplyDuringScanTests
 
     [Fact]
     [Trait("serves-spec", "SPEC-011")]
-    public async Task ACutAppliedDuringTheScan_HoldsTheRun_UntilTheScanLands_ThenRunsAtTheSnappedCut()
+    public void ACutAppliedDuringTheScan_LetsRunBePressed_AndTheBatchWaitsForTheScan_ThenRunsAtTheSnappedCut()
     {
-        var (vm, probe) = BuildVm();
-        var source = await AddReadyAsync(vm, probe, PathA, 60, 6, intro: 12, outro: 48);
-        var scanning = await AddScanningAsync(vm, probe, PathB, 60, 6);
+        // T-253 rewrote this test (it was …_HoldsTheRun_UntilTheScanLands_…): Run can be pressed while the scan runs, and the
+        // run waits for it. It waits under a pump standing in for the dispatcher, so this test never awaits while it is
+        // installed. The source's intro is 13 s (not 12) so the snap the batch starts on, 12 s, differs from the request.
+        using var pump = BulkPumpContext.Install();
+        var probe = new BulkFakeProbe();
+        var engine = new FakeBulkTrimEngine();
+        var vm = new BulkCutViewModel(
+            probe, new ThrowingFakeSplitEngine(), new FakeThumbnailService(), new FakeSettings(), engine);
+        var source = Settle(pump, AddReadyAsync(vm, probe, PathA, 60, 6, intro: 13, outro: 48));
+        var scanning = Settle(pump, AddScanningAsync(vm, probe, PathB, 60, 6));
 
         vm.ApplyToAll(source);
 
-        scanning.IsEnabled.Should().BeTrue("precondition: the scanning row is ticked and in the batch");
+        scanning.IsEnabled.Should().BeTrue("precondition: the scanning row is ticked");
         scanning.IsValidCut.Should().BeFalse("a provisional snap is never a valid cut");
-        vm.CanRunBatch.Should().BeFalse("an enabled row still scanning holds the run");
+        vm.CanRunBatch.Should().BeTrue("a row still scanning no longer holds the run: the run waits for it instead (T-253, I37)");
+
+        TimeSpan? snappedAtRun = null;
+        engine.BeforeReturn = () => snappedAtRun = scanning.IntroEnd.Snapped;
+        var run = vm.RunBatchAsync();
+        pump.DrainToEmpty();
+        vm.BatchState.Should().Be(BulkBatchState.WaitingForScans, "the run waits for the scan");
+        engine.CallCount.Should().Be(0, "nothing is cut before the scan lands");
 
         probe.ReleaseScans();
-        await scanning.CurrentScanTask;
+        Settle(pump, run);
 
-        vm.CanRunBatch.Should().BeTrue("the scan landed and both rows are valid");
-        scanning.IntroEnd.Snapped.Should().Be(TimeSpan.FromSeconds(12), "the run uses the resolved cut");
+        engine.CallCount.Should().Be(1, "the batch started by itself when the scan landed");
+        snappedAtRun.Should().Be(TimeSpan.FromSeconds(12), "the run starts on the resolved snap: 13 s on a 6 s grid is 12 s");
+    }
+
+    /// <summary>Run an async helper to completion under the pump (it must not need anything the test has not released).</summary>
+    private static T Settle<T>(BulkPumpContext pump, Task<T> task)
+    {
+        pump.RunUntil(() => task.IsCompleted, BulkPumpContext.Deadline);
+        return task.GetAwaiter().GetResult();
+    }
+
+    /// <summary>Run a task to completion under the pump, and surface any exception it ended with.</summary>
+    private static void Settle(BulkPumpContext pump, Task task)
+    {
+        pump.RunUntil(() => task.IsCompleted, BulkPumpContext.Deadline);
+        task.GetAwaiter().GetResult();
     }
 
     [Fact]
@@ -526,7 +554,7 @@ public sealed class ApplyDuringScanTests
         var scanning = await AddScanningAsync(vm, probe, PathB, 60, 6);
         scanning.IsCheckedByUser = false;
 
-        vm.CanRunBatch.Should().BeTrue("only an ENABLED row still scanning holds the run (I37)");
+        vm.CanRunBatch.Should().BeTrue("an unticked scanning row is outside Run's scope: Run neither waits for it nor cuts it (I37)");
         (scanning.IsEnabled && scanning.IsValidCut).Should().BeFalse("the unticked scanning row is not in the run set");
 
         probe.ReleaseScans();
