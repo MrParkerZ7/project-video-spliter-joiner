@@ -329,15 +329,15 @@ public sealed class VideoFrameProbeTests : IDisposable
 
     // ---- The engine with a frame probe (fakes) ---------------------------------------------------------------------------
 
-    private static MediaInfo H264Aac(string container = "mov,mp4,m4a,3gp,3g2,mj2", bool video = true) => new(
+    internal static MediaInfo H264Aac(string container = "mov,mp4,m4a,3gp,3g2,mj2", bool video = true) => new(
         S(60), container,
         video ? new[] { new StreamInfo(0, "h264", "video", 1920, 1080, "yuv420p", null, null, "1/15360") } : Array.Empty<StreamInfo>(),
         new[] { new StreamInfo(1, "aac", "audio", null, null, null, 48000, 2, "1/48000") });
 
-    private static IReadOnlyList<TimeSpan> Grid2s() => Enumerable.Range(0, 31).Select(i => S(i * 2)).ToList();
+    internal static IReadOnlyList<TimeSpan> Grid2s() => Enumerable.Range(0, 31).Select(i => S(i * 2)).ToList();
 
     /// <summary>A probe with the frame questions, scripted: the answer to the first, and the count for each head.</summary>
-    private sealed class FrameProbe : IMediaProbe, IVideoFrameProbe
+    internal sealed class FrameProbe : IMediaProbe, IVideoFrameProbe
     {
         private readonly MediaInfo _info;
         private readonly IReadOnlyList<TimeSpan> _keyframes;
@@ -955,7 +955,7 @@ public sealed class VideoFrameProbeTests : IDisposable
 
     // ---- The snap's reach (T-190, third pass) -----------------------------------------------------------------------------
 
-    private static MediaInfo H264At(double? fps) => new(
+    internal static MediaInfo H264At(double? fps) => new(
         S(60), "mov,mp4,m4a,3gp,3g2,mj2",
         new[] { new StreamInfo(0, "h264", "video", 1920, 1080, "yuv420p", null, null, "1/15360", fps, fps) },
         new[] { new StreamInfo(1, "aac", "audio", null, null, null, 48000, 2, "1/48000") });

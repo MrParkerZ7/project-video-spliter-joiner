@@ -605,6 +605,9 @@ internal sealed class RecordingTimingRunner : IFfmpegRunner
 
     public List<(IReadOnlyList<string> Tokens, TimeSpan? TotalDuration)> Runs { get; } = new();
 
+    /// <summary>One entry per call: whether the engine handed the runner a progress reporter (<c>progress is not null</c>), T-254.</summary>
+    public List<bool> HandedProgress { get; } = new();
+
     public Task<FfmpegResult> RunAsync(
         FfmpegArgs args,
         TimeSpan? totalDuration = null,
@@ -613,6 +616,7 @@ internal sealed class RecordingTimingRunner : IFfmpegRunner
     {
         var tokens = args.ToList().ToList();
         Runs.Add((tokens, totalDuration));
+        HandedProgress.Add(progress is not null);
 
         var output = tokens[^1];
         if (output.Contains("%03d", StringComparison.Ordinal))

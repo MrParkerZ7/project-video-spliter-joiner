@@ -316,35 +316,6 @@ public sealed class SeekAimTests : IDisposable
 
     private static readonly IReadOnlyList<TimeSpan> Keyframes = Enumerable.Range(0, 10).Select(i => S(i)).ToList();
 
-    /// <summary>A fixed-info probe that also answers where a seek lands.</summary>
-    private sealed class LandingInfoProbe : IMediaProbe, ISeekLandingProbe
-    {
-        private readonly FixedInfoProbe _inner;
-        private readonly Func<TimeSpan, TimeSpan?> _landing;
-
-        public LandingInfoProbe(MediaInfo info, IReadOnlyList<TimeSpan> keyframes, Func<TimeSpan, TimeSpan?> landing)
-        {
-            _inner = new FixedInfoProbe(info, keyframes);
-            _landing = landing;
-        }
-
-        public List<TimeSpan> Asked { get; } = new();
-
-        public Task<ProbeResult> ProbeAsync(string path, CancellationToken ct = default) => _inner.ProbeAsync(path, ct);
-
-        public Task<IReadOnlyList<TimeSpan>> GetKeyframesAsync(string path, CancellationToken ct = default) => _inner.GetKeyframesAsync(path, ct);
-
-        public KeyframeSnap SnapToNearestKeyframe(IReadOnlyList<TimeSpan> keyframes, TimeSpan requested) => _inner.SnapToNearestKeyframe(keyframes, requested);
-
-        public TimeSpan AverageGop(IReadOnlyList<TimeSpan> keyframes) => _inner.AverageGop(keyframes);
-
-        public Task<TimeSpan?> GetSeekLandingAsync(string path, TimeSpan aim, CancellationToken ct = default)
-        {
-            Asked.Add(aim);
-            return Task.FromResult(_landing(aim));
-        }
-    }
-
     private async Task<(RecordingTimingRunner Runner, SplitResult Result)> SubsetAsync(
         IMediaProbe probe, string extension, int[] parts, params double[] cuts)
     {
@@ -624,5 +595,34 @@ public sealed class SeekAimTests : IDisposable
 
         result.FellBack.Should().BeFalse(result.FallbackReason);
         runner.Lists.Should().ContainSingle().Which.Should().EndWith("inpoint 8\noutpoint 13\n");
+    }
+}
+
+/// <summary>A fixed-info probe that also answers where a seek lands.</summary>
+internal sealed class LandingInfoProbe : IMediaProbe, ISeekLandingProbe
+{
+    private readonly FixedInfoProbe _inner;
+    private readonly Func<TimeSpan, TimeSpan?> _landing;
+
+    public LandingInfoProbe(MediaInfo info, IReadOnlyList<TimeSpan> keyframes, Func<TimeSpan, TimeSpan?> landing)
+    {
+        _inner = new FixedInfoProbe(info, keyframes);
+        _landing = landing;
+    }
+
+    public List<TimeSpan> Asked { get; } = new();
+
+    public Task<ProbeResult> ProbeAsync(string path, CancellationToken ct = default) => _inner.ProbeAsync(path, ct);
+
+    public Task<IReadOnlyList<TimeSpan>> GetKeyframesAsync(string path, CancellationToken ct = default) => _inner.GetKeyframesAsync(path, ct);
+
+    public KeyframeSnap SnapToNearestKeyframe(IReadOnlyList<TimeSpan> keyframes, TimeSpan requested) => _inner.SnapToNearestKeyframe(keyframes, requested);
+
+    public TimeSpan AverageGop(IReadOnlyList<TimeSpan> keyframes) => _inner.AverageGop(keyframes);
+
+    public Task<TimeSpan?> GetSeekLandingAsync(string path, TimeSpan aim, CancellationToken ct = default)
+    {
+        Asked.Add(aim);
+        return Task.FromResult(_landing(aim));
     }
 }
