@@ -25,10 +25,17 @@ public sealed class OperationViewModel : ObservableObject
     private UserFacingError? _error;
     private CancellationTokenSource? _cts;
 
-    // T-045: ETA is estimated from real elapsed time vs reported fraction. The stopwatch measures the
+    // T-045: ETA is estimated from real elapsed time vs reported fraction. The clock measures the
     // run's wall-clock; the estimator turns (elapsed, fraction) samples into a smoothed remaining-time
-    // and the friendly EtaText label. Both are per-run — reset at BeginRun, cleared on end/Reset.
-    private readonly Stopwatch _stopwatch = new();
+    // and the friendly EtaText label. Both are per-run — restarted at BeginRun (and by RestartEstimate,
+    // T-253), cleared on end/Reset.
+    //
+    // T-253 (SPEC-008 I46): the clock is read through ONE seam, EstimateElapsed, so a test can move time without
+    // waiting for it (ClockForTest) and a stage that should not count toward the time left — Bulk Cut's wait for
+    // its scans — can restart it. The stopwatch runs from construction; a run's elapsed time is "now" minus the
+    // moment the run (or its last restart) began.
+    private readonly Stopwatch _clock = Stopwatch.StartNew();
+    private TimeSpan _estimateStart;
     private readonly EtaEstimator _eta = new();
 
     // T-093: optional total run duration the producing VM (Split/Join) sets BEFORE calling a Run*
@@ -40,6 +47,43 @@ public sealed class OperationViewModel : ObservableObject
     public OperationViewModel()
     {
         CancelCommand = new RelayCommand(Cancel, () => CanCancel);
+    }
+
+    /// <summary>
+    /// T-253 test seam: the clock the estimate reads, or null for the real one (a <see cref="Stopwatch"/>). Lets a
+    /// test move time by setting a value instead of waiting for it (T-137: no wall-clock asserts).
+    /// </summary>
+    internal Func<TimeSpan>? ClockForTest { get; set; }
+
+    /// <summary>
+    /// T-253: the time the estimate counts — now minus the start of the run, or of its last
+    /// <see cref="RestartEstimate"/>. <see cref="BeginRun(string, out IProgress{double}, out CancellationToken)"/>,
+    /// <see cref="RestartEstimate"/> and the estimate's update all read this one clock.
+    /// </summary>
+    internal TimeSpan EstimateElapsed => Now - _estimateStart;
+
+    private TimeSpan Now => ClockForTest?.Invoke() ?? _clock.Elapsed;
+
+    /// <summary>
+    /// T-253 (SPEC-008 I46): start the time left over for a new stage of the run in flight — Bulk Cut calls it when a
+    /// run that waited for its scans starts its batch (SPEC-011), so the wait is never counted in the estimate (whose
+    /// raw value is <c>elapsed × (1 − f) / f</c>: a 60 s wait followed by 10% done in 5 s would read ~585 s instead of
+    /// ~45 s). While running it restarts the clock, drops the smoothed estimate, seeds the duration fallback with
+    /// <paramref name="totalDuration"/> (positive only; null or non-positive disables it, as
+    /// <see cref="SeedEstimatedDuration"/>) and shows <c>"estimating…"</c>. State, progress, the status line, the
+    /// result, the error and the cancellation token are left as they were. With no run in flight it does nothing.
+    /// </summary>
+    public void RestartEstimate(TimeSpan? totalDuration)
+    {
+        if (!IsRunning)
+        {
+            return;
+        }
+
+        _estimateStart = Now;
+        _eta.Reset();
+        _eta.SeedDuration(totalDuration is { } d && d > TimeSpan.Zero ? d : TimeSpan.Zero);
+        EtaText = EtaEstimator.FormatEta(null);
     }
 
     /// <summary>
@@ -385,7 +429,7 @@ public sealed class OperationViewModel : ObservableObject
         Progress = 0;
         StatusText = string.Empty;
         EtaText = null;
-        _stopwatch.Reset();
+        _estimateStart = Now;
         _eta.Reset();
         State = OperationState.Idle;
     }
@@ -480,7 +524,7 @@ public sealed class OperationViewModel : ObservableObject
         // duration-based fallback can produce a converging estimate before a usable fraction arrives.
         _eta.SeedDuration(_pendingEstimatedDuration ?? TimeSpan.Zero);
         _pendingEstimatedDuration = null;
-        _stopwatch.Restart();
+        _estimateStart = Now;
         State = OperationState.Running;
         // No usable fraction yet → show "estimating…" rather than nothing or a fake number. Once the
         // first progress sample arrives the estimator (fraction-based, or duration-based fallback)
@@ -543,7 +587,7 @@ public sealed class OperationViewModel : ObservableObject
     /// </summary>
     private void UpdateEta(double fraction)
     {
-        var remaining = _eta.Update(_stopwatch.Elapsed, fraction);
+        var remaining = _eta.Update(EstimateElapsed, fraction);
         EtaText = EtaEstimator.FormatEta(remaining);
     }
 
@@ -554,7 +598,6 @@ public sealed class OperationViewModel : ObservableObject
 
         // T-045: the run is over (completed / cancelled / failed) — stop timing and clear the ETA so
         // the UI hides the label. This is the single clear point every terminal path funnels through.
-        _stopwatch.Stop();
         EtaText = null;
     }
 

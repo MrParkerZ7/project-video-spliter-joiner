@@ -1032,4 +1032,132 @@ public sealed class OperationViewModelTests
         vm.Progress.Should().Be(1d);
         vm.EtaText.Should().BeNull();
     }
+
+    // ---- T-253 / SPEC-008 I46: a run can restart its estimate for a new stage ----------------------
+
+    /// <summary>
+    /// Report <paramref name="fraction"/> and wait for the estimate to change, then read it. The wait is a deadlock
+    /// guard, not a timing assertion (T-137): the clock the estimate reads is the test's own
+    /// (<see cref="OperationViewModel.ClockForTest"/>), so nothing here depends on how long anything takes.
+    /// </summary>
+    private static async Task<string?> ReportAndAwaitEtaAsync(OperationViewModel vm, IProgress<double> progress, double fraction)
+    {
+        var changed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        void OnChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs e)
+        {
+            if (e.PropertyName == nameof(OperationViewModel.EtaText))
+            {
+                changed.TrySetResult();
+            }
+        }
+
+        vm.PropertyChanged += OnChanged;
+        try
+        {
+            progress.Report(fraction);
+            await changed.Task.WaitAsync(TimeSpan.FromSeconds(30));
+        }
+        finally
+        {
+            vm.PropertyChanged -= OnChanged;
+        }
+
+        return vm.EtaText;
+    }
+
+    /// <summary>
+    /// A6 (i) — the reset is load-bearing. 10% done after 60 s seeds the estimate at ~9 min. After the restart, 50% done
+    /// 5 s later is ~5 s left; had the smoothed estimate survived the restart, the EMA would read ~5m 26s
+    /// (0.4 × 5 + 0.6 × 540 = 326 s).
+    /// </summary>
+    [Fact]
+    [Trait("serves-spec", "SPEC-008")]
+    public async Task RestartEstimate_RestartsTheClock_AndDropsTheEstimateMadeBeforeIt()
+    {
+        var vm = new OperationViewModel();
+        var now = TimeSpan.Zero;
+        vm.ClockForTest = () => now;
+
+        string? before = null;
+        string? after = null;
+        string? afterRestart = null;
+        double progressAfterRestart = -1;
+        OperationState stateAfterRestart = OperationState.Idle;
+        string? statusAfterRestart = null;
+        TimeSpan elapsedAfterRestart = TimeSpan.MaxValue;
+
+        await vm.RunWithResultAsync(
+            work: async (progress, _) =>
+            {
+                now = TimeSpan.FromSeconds(60);
+                before = await ReportAndAwaitEtaAsync(vm, progress, 0.1);
+
+                vm.RestartEstimate(null);
+                afterRestart = vm.EtaText;
+                progressAfterRestart = vm.Progress;
+                stateAfterRestart = vm.State;
+                statusAfterRestart = vm.StatusText;
+                elapsedAfterRestart = vm.EstimateElapsed;
+
+                now = TimeSpan.FromSeconds(65);
+                after = await ReportAndAwaitEtaAsync(vm, progress, 0.5);
+                return new FakeResult(Ok: true, Failure: null);
+            },
+            failureSelector: r => r.Failure,
+            runningStatus: "Trimming…");
+
+        before.Should().Be("~9m left", "precondition: 60 × 0.9 / 0.1 = 540 s seeds the estimate");
+        afterRestart.Should().Be("estimating…", "a restarted estimate has no sample yet");
+        elapsedAfterRestart.Should().Be(TimeSpan.Zero, "the clock restarted");
+        progressAfterRestart.Should().Be(0.1, "the bar is not the estimate's: it stays where the run put it");
+        stateAfterRestart.Should().Be(OperationState.Running);
+        statusAfterRestart.Should().Be("Trimming…", "the status line is the caller's to change");
+        after.Should().Be("~5s left",
+            "5 s × 0.5 / 0.5 = 5 s from the restart; without the estimator reset the EMA would read ~5m 26s left");
+        vm.State.Should().Be(OperationState.Completed);
+    }
+
+    /// <summary>
+    /// A6 (ii) — the seed is load-bearing. Seeded with 100 s at the restart, a too-small fraction 2 s later falls back on
+    /// the duration: 100 − 2 = 98 s. Without the seed the estimate would stay "estimating…" (and this wait would time out).
+    /// </summary>
+    [Fact]
+    [Trait("serves-spec", "SPEC-008")]
+    public async Task RestartEstimate_SeedsTheDurationFallback_ForTheNewStage()
+    {
+        var vm = new OperationViewModel();
+        var now = TimeSpan.Zero;
+        vm.ClockForTest = () => now;
+
+        string? eta = null;
+        await vm.RunWithResultAsync(
+            work: async (progress, _) =>
+            {
+                now = TimeSpan.FromSeconds(60);
+                vm.RestartEstimate(TimeSpan.FromSeconds(100));
+                now = TimeSpan.FromSeconds(62);
+                eta = await ReportAndAwaitEtaAsync(vm, progress, 1e-7); // below the usable fraction (the pattern of I27's test)
+                return new FakeResult(Ok: true, Failure: null);
+            },
+            failureSelector: r => r.Failure,
+            runningStatus: "Trimming…");
+
+        eta.Should().Be("~1m 38s left", "the restart seeded 100 s and 2 s have passed since it");
+    }
+
+    /// <summary>A6 (iii) — with no run in flight the call does nothing.</summary>
+    [Fact]
+    [Trait("serves-spec", "SPEC-008")]
+    public void RestartEstimate_WhileIdle_DoesNothing()
+    {
+        var vm = new OperationViewModel();
+        var raised = new List<string>();
+        vm.PropertyChanged += (_, e) => raised.Add(e.PropertyName ?? string.Empty);
+
+        vm.RestartEstimate(TimeSpan.FromSeconds(100));
+
+        vm.State.Should().Be(OperationState.Idle);
+        vm.EtaText.Should().BeNull("an idle operation shows no time left");
+        raised.Should().BeEmpty("nothing changed");
+    }
 }
