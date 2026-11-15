@@ -49,15 +49,19 @@ public sealed class SplitDeleteOriginalTests : IDisposable
     }
 
     /// <summary>Records what it was asked to bin, and actually removes it — so "did it go" is real.</summary>
-    private sealed class RecordingDisposer : IOriginalDisposer
+    internal sealed class RecordingDisposer : IOriginalDisposer
     {
         public List<string> Asked { get; } = new();
 
         /// <summary>When true the file is left in place, standing in for a locked file.</summary>
         public bool RefuseToDelete { get; set; }
 
+        /// <summary>T-261: called first inside <see cref="DisposeOriginalBackup"/>, so a test can read what the screen had released by the time the disposer was asked.</summary>
+        public Action<string>? OnAsked { get; init; }
+
         public void DisposeOriginalBackup(string backupPath)
         {
+            OnAsked?.Invoke(backupPath);
             Asked.Add(backupPath);
             if (!RefuseToDelete)
             {
@@ -67,7 +71,7 @@ public sealed class SplitDeleteOriginalTests : IDisposable
     }
 
     /// <summary>A split engine that reports the segments the test wants, without touching ffmpeg.</summary>
-    private sealed class ScriptedSplitEngine : ISplitEngine
+    internal sealed class ScriptedSplitEngine : ISplitEngine
     {
         private readonly IReadOnlyList<string> _outputs;
 

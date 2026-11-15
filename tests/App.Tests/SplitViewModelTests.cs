@@ -70,7 +70,7 @@ public sealed class SplitViewModelTests
         private static TimeSpan Abs(TimeSpan t) => t < TimeSpan.Zero ? t.Negate() : t;
     }
 
-    private sealed class FakeSplitEngine : ISplitEngine
+    internal sealed class FakeSplitEngine : ISplitEngine
     {
         public SplitRequest? LastRequest { get; private set; }
 

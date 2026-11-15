@@ -38,7 +38,7 @@ public sealed class SplitViewModelNonBlockingLoadTests
     /// test can hold the keyframe scan open, assert non-blocking behavior, then release it. Probe
     /// itself completes synchronously. Snap uses the real nearest-keyframe math.
     /// </summary>
-    private sealed class GatedProbe : IMediaProbe
+    internal sealed class GatedProbe : IMediaProbe
     {
         private readonly Dictionary<string, TaskCompletionSource<IReadOnlyList<TimeSpan>>> _gates = new();
 
@@ -189,7 +189,7 @@ public sealed class SplitViewModelNonBlockingLoadTests
     /// drains posted callbacks until the predicate holds (or a timeout), advancing any Task the
     /// VM awaited on a background thread.
     /// </summary>
-    private sealed class Pump : SynchronizationContext
+    internal sealed class Pump : SynchronizationContext
     {
         private readonly System.Collections.Concurrent.BlockingCollection<(SendOrPostCallback cb, object? state)> _queue = new();
 

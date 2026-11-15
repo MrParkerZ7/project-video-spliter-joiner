@@ -27,7 +27,7 @@ public sealed class SplitViewModelPartProgressTests
 
     // ---- Deterministic dispatch harness (mirrors StagedStatusWiringTests) -------------------
 
-    private sealed class OrderedSyncContext : SynchronizationContext
+    internal sealed class OrderedSyncContext : SynchronizationContext
     {
         private readonly ConcurrentQueue<(SendOrPostCallback Callback, object? State)> _queue = new();
 
@@ -62,7 +62,7 @@ public sealed class SplitViewModelPartProgressTests
 
     // ---- Fakes ------------------------------------------------------------------------------
 
-    private sealed class FakeProbe : IMediaProbe
+    internal sealed class FakeProbe : IMediaProbe
     {
         // 60s file, 1s keyframes so cuts snap cleanly onto integer seconds.
         public IReadOnlyList<TimeSpan> Keyframes { get; set; } =
@@ -98,13 +98,30 @@ public sealed class SplitViewModelPartProgressTests
     }
 
     /// <summary>Split engine that replays a scripted list of <see cref="PartProgress"/> samples.</summary>
-    private sealed class PartScriptEngine : ISplitEngine
+    internal sealed class PartScriptEngine : ISplitEngine
     {
         private readonly IReadOnlyList<PartProgress> _script;
 
         public PartScriptEngine(params PartProgress[] script) => _script = script;
 
         public SplitRequest? LastRequest { get; private set; }
+
+        // T-261: four optional hooks, all off by default, so a test can look at the rows INSIDE the run - the existing
+        // tests drain the posted samples only after the run returned, which is after the VM's post-run success sweep.
+        // OnStart runs first in SplitAsync; AfterReport after each Report call; BeforeReturn after the whole script;
+        // ThrowAtEnd is thrown after BeforeReturn instead of returning the result.
+
+        /// <summary>T-261: called first in <see cref="SplitAsync"/>.</summary>
+        public Action? OnStart { get; init; }
+
+        /// <summary>T-261: called after each <see cref="IProgress{T}.Report"/> of the script.</summary>
+        public Action<PartProgress>? AfterReport { get; init; }
+
+        /// <summary>T-261: called after the whole script, before the engine returns (or throws <see cref="ThrowAtEnd"/>).</summary>
+        public Action? BeforeReturn { get; init; }
+
+        /// <summary>T-261: thrown after <see cref="BeforeReturn"/>, instead of returning the result.</summary>
+        public Exception? ThrowAtEnd { get; init; }
 
         public Task<SplitResult> SplitAsync(
             SplitRequest req,
@@ -113,10 +130,18 @@ public sealed class SplitViewModelPartProgressTests
             IProgress<OperationStatus>? status = null,
             IProgress<PartProgress>? partProgress = null)
         {
+            OnStart?.Invoke();
             LastRequest = req;
             foreach (var p in _script)
             {
                 partProgress?.Report(p);
+                AfterReport?.Invoke(p);
+            }
+
+            BeforeReturn?.Invoke();
+            if (ThrowAtEnd is not null)
+            {
+                throw ThrowAtEnd;
             }
 
             return Task.FromResult(new SplitResult(Array.Empty<SplitSegment>(), Array.Empty<string>()));
