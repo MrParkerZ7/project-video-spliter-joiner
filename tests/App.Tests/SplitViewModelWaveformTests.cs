@@ -40,15 +40,31 @@ public sealed class SplitViewModelWaveformTests
     /// <see cref="TaskCompletionSource{T}"/> so a test can hold extraction open, assert the loading
     /// state, then release it with a peak array (band shown) or <c>null</c> (band hidden). Records the
     /// bucket counts requested and every <see cref="Clear"/> call so the stale-guard + cache-sweep
-    /// behaviour is observable. Honours cancellation so a superseded request surfaces as cancelled.
+    /// behaviour is observable. Honours cancellation so a superseded request surfaces as cancelled, unless
+    /// <see cref="IgnoreCancellation"/> is set (T-264).
     /// </summary>
-    private sealed class GatedWaveformService : IWaveformService
+    internal sealed class GatedWaveformService : IWaveformService
     {
         private readonly Dictionary<string, TaskCompletionSource<float[]?>> _gates = new(StringComparer.Ordinal);
+
+        /// <summary>T-264: skip the registration that cancels the gate when the VM's token is cancelled — a service that ignores its token.</summary>
+        public bool IgnoreCancellation { get; init; }
+
+        /// <summary>
+        /// T-264: build each gate without <see cref="TaskCreationOptions.RunContinuationsAsynchronously"/>, so <see cref="Release"/>
+        /// runs the VM's continuation inline on the calling thread (the test thread, where the pump is the current context).
+        /// </summary>
+        public bool InlineRelease { get; init; }
 
         public List<string> Requests { get; } = new();
 
         public List<int> RequestedBuckets { get; } = new();
+
+        /// <summary>T-264: the token each request was handed, in request order (parallel to <see cref="Requests"/>).</summary>
+        public List<CancellationToken> RequestTokens { get; } = new();
+
+        /// <summary>T-264: called inside <see cref="GetPeaksAsync"/> after the request is recorded, before it returns.</summary>
+        public Action<string>? OnRequest { get; set; }
 
         public List<string> Cleared { get; } = new();
 
@@ -58,8 +74,14 @@ public sealed class SplitViewModelWaveformTests
         {
             Requests.Add(inputPath);
             RequestedBuckets.Add(buckets);
+            RequestTokens.Add(ct);
             var tcs = Gate(inputPath);
-            ct.Register(() => tcs.TrySetCanceled(ct));
+            if (!IgnoreCancellation)
+            {
+                ct.Register(() => tcs.TrySetCanceled(ct));
+            }
+
+            OnRequest?.Invoke(inputPath);
             return tcs.Task;
         }
 
@@ -70,11 +92,18 @@ public sealed class SplitViewModelWaveformTests
         /// <summary>Release the gated extraction for <paramref name="path"/> with a result (peaks or null).</summary>
         public void Release(string path, float[]? peaks) => Gate(path).TrySetResult(peaks);
 
+        /// <summary>T-264: fault the gated extraction for <paramref name="path"/> (a service that throws instead of returning null).</summary>
+        public void Fail(string path, Exception ex) => Gate(path).TrySetException(ex);
+
+        /// <summary>T-264: cancel the gated extraction for <paramref name="path"/> without the VM's token (a task that ends cancelled on its own).</summary>
+        public void CancelGate(string path) => Gate(path).TrySetCanceled();
+
         private TaskCompletionSource<float[]?> Gate(string path)
         {
             if (!_gates.TryGetValue(path, out var tcs))
             {
-                tcs = new TaskCompletionSource<float[]?>(TaskCreationOptions.RunContinuationsAsynchronously);
+                tcs = new TaskCompletionSource<float[]?>(
+                    InlineRelease ? TaskCreationOptions.None : TaskCreationOptions.RunContinuationsAsynchronously);
                 _gates[path] = tcs;
             }
 
@@ -156,7 +185,7 @@ public sealed class SplitViewModelWaveformTests
     /// the continuation runs deterministically on the test thread. <see cref="RunUntil"/> drains posted
     /// callbacks until the predicate holds (or a timeout).
     /// </summary>
-    private sealed class Pump : SynchronizationContext
+    internal sealed class Pump : SynchronizationContext
     {
         private readonly System.Collections.Concurrent.BlockingCollection<(SendOrPostCallback cb, object? state)> _queue = new();
 

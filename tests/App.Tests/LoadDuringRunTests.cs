@@ -55,7 +55,7 @@ public sealed class LoadDuringRunTests : IDisposable
     /// A split engine that parks inside <see cref="SplitAsync"/> until released, exposing the token it
     /// was handed. Holding the run open is the only way to observe what a concurrent load does to it.
     /// </summary>
-    private sealed class ParkedSplitEngine : ISplitEngine
+    internal sealed class ParkedSplitEngine : ISplitEngine
     {
         private readonly TaskCompletionSource _release = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly TaskCompletionSource _entered = new(TaskCreationOptions.RunContinuationsAsynchronously);
