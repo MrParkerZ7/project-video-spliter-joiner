@@ -24,7 +24,7 @@ public sealed class MainViewModelBulkTabRoutingTests
 {
     // ---- Minimal fakes (Bulk fakes reused from BulkTestFakes.cs) -----------------------------
 
-    private sealed class NoOpJoinEngine : IJoinEngine
+    internal sealed class NoOpJoinEngine : IJoinEngine
     {
         public Task<CompatReport> CheckCompatibilityAsync(IReadOnlyList<string> inputPaths, CancellationToken ct = default)
             => Task.FromResult(CompatReport.Ok());
