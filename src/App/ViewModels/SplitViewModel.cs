@@ -441,18 +441,23 @@ public sealed class SplitViewModel : ObservableObject
                 return;
             }
 
+            // T-276 — whichever way this flips, a stored bin flag of true is stale: either it is the
+            // disarm (tick-both → untick-this → re-tick-this would silently re-enable PERMANENT deletion
+            // on consent given for a configuration that no longer existed; T-156 found this on Bulk Cut
+            // and it is subtle enough to re-lose), or it came from an inconsistent file (auto-delete off,
+            // bin flag on) and must not arm permanent deletion on a consent nobody gave. It is written
+            // to the SETTING directly, because the getter is gated on this very flag and would read
+            // false and skip the write. Arming goes only through AutoEmptyRecycleBin's one question.
+            if (_settings.SplitAutoEmptyRecycleBin == true)
+            {
+                _settings.SplitAutoEmptyRecycleBin = false;
+            }
+
             _settings.SplitAutoDeleteSource = value;
             OnPropertyChanged();
             OnPropertyChanged(nameof(CanAutoEmptyRecycleBin));
+            OnPropertyChanged(nameof(AutoEmptyRecycleBin));
             OnPropertyChanged(nameof(DestructiveOutputNote));
-
-            if (!value)
-            {
-                // Disarm the bin box too. Without this, tick-both → untick-this → re-tick-this would
-                // silently re-enable PERMANENT deletion on consent given for a configuration that no
-                // longer existed. T-156 found this on Bulk Cut and it is subtle enough to re-lose.
-                AutoEmptyRecycleBin = false;
-            }
         }
     }
 
@@ -467,9 +472,20 @@ public sealed class SplitViewModel : ObservableObject
     /// </summary>
     public bool AutoEmptyRecycleBin
     {
-        get => _settings.SplitAutoEmptyRecycleBin ?? false;
+        // T-276 — reads off while auto-delete is off, whatever the file says; reading never writes.
+        get => AutoDeleteSource && (_settings.SplitAutoEmptyRecycleBin ?? false);
         set
         {
+            if (!value && _settings.SplitAutoEmptyRecycleBin == true)
+            {
+                // Clear the stored flag itself: the gated getter reads false while auto-delete is off,
+                // and a comparison against it would skip the write and leave a stale true behind.
+                _settings.SplitAutoEmptyRecycleBin = false;
+                OnPropertyChanged();
+                OnPropertyChanged(nameof(DestructiveOutputNote));
+                return;
+            }
+
             if (AutoEmptyRecycleBin == value)
             {
                 return;

@@ -334,4 +334,102 @@ public sealed class SplitAutoDeleteTests : IDisposable
         var act = () => vm.EmptyRecycleBinAction();
         act.Should().NotThrow();
     }
+
+    // ---- T-276: the bin flag reads off while auto-delete is off (SPEC-010 I62, R62 reading B) -----
+
+    private (SplitViewModel Vm, FakeSettings Settings, List<string?> Raised, Func<int> Asked) Inconsistent(
+        bool autoDelete, bool bin)
+    {
+        var settings = new FakeSettings { SplitAutoDeleteSource = autoDelete, SplitAutoEmptyRecycleBin = bin };
+        var vm = new SplitViewModel(
+            new BulkFakeProbe(), new ScriptedSplitEngine(Array.Empty<string>()), player: null, settings,
+            originalDisposer: new RecordingDisposer());
+        var raised = new List<string?>();
+        vm.PropertyChanged += (_, e) => raised.Add(e.PropertyName);
+        var asked = 0;
+        vm.ConfirmPermanentDeletion = () => { asked++; return true; };
+        return (vm, settings, raised, () => asked);
+    }
+
+    [Trait("serves-spec", "SPEC-010")]
+    [Fact]
+    public void AnInconsistentFile_ReadsTheBinFlagOffAndSaysNothing_WithoutWritingTheSetting()
+    {
+        var (vm, settings, _, _) = Inconsistent(autoDelete: false, bin: true);
+
+        vm.AutoEmptyRecycleBin.Should().BeFalse("the bin flag is meaningless while auto-delete is off");
+        vm.DestructiveOutputNote.Should().BeNull("nothing destructive is armed");
+        settings.SplitAutoEmptyRecycleBin.Should().BeTrue("reading never writes the settings file");
+    }
+
+    [Trait("serves-spec", "SPEC-010")]
+    [Fact]
+    public void BothStoredOn_ReadsArmed_AndTheNoteSaysPermanent()
+    {
+        var (vm, _, _, _) = Inconsistent(autoDelete: true, bin: true);
+
+        vm.AutoEmptyRecycleBin.Should().BeTrue();
+        vm.DestructiveOutputNote.Should().Contain("PERMANENT");
+    }
+
+    [Trait("serves-spec", "SPEC-010")]
+    [Fact]
+    public void FromAnInconsistentFile_TurningAutoDeleteOnNeverArmsTheStaleBinFlag_AndRaisesBoth()
+    {
+        var (vm, settings, raised, asked) = Inconsistent(autoDelete: false, bin: true);
+
+        vm.AutoDeleteSource = true;
+
+        raised.Should().Contain(nameof(SplitViewModel.AutoEmptyRecycleBin));
+        raised.Should().Contain(nameof(SplitViewModel.DestructiveOutputNote));
+        vm.AutoEmptyRecycleBin.Should().BeFalse("a stale true must not arm permanent deletion");
+        settings.SplitAutoEmptyRecycleBin.Should().BeFalse("the stale true is written false first");
+        vm.DestructiveOutputNote.Should().Contain("Recycle Bin").And.NotContain("PERMANENT");
+        asked().Should().Be(0, "nothing asked yet");
+
+        vm.AutoEmptyRecycleBin = true;   // arming goes through I63's one question
+        asked().Should().Be(1);
+        vm.AutoEmptyRecycleBin.Should().BeTrue();
+        vm.DestructiveOutputNote.Should().Contain("PERMANENT");
+    }
+
+    [Trait("serves-spec", "SPEC-010")]
+    [Fact]
+    public void FromAnInconsistentFile_ARefusedQuestionKeepsTheBinFlagOff()
+    {
+        var (vm, settings, _, _) = Inconsistent(autoDelete: false, bin: true);
+        vm.ConfirmPermanentDeletion = () => false;
+
+        vm.AutoDeleteSource = true;
+        vm.AutoEmptyRecycleBin = true;
+
+        vm.AutoEmptyRecycleBin.Should().BeFalse();
+        settings.SplitAutoEmptyRecycleBin.Should().NotBe(true);
+    }
+
+    [Trait("serves-spec", "SPEC-010")]
+    [Fact]
+    public void TurningAutoDeleteOff_RaisesTheBinFlagAndTheNote_AndWritesTheStoredFlagOff()
+    {
+        var (vm, settings, raised, _) = Inconsistent(autoDelete: true, bin: true);
+
+        vm.AutoDeleteSource = false;
+
+        raised.Should().Contain(nameof(SplitViewModel.AutoEmptyRecycleBin));
+        raised.Should().Contain(nameof(SplitViewModel.DestructiveOutputNote));
+        settings.SplitAutoEmptyRecycleBin.Should().BeFalse(
+            "the disarm writes the setting itself; it must not go through the gated getter");
+        vm.DestructiveOutputNote.Should().BeNull();
+    }
+
+    [Trait("serves-spec", "SPEC-010")]
+    [Fact]
+    public void ClearingTheBinFlagWhileAutoDeleteIsOff_StillWritesTheStoredFlagOff()
+    {
+        var (vm, settings, _, _) = Inconsistent(autoDelete: false, bin: true);
+
+        vm.AutoEmptyRecycleBin = false;
+
+        settings.SplitAutoEmptyRecycleBin.Should().BeFalse("a stale stored true is cleared, not skipped");
+    }
 }
