@@ -418,4 +418,108 @@ public sealed class ProfileBackupTests : IDisposable
         plan.New.Should().ContainSingle("the row is planned, as it was before T-271")
             .Which.IntroFromStart.Should().Be(TimeSpan.MaxValue);
     }
+
+    // ---- T-274 (SPEC-007 I86): a negative offset skips the row, it is never clamped to 0 ----------
+
+    private ProfileBackup.ImportPlan PlanOf(string json)
+    {
+        var backup = Path_("backup-" + Guid.NewGuid().ToString("N") + ".json");
+        File.WriteAllText(backup, json);
+        return ProfileBackup.Plan(backup, Array.Empty<CutProfile>());
+    }
+
+    /// <summary>T-274 (owner 2026-12-04, SPEC-007 fork 2, reading a): a row with a negative intro and outro is skipped, its sibling is planned.</summary>
+    [Trait("serves-spec", "SPEC-007")]
+    [Fact]
+    public void ARowWithANegativeIntroAndOutro_IsSkipped_AndItsSiblingIsPlanned()
+    {
+        var plan = PlanOf("""{"version":1,"profiles":[{"name":"Neg","introSeconds":-5,"outroSeconds":-2},{"name":"Fine","introSeconds":5}]}""");
+
+        plan.Failed.Should().BeFalse("one bad row does not condemn the file");
+        plan.New.Select(p => p.Name).Should().Equal(new[] { "Fine" });
+        plan.Colliding.Should().BeEmpty();
+    }
+
+    [Trait("serves-spec", "SPEC-007")]
+    [Fact]
+    public void ARowWithAValidIntroAndANegativeOutro_IsSkipped()
+    {
+        var plan = PlanOf("""{"version":1,"profiles":[{"name":"NegOutro","introSeconds":5,"outroSeconds":-2},{"name":"Fine","introSeconds":5}]}""");
+
+        plan.New.Select(p => p.Name).Should().Equal(new[] { "Fine" }, "a negative outro is not clamped to 0 (it would keep nothing)");
+    }
+
+    [Trait("serves-spec", "SPEC-007")]
+    [Fact]
+    public void ARowWithANegativeIntroAndNoOutro_IsSkipped()
+    {
+        var plan = PlanOf("""{"version":1,"profiles":[{"name":"NegIntro","introSeconds":-5},{"name":"Fine","introSeconds":5}]}""");
+
+        plan.New.Select(p => p.Name).Should().Equal(new[] { "Fine" }, "a negative intro is not clamped to 0");
+    }
+
+    [Trait("serves-spec", "SPEC-007")]
+    [Fact]
+    public void ZeroOffsets_AreNotNegative_AndAreStillPlanned()
+    {
+        var plan = PlanOf("""{"version":1,"profiles":[{"name":"Zero","introSeconds":0,"outroSeconds":0}]}""");
+
+        var profile = plan.New.Should().ContainSingle().Which;
+        profile.IntroFromStart.Should().Be(TimeSpan.Zero);
+        profile.OutroFromEnd.Should().Be(TimeSpan.Zero);
+    }
+
+    [Trait("serves-spec", "SPEC-007")]
+    [Fact]
+    public void AnAbsentOutro_IsNull_NotNegative()
+    {
+        var plan = PlanOf("""{"version":1,"profiles":[{"name":"NoOutro","introSeconds":5}]}""");
+
+        plan.New.Should().ContainSingle().Which.OutroFromEnd.Should().BeNull();
+    }
+
+    [Trait("serves-spec", "SPEC-007")]
+    [Fact]
+    public void NegativeZero_IsZero_NotNegative_ForBothOffsets()
+    {
+        var plan = PlanOf("""{"version":1,"profiles":[{"name":"NegZero","introSeconds":-0.0,"outroSeconds":-0.0}]}""");
+
+        var profile = plan.New.Should().ContainSingle("-0.0 is not < 0").Which;
+        profile.IntroFromStart.Should().Be(TimeSpan.Zero);
+        profile.OutroFromEnd.Should().Be(TimeSpan.Zero);
+    }
+
+    [Trait("serves-spec", "SPEC-007")]
+    [Fact]
+    public void AFileOfOnlyNegativeRows_PlansNothing_AndApplyingItWritesNothing()
+    {
+        var plan = PlanOf("""{"version":1,"profiles":[{"name":"A","introSeconds":-1},{"name":"B","introSeconds":5,"outroSeconds":-1}]}""");
+
+        plan.Failed.Should().BeFalse();
+        plan.New.Should().BeEmpty();
+        plan.Colliding.Should().BeEmpty();
+        plan.Total.Should().Be(0);
+
+        var settings = new AppSettings(Path_("settings.json"));
+        var (written, restored) = ProfileBackup.Apply(plan, settings, NewStore(), includeColliding: true);
+
+        written.Should().Be(0);
+        restored.Should().Be(0);
+        settings.CutProfiles.Should().BeEmpty();
+    }
+
+    [Trait("serves-spec", "SPEC-007")]
+    [Fact]
+    public void PlanningANegativeRowFile_WritesNothingOnDisk()
+    {
+        var backup = Path_("neg.json");
+        File.WriteAllText(backup, """{"version":1,"profiles":[{"name":"Neg","introSeconds":-5}]}""");
+        var before = File.ReadAllBytes(backup);
+        var filesBefore = Directory.GetFileSystemEntries(_dir).Length;
+
+        ProfileBackup.Plan(backup, Array.Empty<CutProfile>());
+
+        File.ReadAllBytes(backup).Should().Equal(before);
+        Directory.GetFileSystemEntries(_dir).Length.Should().Be(filesBefore);
+    }
 }

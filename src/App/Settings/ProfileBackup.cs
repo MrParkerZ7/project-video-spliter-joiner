@@ -221,8 +221,8 @@ public static class ProfileBackup
             try
             {
                 // T-271: an offset is read back to the nearest tick, never truncated; a value no TimeSpan can hold
-                // skips the row, as the throw it replaces did.
-                if (!SecondsCodec.TryToTimeSpan(Math.Max(0, entry.IntroSeconds), out var intro))
+                // skips the row, as the throw it replaces did. T-274: a negative offset skips the row too, never clamped to 0 (SPEC-007 I86).
+                if (!SecondsCodec.TryToTimeSpan(entry.IntroSeconds, out var intro))
                 {
                     continue;
                 }
@@ -230,7 +230,7 @@ public static class ProfileBackup
                 TimeSpan? outro = null;
                 if (entry.OutroSeconds is { } o)
                 {
-                    if (!SecondsCodec.TryToTimeSpan(Math.Max(0, o), out var parsedOutro))
+                    if (!SecondsCodec.TryToTimeSpan(o, out var parsedOutro))
                     {
                         continue;
                     }
