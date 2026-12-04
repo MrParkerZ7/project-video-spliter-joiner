@@ -311,7 +311,7 @@ public sealed class SplitEngine : ISplitEngine
         var segmentTimes = ToMuxerSegmentTimes(plan.InteriorSnappedCuts, video?.StartTime ?? info.StartTime);
         var delta = HalfFrameDelta(video?.FrameRate);
 
-        var args = SplitArgsBuilder.SegmentMuxer(req.InputPath, segmentTimes, tempPattern, delta);
+        var args = SplitArgsBuilder.SegmentMuxer(FfmpegInputPath(req), segmentTimes, tempPattern, delta);
         AssertCopyInvariant(args);
 
         // T-069: the muxer stays a SINGLE ffmpeg pass. The runner reports one monotonic overall
@@ -440,7 +440,7 @@ public sealed class SplitEngine : ISplitEngine
             var anchor = await AnchorAsync(
                 req.InputPath, container, planned.SnappedStart, sel.OneBasedIndex, keyframes, sourceStartTime + fileDuration, warnings, ct)
                 .ConfigureAwait(false);
-            var args = SplitArgsBuilder.PerSegment(req.InputPath, planned.SnappedStart, end, sourceStartTime, tempFile, anchor);
+            var args = SplitArgsBuilder.PerSegment(FfmpegInputPath(req), planned.SnappedStart, end, sourceStartTime, tempFile, anchor);
             AssertCopyInvariant(args);
 
             // T-069: per-part progress is NATURAL here — one ffmpeg run == one part. Wrap this run's
@@ -516,6 +516,14 @@ public sealed class SplitEngine : ISplitEngine
 
         return choice.Outcome == SeekAim.Outcome.Anchored ? choice.Aim : null;
     }
+
+    /// <summary>
+    /// T-272 (SPEC-001 I22): the input path as ffmpeg is handed it — the full path. The copy-invariant guard compares every
+    /// token with <see cref="SplitArgsBuilder.ForbiddenEncoderTokens"/>, and a relative input called <c>aac</c> or <c>h264</c>
+    /// used to equal one and be refused as a re-encode. A full path always holds a folder separator, so no path token can
+    /// equal a bare flag or codec name. Messages keep naming <see cref="SplitRequest.InputPath"/> as the user gave it.
+    /// </summary>
+    private static string FfmpegInputPath(SplitRequest req) => Path.GetFullPath(req.InputPath);
 
     /// <summary>Assert the stream-copy invariant at runtime (not just in tests) before launching ffmpeg.</summary>
     private static void AssertCopyInvariant(FfmpegArgs args)
