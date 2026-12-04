@@ -256,7 +256,7 @@ powershell -File packaging/package.ps1        # produces dist/VideoSplitJoiner-v
   (see `FfmpegTestBinaries.SkipIfMissing`), so a machine without FFmpeg still runs green. FFmpeg
   binaries are **not committed** — the test path references them as an override; packaging copies
   them in from `-FfmpegSource`.
-- `Directory.Build.props` holds `<Version>` (currently `1.2.0`; `1.0.0` shipped 2026-08-26).
+- `Directory.Build.props` holds `<Version>` (currently `1.3.0`; `1.0.0` shipped 2026-08-26, `1.1.0` 2026-08-29; `1.2.0` was prepared but never published, and `1.3.0` carries it).
 - **Performance timings go in a ticket's Build log via `bench/`, never into a test assertion (T-137); the bench
   only ever opens files it generated.** `bench fixtures` builds its synthetic matrix under its own fixture root
   (default `%TEMP%\vsj-bench-fixtures`), and every scenario's input passes the root's guard, which refuses any
