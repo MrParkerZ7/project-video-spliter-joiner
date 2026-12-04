@@ -493,7 +493,9 @@ public sealed class SplitViewModel : ObservableObject
 
             if (value)
             {
-                if (!AutoDeleteSource || !ConfirmPermanentDeletion())
+                // AutoDeleteSource is read again after the question: the callback is host code and may
+                // have turned auto-delete off, and a yes must not store bin-on beside auto-delete-off.
+                if (!AutoDeleteSource || !ConfirmPermanentDeletion() || !AutoDeleteSource)
                 {
                     OnPropertyChanged();   // snap the checkbox back
                     return;

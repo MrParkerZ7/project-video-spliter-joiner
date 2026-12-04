@@ -130,14 +130,17 @@ public sealed class SplitAutoDeleteTests : IDisposable
     [Fact]
     public void TheBinBoxCannotBeArmedOnItsOwn()
     {
-        var (vm, _, _, _, _) = Ready();
-        vm.ConfirmPermanentDeletion = () => true;   // even with consent available
+        var (vm, _, settings, _, _) = Ready();
+        var asked = 0;
+        vm.ConfirmPermanentDeletion = () => { asked++; return true; };   // even with consent available
 
         vm.AutoEmptyRecycleBin = true;
 
         vm.AutoEmptyRecycleBin.Should().BeFalse(
             "emptying the bin frees nothing this app put there unless auto-delete is also on");
         vm.CanAutoEmptyRecycleBin.Should().BeFalse("and the checkbox is disabled to say so");
+        settings.SplitAutoEmptyRecycleBin.Should().NotBe(true, "nothing was stored");
+        asked.Should().Be(0, "the question is not even asked while auto-delete is off");
     }
 
     [Trait("serves-spec", "SPEC-010")]
@@ -380,6 +383,7 @@ public sealed class SplitAutoDeleteTests : IDisposable
 
         vm.AutoDeleteSource = true;
 
+        raised.Should().Contain(nameof(SplitViewModel.CanAutoEmptyRecycleBin));
         raised.Should().Contain(nameof(SplitViewModel.AutoEmptyRecycleBin));
         raised.Should().Contain(nameof(SplitViewModel.DestructiveOutputNote));
         vm.AutoEmptyRecycleBin.Should().BeFalse("a stale true must not arm permanent deletion");
@@ -415,6 +419,7 @@ public sealed class SplitAutoDeleteTests : IDisposable
 
         vm.AutoDeleteSource = false;
 
+        raised.Should().Contain(nameof(SplitViewModel.CanAutoEmptyRecycleBin));
         raised.Should().Contain(nameof(SplitViewModel.AutoEmptyRecycleBin));
         raised.Should().Contain(nameof(SplitViewModel.DestructiveOutputNote));
         settings.SplitAutoEmptyRecycleBin.Should().BeFalse(
@@ -431,5 +436,37 @@ public sealed class SplitAutoDeleteTests : IDisposable
         vm.AutoEmptyRecycleBin = false;
 
         settings.SplitAutoEmptyRecycleBin.Should().BeFalse("a stale stored true is cleared, not skipped");
+    }
+
+    [Trait("serves-spec", "SPEC-010")]
+    [Fact]
+    public void UntickingTheBinBoxWhileAutoDeleteIsOn_RaisesBothAndDropsThePermanentWording()
+    {
+        var (vm, settings, raised, _) = Inconsistent(autoDelete: true, bin: false);
+        vm.AutoEmptyRecycleBin = true;   // armed through a yes to the question
+        vm.AutoEmptyRecycleBin.Should().BeTrue("precondition");
+        raised.Clear();
+
+        vm.AutoEmptyRecycleBin = false;
+
+        raised.Should().Contain(nameof(SplitViewModel.AutoEmptyRecycleBin));
+        raised.Should().Contain(nameof(SplitViewModel.DestructiveOutputNote));
+        vm.DestructiveOutputNote.Should().Contain("Recycle Bin").And.NotContain("PERMANENT");
+        settings.SplitAutoEmptyRecycleBin.Should().BeFalse();
+        vm.AutoDeleteSource.Should().BeTrue("only the bin box was cleared");
+    }
+
+    [Trait("serves-spec", "SPEC-010")]
+    [Fact]
+    public void AutoDeleteTurnedOffInsideTheQuestion_ThenAYes_StoresNoBinFlag()
+    {
+        var (vm, settings, _, _) = Inconsistent(autoDelete: true, bin: false);
+        vm.ConfirmPermanentDeletion = () => { vm.AutoDeleteSource = false; return true; };
+
+        vm.AutoEmptyRecycleBin = true;
+
+        settings.SplitAutoEmptyRecycleBin.Should().NotBe(true, "a yes must not arm bin-on beside auto-delete-off");
+        vm.AutoEmptyRecycleBin.Should().BeFalse();
+        vm.AutoDeleteSource.Should().BeFalse();
     }
 }
