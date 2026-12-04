@@ -1296,6 +1296,23 @@ public sealed class BulkItemViewModel : ObservableObject
         OnPropertyChanged(nameof(Warning));
     }
 
+    /// <summary>
+    /// T-277 / T-278 (SPEC-011 I45): a row the run queued that no ledger entry settled — the engine threw, or its result
+    /// left the row out — drops back to its computed pre-batch state, as a <see cref="ItemOutcome.NotStarted"/> entry does
+    /// (I46), so it is re-runnable and never left reading Queued or Running. A row the ledger settled is left alone.
+    /// </summary>
+    internal void RevertUnsettledBatchState()
+    {
+        if (_batchState is not (RowState.Queued or RowState.Running))
+        {
+            return;
+        }
+
+        _batchState = null;
+        Progress = 0;
+        OnPropertyChanged(nameof(RowState));
+    }
+
     /// <summary>Clear the batch phase overlay back to the computed pre-batch state (on Clear / reset).</summary>
     internal void ResetBatchState()
     {

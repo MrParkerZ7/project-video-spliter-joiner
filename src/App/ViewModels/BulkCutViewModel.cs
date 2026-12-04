@@ -54,6 +54,12 @@ public enum BulkBatchState
 
     /// <summary>A batch disk pre-flight blocked the whole run before any ffmpeg ran.</summary>
     Blocked,
+
+    /// <summary>
+    /// T-277 (SPEC-011 I45/I47): the run failed before the engine returned a result — the engine threw. The rows it
+    /// queued are back in their computed states; the operation carries the mapped error (SPEC-016).
+    /// </summary>
+    Failed,
 }
 
 /// <summary>
@@ -2986,7 +2992,14 @@ public sealed class BulkCutViewModel : ObservableObject
                 : null, // Completed / CompletedWithFailures are NOT op-level failures
             runningStatus: "Trimming…").ConfigureAwait(true);
 
-        BatchState = MapOutcome(batch);
+        // T-277 (SPEC-011 I45/I47): no ledger came back, so the engine threw — every row was queued above. Nothing the user
+        // can see was started: the rows go back to their computed states, and the state names the failure (or the cancel).
+        if (batch is null)
+        {
+            RevertUnsettledRows(rows);
+        }
+
+        BatchState = batch is not null ? MapOutcome(batch) : NoLedgerState();
         _runReport = BatchState == BulkBatchState.Completed ? Operation.ResultSummary : null;
         RaiseRunState();
 
@@ -3041,6 +3054,7 @@ public sealed class BulkCutViewModel : ObservableObject
             LastRunOutputPath = null;
 
             BatchResult? batch = null;
+            var rowsQueued = false; // T-277: from here on, a run with no ledger has rows to put back
 
             await Operation.RunWithResultAsync<BatchResult?>(
                 work: async (overallProgress, ct) =>
@@ -3086,6 +3100,8 @@ public sealed class BulkCutViewModel : ObservableObject
                         {
                             row.MarkQueued();
                         }
+
+                        rowsQueued = true;
 
                         // I-D: the wait is never counted in the time left.
                         Operation.RestartEstimate(TimeSpan.FromSeconds(rows.Sum(r => r.KeptDuration!.Value.TotalSeconds)));
@@ -3134,10 +3150,19 @@ public sealed class BulkCutViewModel : ObservableObject
                         : null,
                 runningStatus: WaitingForScansStatus(scope.Count(r => r.IsVerdictPending))).ConfigureAwait(true);
 
+            // T-277 (SPEC-011 I45/I47): rows were queued but no ledger came back — the engine threw. As on the direct run,
+            // the rows go back to their computed states and the state names the failure (or the cancel).
+            if (batch is null && rowsQueued)
+            {
+                RevertUnsettledRows(rows);
+            }
+
             // I-F: cancelled while waiting (or every row it waited for removed) — no batch ran, nothing was touched.
             BatchState = batch is not null
                 ? MapOutcome(batch)
-                : Operation.State == OperationState.Cancelled ? BulkBatchState.Cancelled : BulkBatchState.Idle;
+                : rowsQueued
+                    ? NoLedgerState()
+                    : Operation.State == OperationState.Cancelled ? BulkBatchState.Cancelled : BulkBatchState.Idle;
             _runReport = BatchState == BulkBatchState.Completed ? Operation.ResultSummary : null;
         }
         finally
@@ -3299,6 +3324,26 @@ public sealed class BulkCutViewModel : ObservableObject
         BatchOutcome.Blocked => BulkBatchState.Blocked,
         _ => BulkBatchState.Idle,
     };
+
+    /// <summary>
+    /// T-277 (SPEC-011 I47): the state of a run that queued its rows but got no ledger back — the engine threw. A cancel
+    /// that surfaced as an exception is still <see cref="BulkBatchState.Cancelled"/>; anything else is
+    /// <see cref="BulkBatchState.Failed"/>, never <see cref="BulkBatchState.Idle"/>.
+    /// </summary>
+    private BulkBatchState NoLedgerState() =>
+        Operation.State == OperationState.Cancelled ? BulkBatchState.Cancelled : BulkBatchState.Failed;
+
+    /// <summary>
+    /// T-277 / T-278 (SPEC-011 I45): put every row of the run that no ledger entry settled back to its computed state
+    /// (<see cref="BulkItemViewModel.RevertUnsettledBatchState"/>), so no row is left reading Queued or Running.
+    /// </summary>
+    private static void RevertUnsettledRows(IEnumerable<BulkItemViewModel> rows)
+    {
+        foreach (var row in rows)
+        {
+            row.RevertUnsettledBatchState();
+        }
+    }
 
     /// <summary>
     /// One row's weight in the batch fraction (<see cref="WeightedOverall"/>, SPEC-011 I165): a row that will really be cut
