@@ -304,10 +304,8 @@ public sealed class AppSettingsScenarioTests : IDisposable
 
     // ---- SPEC-009 I18 / I21: saved profiles on disk -----------------------------------------------
 
-    // PENDING - committed skipped, tagged with its gap (T-270): this case FAILS against the current code. AppSettings writes an offset
-    // as TimeSpan.TotalSeconds and reads it with TimeSpan.FromSeconds(double), which truncates, so the profile reloads one tick short.
-    // The comparison stays exact, to the tick; remove the Skip when T-270 is decided.
-    [Fact(Skip = "SC-settings-R18-S1 · gap T-270: 0.043 s and 0.051 s reload one tick short")]
+    // T-270 / T-271: the reader rounds a persisted seconds value to the nearest tick, so the comparison is exact, to the tick.
+    [Fact]
     [Trait("case", "SC-settings-R18-S1")]
     [Trait("serves-spec", "SPEC-009")]
     public void SC_settings_R18_S1_OffsetsThatAreNotExactSeconds_ComeBackToTheTick()
@@ -323,10 +321,8 @@ public sealed class AppSettingsScenarioTests : IDisposable
         reloaded.Should().Be(saved, "the reload is the identical record");
     }
 
-    // PENDING - committed skipped, tagged with its gap (T-270): this case FAILS against the current code. AppSettings writes an offset
-    // as TimeSpan.TotalSeconds and reads it with TimeSpan.FromSeconds(double), which truncates, so the profile reloads one tick short.
-    // The comparison stays exact, to the tick; remove the Skip when T-270 is decided.
-    [Fact(Skip = "SC-settings-R18-S2 · gap T-270: whole-millisecond offsets reload one tick short")]
+    // T-270 / T-271: the reader rounds a persisted seconds value to the nearest tick, so the comparison is exact, to the tick.
+    [Fact]
     [Trait("case", "SC-settings-R18-S2")]
     [Trait("serves-spec", "SPEC-009")]
     public void SC_settings_R18_S2_TwoHundredWholeMillisecondProfiles_ReloadToTheTick_InSaveOrder()

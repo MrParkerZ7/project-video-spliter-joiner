@@ -220,10 +220,25 @@ public static class ProfileBackup
             CutProfile profile;
             try
             {
-                profile = new CutProfile(
-                    entry.Name.Trim(),
-                    TimeSpan.FromSeconds(Math.Max(0, entry.IntroSeconds)),
-                    entry.OutroSeconds is { } o ? TimeSpan.FromSeconds(Math.Max(0, o)) : null);
+                // T-271: an offset is read back to the nearest tick, never truncated; a value no TimeSpan can hold
+                // skips the row, as the throw it replaces did.
+                if (!SecondsCodec.TryToTimeSpan(Math.Max(0, entry.IntroSeconds), out var intro))
+                {
+                    continue;
+                }
+
+                TimeSpan? outro = null;
+                if (entry.OutroSeconds is { } o)
+                {
+                    if (!SecondsCodec.TryToTimeSpan(Math.Max(0, o), out var parsedOutro))
+                    {
+                        continue;
+                    }
+
+                    outro = parsedOutro;
+                }
+
+                profile = new CutProfile(entry.Name.Trim(), intro, outro);
             }
             catch
             {

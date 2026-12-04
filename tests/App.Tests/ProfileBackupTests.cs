@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using FluentAssertions;
@@ -334,5 +335,87 @@ public sealed class ProfileBackupTests : IDisposable
 
         File.GetLastWriteTimeUtc(dest).Should().Be(stamp, "planning is a read — it must not touch the file");
         settings.CutProfiles.Should().BeEmpty("and it must not apply anything either");
+    }
+
+    /// <summary>
+    /// SPEC-007 I12, I81 (T-271) — a restore reproduces the profile to the tick. A backup stores offsets as seconds
+    /// (a double); 0.043 s comes back as 429,999 ticks from a reader that truncates instead of rounding.
+    /// </summary>
+    [Trait("serves-spec", "SPEC-007")]
+    [Fact]
+    public void ARestoreReproducesTheOffsetsToTheTick_AndANoOutroProfileStaysNoOutro()
+    {
+        var dest = Path_("backup.json");
+        var both = new CutProfile("Ms", TimeSpan.FromTicks(430_000), TimeSpan.FromTicks(510_000)); // 0.043 s and 0.051 s
+        var introOnly = new CutProfile("Intro only", TimeSpan.FromTicks(430_000), null);
+        ProfileBackup.Export(new[] { both, introOnly }, dest);
+
+        var settingsFile = Path_("settings.json");
+        var settings = new AppSettings(settingsFile);
+        var plan = ProfileBackup.Plan(dest, settings.CutProfiles);
+        plan.Failed.Should().BeFalse();
+        ProfileBackup.Apply(plan, settings, NewStore(), includeColliding: false);
+
+        var restored = new AppSettings(settingsFile).CutProfiles;
+        restored.Should().Equal(new[] { both, introOnly }, "a restore reproduces each profile, to the tick, in order");
+        restored[0].IntroFromStart.Ticks.Should().Be(430_000);
+        restored[0].OutroFromEnd!.Value.Ticks.Should().Be(510_000);
+        restored[1].OutroFromEnd.Should().BeNull("a no-outro profile stays no-outro through a backup");
+    }
+
+    /// <summary>
+    /// T-271 — the top of <see cref="TimeSpan"/>'s range through a backup. Written against the truncating reader,
+    /// before T-271, to pin what the plan did with <c>TimeSpan.MaxValue</c>, so rounding cannot change it.
+    /// </summary>
+    [Trait("serves-spec", "SPEC-007")]
+    [Fact]
+    public void AProfileAtTheTopOfTheTimeSpanRange_IsPlannedAsItAlwaysWas()
+    {
+        var dest = Path_("backup.json");
+        ProfileBackup.Export(new[] { new CutProfile("Max", TimeSpan.MaxValue, TimeSpan.MaxValue) }, dest);
+
+        var plan = ProfileBackup.Plan(dest, Array.Empty<CutProfile>());
+
+        plan.Failed.Should().BeFalse();
+        plan.New.Should().ContainSingle("the row is planned, as it was before T-271");
+        plan.New[0].IntroFromStart.Should().Be(TimeSpan.MaxValue);
+        plan.New[0].OutroFromEnd.Should().Be(TimeSpan.MaxValue);
+    }
+
+    /// <summary>
+    /// SPEC-007 I86 (T-271) — an OUTRO too large for any <see cref="TimeSpan"/> skips its row, as an oversized intro does
+    /// (<c>SC-cut-profiles-R86-F1</c>), and never imports as a profile with no outro or a zero one. The reader used to
+    /// throw on it and skip the row; the rounding reader refuses it and skips the row the same way.
+    /// </summary>
+    [Trait("serves-spec", "SPEC-007")]
+    [Fact]
+    public void ARowWhoseOutroOverflows_IsSkipped_AndItsSiblingIsPlanned()
+    {
+        var backup = Path_("backup.json");
+        File.WriteAllText(backup, """{"version":1,"profiles":[{"name":"Huge","introSeconds":5,"outroSeconds":1e300},{"name":"Fine","introSeconds":5}]}""");
+
+        var plan = ProfileBackup.Plan(backup, Array.Empty<CutProfile>());
+
+        plan.Failed.Should().BeFalse("one bad row does not condemn the file");
+        plan.New.Select(p => p.Name).Should().Equal(new[] { "Fine" }, "the row whose outro overflows is skipped, not imported without it");
+    }
+
+    /// <summary>
+    /// T-271 — a backup offset one double above <c>TimeSpan.MaxValue.TotalSeconds</c> still multiplies to exactly 2^63
+    /// ticks. The old reader planned it as <see cref="TimeSpan.MaxValue"/>, and so does the rounding one: the row is not
+    /// skipped (one step further up, the old reader threw and the row was skipped, as it still is).
+    /// </summary>
+    [Trait("serves-spec", "SPEC-007")]
+    [Fact]
+    public void ABackupOffsetJustAboveTheLargestTimeSpansSeconds_IsStillPlannedAsTheLargest()
+    {
+        var seconds = Math.BitIncrement(TimeSpan.MaxValue.TotalSeconds).ToString("R", CultureInfo.InvariantCulture);
+        var backup = Path_("backup.json");
+        File.WriteAllText(backup, "{\"version\":1,\"profiles\":[{\"name\":\"Top\",\"introSeconds\":" + seconds + "}]}");
+
+        var plan = ProfileBackup.Plan(backup, Array.Empty<CutProfile>());
+
+        plan.New.Should().ContainSingle("the row is planned, as it was before T-271")
+            .Which.IntroFromStart.Should().Be(TimeSpan.MaxValue);
     }
 }

@@ -552,7 +552,8 @@ public sealed class AppSettings : IAppSettings
     /// <see cref="TimeSpan.FromSeconds(double)"/> could not represent — NaN, infinity, negative, OR a
     /// finite-but-out-of-range magnitude such as <c>1e300</c>. The last case is the one that mattered:
     /// it passes a naive finite/non-negative check yet throws on conversion, and that throw used to
-    /// escape the profile-mapping loop and take every VALID sibling profile down with it.
+    /// escape the profile-mapping loop and take every VALID sibling profile down with it. The value is read back to the
+    /// nearest tick (<see cref="SecondsCodec"/>, T-271), not truncated as <see cref="TimeSpan.FromSeconds(double)"/> does.
     /// </summary>
     private static bool TryToSeconds(double value, out TimeSpan result)
     {
@@ -564,8 +565,7 @@ public sealed class AppSettings : IAppSettings
 
         try
         {
-            result = TimeSpan.FromSeconds(value);
-            return true;
+            return SecondsCodec.TryToTimeSpan(value, out result);
         }
         catch (OverflowException)
         {

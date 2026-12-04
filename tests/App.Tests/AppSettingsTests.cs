@@ -487,6 +487,24 @@ public sealed class AppSettingsTests : IDisposable
         settings!.HorizontalSplitRatio.Should().BeNull("a NaN ratio maps to null on load, never a NaN/clamped number");
     }
 
+    /// <summary>
+    /// SPEC-009 I18, SPEC-007 I12 (T-271) — a profile offset in a file as every earlier version wrote it reads back to
+    /// the tick. 0.043 s is 430,000 ticks, but 0.043 * 1e7 is 429,999.99999999994 in double arithmetic, so a reader that
+    /// truncates to whole ticks (<see cref="TimeSpan.FromSeconds(double)"/> on .NET 8) loses one.
+    /// </summary>
+    [Trait("serves-spec", "SPEC-009")]
+    [Fact]
+    public void AProfileOffsetWrittenAsSeconds_ReadsBackToTheTick()
+    {
+        Directory.CreateDirectory(_dir);
+        File.WriteAllText(_file, "{ \"cutProfiles\": [ { \"name\": \"Ms\", \"introSeconds\": 0.043, \"outroSeconds\": 0.051 } ] }");
+
+        var profile = new AppSettings(_file).CutProfiles.Single();
+
+        profile.IntroFromStart.Ticks.Should().Be(430_000, "0.043 s is 430,000 ticks, not 429,999");
+        profile.OutroFromEnd!.Value.Ticks.Should().Be(510_000, "0.051 s is 510,000 ticks, not 509,999");
+    }
+
     // SPEC-009#I15 — the dirty-check setters skip re-persisting when assigned the current value. Delete
     // the file after a write, re-assign the SAME value, and assert the file is NOT rewritten.
     [Fact]

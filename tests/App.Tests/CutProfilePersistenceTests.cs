@@ -279,4 +279,22 @@ public sealed class CutProfilePersistenceTests : IDisposable
         settings.LastInputDir.Should().Be(@"D:\keep",
             "skipping one bad profile row must never degrade into the whole-file corrupt-JSON fallback — the sibling top-level fields survive");
     }
+
+    /// <summary>
+    /// T-271 — the top of <see cref="TimeSpan"/>'s range. <c>TimeSpan.MaxValue.TotalSeconds * 1e7</c> is exactly 2^63,
+    /// where a <c>long</c> cast overflows. This was written against the truncating reader, before T-271, to pin what it
+    /// did with that value, so rounding to the nearest tick cannot change it.
+    /// </summary>
+    [Trait("serves-spec", "SPEC-009")]
+    [Fact]
+    public void AProfileAtTheTopOfTheTimeSpanRange_ReloadsAsItAlwaysDid()
+    {
+        new AppSettings(_file).SaveProfile(new CutProfile("Max", TimeSpan.MaxValue, TimeSpan.MaxValue));
+
+        var reloaded = new AppSettings(_file).CutProfiles;
+
+        reloaded.Should().ContainSingle("the row loads, as it did before T-271");
+        reloaded[0].IntroFromStart.Should().Be(TimeSpan.MaxValue);
+        reloaded[0].OutroFromEnd.Should().Be(TimeSpan.MaxValue);
+    }
 }
