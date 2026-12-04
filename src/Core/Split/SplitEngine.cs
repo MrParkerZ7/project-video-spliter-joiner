@@ -159,6 +159,12 @@ public sealed class SplitEngine : ISplitEngine
         // The end of the file — used so the FINAL selected part extracts to EOF (omit -to).
         var fileDuration = duration;
 
+        // --- T-273 (SPEC-001 I38): refuse a pattern that gives two SELECTED parts one file, before anything is written. ---
+        // Each move would replace the part moved before it, leaving one file while the result lists every part. Overwrite
+        // does not make it valid. One selected part with a literal name (no {index}) is fine: the Bulk Cut kept-middle
+        // request is exactly that.
+        EnsureSelectedOutputNamesDiffer(req, selected);
+
         // --- Refuse to clobber existing outputs unless Overwrite (only the SELECTED outputs). ---
         if (!req.Overwrite)
         {
@@ -227,6 +233,26 @@ public sealed class SplitEngine : ISplitEngine
     /// Keeping the original index means a selected middle part is still named <c>…_part02</c>.
     /// </summary>
     private readonly record struct SelectedSegment(PlannedSegment Planned, int OneBasedIndex, bool IsFinalPart);
+
+    /// <summary>
+    /// T-273 (SPEC-001 I38): throw when two SELECTED parts render to the same output path (compared as the Windows file
+    /// system does, case ignored) — a naming pattern with no <c>{index}</c> and more than one part. Runs before the overwrite
+    /// check, the output folder's creation, the disk pre-flight and the temp dir, so a refused request writes nothing.
+    /// </summary>
+    private static void EnsureSelectedOutputNamesDiffer(SplitRequest req, IReadOnlyList<SelectedSegment> selected)
+    {
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var seg in selected)
+        {
+            if (!seen.Add(seg.Planned.OutputPath))
+            {
+                var pattern = string.IsNullOrWhiteSpace(req.NamingPattern) ? SplitRequest.DefaultNamingPattern : req.NamingPattern;
+                throw new SplitException(
+                    $"The naming pattern '{pattern}' gives more than one part the same file name " +
+                    $"('{Path.GetFileName(seg.Planned.OutputPath)}'). Add {{index}} to it.");
+            }
+        }
+    }
 
     /// <summary>
     /// Resolve the caller's <see cref="SplitRequest.SelectedSegmentIndices"/> against the computed
