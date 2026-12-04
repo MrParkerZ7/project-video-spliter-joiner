@@ -264,6 +264,81 @@ public sealed class SplitViewModelPartProgressTests
         pendingAtStart.Should().BeTrue("the VM resets every row to Pending before invoking the engine");
     }
 
+    // ---- T-275: a sample naming a part no row carries changes nothing (SPEC-010 I77, reading B) ----
+
+    private static async Task<List<(PartRowState State, double Frac)>> RunAndReadRowsInsideRunAsync(
+        params PartProgress[] script)
+    {
+        var rows = new List<(PartRowState State, double Frac)>();
+        var previous = SynchronizationContext.Current;
+        var ctx = new OrderedSyncContext();
+        SynchronizationContext.SetSynchronizationContext(ctx);
+        try
+        {
+            SplitViewModel? vm = null;
+            var engine = new PartScriptEngine(script)
+            {
+                BeforeReturn = () =>
+                {
+                    ctx.Drain();
+                    rows.AddRange(vm!.Segments.Select(s => (s.WriteState, s.PartFraction)));
+                },
+            };
+            vm = await BuildLoadedAsync(engine, 20, 40);
+            await vm.RunSplitAsync();
+            ctx.Drain();
+            vm.Operation.State.Should().Be(OperationState.Completed);
+            vm.Segments.Should().OnlyContain(s => s.WriteState == PartRowState.Done, "the post-run sweep (I83) still finishes every selected row");
+        }
+        finally
+        {
+            SynchronizationContext.SetSynchronizationContext(previous);
+        }
+
+        return rows;
+    }
+
+    [Fact]
+    public async Task StrayPartAboveTheLastRow_ChangesNothing_UntilThePostRunSweep()
+    {
+        var rows = await RunAndReadRowsInsideRunAsync(new PartProgress(4, 3, 0.5));
+
+        rows.Should().HaveCount(3);
+        rows.Should().OnlyContain(r => r.State == PartRowState.Pending && r.Frac == 0d, "no row is promoted by a sample for part 4 of 3");
+    }
+
+    [Fact]
+    public async Task StrayPartBetweenGenuineSamples_DoesNotChangeHowTheNextGenuineSampleIsHandled()
+    {
+        var rows = await RunAndReadRowsInsideRunAsync(
+            new PartProgress(1, 3, 0.4),
+            new PartProgress(4, 3, 0.5),
+            new PartProgress(2, 3, 0.3));
+
+        rows.Should().HaveCount(3);
+        rows[0].State.Should().Be(PartRowState.Done, "the genuine sample for part 2 finishes part 1");
+        rows[1].State.Should().Be(PartRowState.Writing);
+        rows[1].Frac.Should().Be(0.3);
+        rows[2].State.Should().Be(PartRowState.Pending, "the stray sample for part 4 never promoted part 3");
+    }
+
+    [Fact]
+    public async Task StrayPartAfterAGenuineOne_LeavesTheActivePartAndItsFractionAlone()
+    {
+        // (2, 0.5), a stray 4, then (2, 0.505): the stray sample moves neither the active part nor the last pushed
+        // fraction, so 0.505 is still inside the throttle's epsilon of 0.5 and is not pushed (a moved active part or a reset
+        // fraction would push it).
+        var rows = await RunAndReadRowsInsideRunAsync(
+            new PartProgress(2, 3, 0.5),
+            new PartProgress(4, 3, 0.9),
+            new PartProgress(2, 3, 0.505));
+
+        rows[0].State.Should().Be(PartRowState.Done, "part 2 became active, so selected part 1 before it is Done");
+        rows[1].State.Should().Be(PartRowState.Writing);
+        rows[1].Frac.Should().Be(0.5, "the stray sample left the throttle's last pushed fraction alone");
+        rows[2].State.Should().Be(PartRowState.Pending, "the stray sample never promoted part 3");
+    }
+
     /// <summary>Engine that reports whether all rows were Pending at the instant the run began.</summary>
     private sealed class PartStartProbeEngine : ISplitEngine
     {

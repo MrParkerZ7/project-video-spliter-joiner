@@ -1478,10 +1478,19 @@ public sealed class SplitViewModel : ObservableObject
     /// <see cref="PartRowState.Done"/>; parts after it stay <see cref="PartRowState.Pending"/>.
     /// Unselected parts (subset export) are never written, so they are left Pending/neutral. A part
     /// reported at fraction 1 is promoted straight to Done. Runs on the UI thread (marshalled by the
-    /// Operation's <see cref="System.Progress{T}"/>); fraction updates are throttled to avoid churn.
+    /// Operation's <see cref="System.Progress{T}"/>); fraction updates are throttled to avoid churn. A sample whose
+    /// part no row carries is ignored before anything else (I77).
     /// </summary>
     private void ApplyPartProgress(PartProgress p)
     {
+        // A sample naming a part no row carries (index 0, or above the last row) changes nothing (SPEC-010 I77, T-275):
+        // it can only come from an engine defect, so it must not promote rows to Done nor move the active part / fraction.
+        var row = FindSegmentByIndex(p.PartIndex);
+        if (row is null)
+        {
+            return;
+        }
+
         // Forward transition to a new active part → finalize the parts we're leaving behind.
         if (p.PartIndex != _activePartIndex)
         {
@@ -1496,12 +1505,6 @@ public sealed class SplitViewModel : ObservableObject
 
             _activePartIndex = p.PartIndex;
             _lastPartFraction = -1d; // force the first fraction of the new part through the throttle
-        }
-
-        var row = FindSegmentByIndex(p.PartIndex);
-        if (row is null)
-        {
-            return;
         }
 
         // A part reported complete → Done outright (covers the engine's per-part completion signal
