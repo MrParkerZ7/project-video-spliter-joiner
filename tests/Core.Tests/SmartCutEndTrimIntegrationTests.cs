@@ -135,7 +135,7 @@ public sealed class SmartCutEndTrimIntegrationTests : IClassFixture<LosslessBoun
     // TheEndTrim_IsOneStreamCopyConcat_OfTheSourceItself): ONE ffmpeg run, an input seek on the SOURCE ITSELF with no encoder, no head, no
     // tail file and no concat list (SmartCutArgsBuilder.EndTrimSeek: -ss the keyframe, -t the end minus it, the sound before the keyframe
     // dropped, the video bounded by the decoding-time latch the probe read from the last GOP before the end: the keyframe at 8 s; the seek
-    // starts 1 ms before the keyframe and -t runs 1 ms longer, T-280 review round 1); nothing
+    // starts 2 ms before the keyframe and -t runs 2 ms longer, T-280 review rounds 1 and 2); nothing
     // is left in the output folder. X is worked out here from the source's own packets, not by the code under test.
     [Trait("serves-spec", "SPEC-001")]
     [SkippableFact]
@@ -158,9 +158,9 @@ public sealed class SmartCutEndTrimIntegrationTests : IClassFixture<LosslessBoun
         var tokens = runner.Commands.Single().ToList();
         SplitArgsBuilder.SatisfiesCopyInvariant(tokens).Should().BeTrue("a stream copy: no encoder token");
         tokens.IndexOf("-ss").Should().BeLessThan(tokens.IndexOf("-i"), "an input seek");
-        tokens[tokens.IndexOf("-ss") + 1].Should().Be("3.999", "1 ms before the keyframe (T-280 review round 1: the seek's lead)");
+        tokens[tokens.IndexOf("-ss") + 1].Should().Be("3.998", "2 ms before the keyframe (T-280 review rounds 1 and 2: the seek's lead)");
         tokens[tokens.IndexOf("-i") + 1].Should().Be(src);
-        tokens[tokens.IndexOf("-t") + 1].Should().Be("5.101", "the end minus the seek point: the cut still ends at 9.1 s");
+        tokens[tokens.IndexOf("-t") + 1].Should().Be("5.102", "the end minus the seek point: the cut still ends at 9.1 s");
         tokens[tokens.IndexOf("-copypriorss") + 1].Should().Be("0");
         tokens.Should().NotContain("-avoid_negative_ts");
 
@@ -383,6 +383,8 @@ public sealed class SmartCutEndTrimIntegrationTests : IClassFixture<LosslessBoun
     [InlineData("ts1e7", 5.166667, 5.597, 15)]
     [InlineData("ts1e7vo", 2.066667, 2.497, 15)]
     [InlineData("ts1e7vo", 5.166667, 5.597, 15)]
+    // T-280 review round 2: a 90 kHz cut whose sound ends 23.3 ms past E - K counted from the seek point, inside the lead's allowance.
+    [InlineData("ts90k", 1.033333, 1.463, 15)]
     public async Task AnEndTrim_OfAnMp4OrQuickTimeSource_MeetsTheOracle(string shape, double k, double e, int frames)
     {
         RequireBinaries();
@@ -614,6 +616,86 @@ public sealed class SmartCutEndTrimIntegrationTests : IClassFixture<LosslessBoun
         _output.WriteLine($"open GOP: {leading} leading pictures of the 6 s keyframe shown before it; the 4 s keyframe's own stored behind the edit list: {mine} (today {await StoredLeadingAsync(reference)})");
         mine.Should().BeGreaterThan(0, "the keyframe's own leading pictures stay stored");
         mine.Should().Be(await StoredLeadingAsync(reference), "as many as today's concat stores");
+    }
+
+    /// <summary>
+    /// The media time of the first edit of <paramref name="track"/>'s edit list that is not an empty edit, as ffmpeg's MP4 demuxer reads it
+    /// (<c>-v trace</c>: <c>track[N].edit_count = C</c>, then C lines <c>duration=… time=… rate=…</c>, an empty edit being <c>time=-1</c>);
+    /// null when the track has no edit list.
+    /// </summary>
+    private static long? FirstMediaTime(IReadOnlyList<string> trace, int track)
+    {
+        var marker = $"track[{track}].edit_count = ";
+        for (var i = 0; i < trace.Count; i++)
+        {
+            var at = trace[i].IndexOf(marker, StringComparison.Ordinal);
+            if (at < 0)
+            {
+                continue;
+            }
+
+            var count = int.Parse(trace[i][(at + marker.Length)..].Trim(), CultureInfo.InvariantCulture);
+            foreach (var line in trace.Skip(i + 1).Where(l => l.Contains(" time=", StringComparison.Ordinal)).Take(count))
+            {
+                var m = System.Text.RegularExpressions.Regex.Match(line, @" time=(-?\d+) ");
+                if (m.Success && long.Parse(m.Groups[1].Value, CultureInfo.InvariantCulture) is var time && time >= 0)
+                {
+                    return time;
+                }
+            }
+
+            return null;
+        }
+
+        return null;
+    }
+
+    // serves-spec: SPEC-001#I75 - T-280 review round 2 (L1): the seek's lead leaves a part whose edit list names its keyframe on each common
+    // video timescale - 600, 15360 (ffmpeg's x264 default at 30 fps), 90 kHz and 10 MHz: the video track's first non-empty edit starts at
+    // the keyframe's composition time (the first sample's, read with -ignore_editlist 1), and ffmpeg opens and decodes the part with no
+    // "Missing key frame" / "Cannot find an index entry" line. A 1 ms lead (review round 1) is 15.36 ticks at 15360, which the muxer
+    // rounded to no empty edit and a media time 15 ticks before the keyframe, so every later open of the part (the app's own Join and
+    // Split included) warned; the 2 ms lead leaves the muxer a whole millisecond to write as an empty edit.
+    [Trait("serves-spec", "SPEC-001")]
+    [SkippableTheory]
+    [InlineData("ts600")]
+    [InlineData("ts15360")]
+    [InlineData("ts90k")]
+    [InlineData("ts1e7")]
+    public async Task AnEndTrimPart_OnEachCommonTimescale_HasAnEditListThatNamesItsKeyframe_AndOpensWithoutAWarning(string shape)
+    {
+        RequireBinaries();
+        var src = await _fx.GetAsync(shape);
+        var source = await EndTrimOracle.ReadSourceAsync(src, _dir);
+        var runner = new SmartCutJointTiming.RecordingRealRunner(new FfmpegRunner(Locator()), Path.Combine(_dir, "kept"));
+        var dest = Path.Combine(_dir, "t280", shape + "-edit.mp4");
+
+        var result = await new SmartCutEngine(runner, Probe()).CutAsync(src, S(2.066667), S(2.497), dest);
+
+        result.FellBack.Should().BeFalse(result.FallbackReason);
+        runner.ConcatLists.Should().BeEmpty("the seek route");
+        var ffmpeg = new FfmpegRunner(Locator());
+        var decode = await ffmpeg.RunAsync(FfmpegArgs.ForFfmpeg().Raw("-v", "warning").Input(dest).Raw("-f", "null").Output("-"));
+        decode.ExitCode.Should().Be(0, decode.StdErrText);
+        var warnings = decode.StdErrTail
+            .Where(l => l.Contains("Missing key frame", StringComparison.Ordinal) || l.Contains("Cannot find an index entry", StringComparison.Ordinal))
+            .ToList();
+        var trace = await ffmpeg.RunAsync(FfmpegArgs.ForFfmpeg().Raw("-v", "trace").Input(dest)
+            .Raw("-map", "0:v:0", "-frames:v", "1", "-f", "null").Output("-"));
+        var mediaTime = FirstMediaTime(trace.StdErrTail, track: 0);
+        using var stored = System.Text.Json.JsonDocument.Parse(await new FfprobeRunner(Locator()).RunJsonAsync(FfmpegArgs.ForFfprobe()
+            .Raw("-v", "error", "-ignore_editlist", "1", "-select_streams", "v:0", "-show_entries", "packet=pts:stream=index,time_base",
+                "-print_format", "json").Input(dest)));
+        stored.RootElement.GetProperty("streams")[0].GetProperty("index").GetInt32().Should().Be(0, "precondition: the video is track 0");
+        var keyframeCts = stored.RootElement.GetProperty("packets")[0].GetProperty("pts").GetInt64();
+        var timeBase = stored.RootElement.GetProperty("streams")[0].GetProperty("time_base").GetString();
+        _output.WriteLine($"{shape} (time base {timeBase}): -ss {runner.Commands.Single()[runner.Commands.Single().ToList().IndexOf("-ss") + 1]}, " +
+            $"first edit media time {mediaTime}, keyframe composition time {keyframeCts}; warnings: {(warnings.Count == 0 ? "none" : string.Join(" | ", warnings))}");
+
+        warnings.Should().BeEmpty("ffmpeg opens the part with no edit-list warning");
+        mediaTime.Should().Be(keyframeCts, "the part's first edit starts at its keyframe");
+        var verdict = await EndTrimOracle.CheckAsync(source, dest, 2.066667, 2.497, _dir, _output.WriteLine);
+        verdict.Passes.Should().BeTrue(verdict.Describe());
     }
 
     /// <summary>Today's end trim, built from the unchanged code: the list of <see cref="SmartCutArgsBuilder.RenderEndTrimList"/> read by <see cref="JoinArgsBuilder.ConcatCopy"/>.</summary>

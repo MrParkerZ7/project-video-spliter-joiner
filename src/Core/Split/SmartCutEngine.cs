@@ -397,8 +397,8 @@ public sealed class SmartCutEngine : ISmartCutEngine
         var bound = landsOnKeyframe ? await AskEndTrimBoundAsync(inputPath, info, inpoint, keyframes, end, ct).ConfigureAwait(false) : null;
         if (bound is not null)
         {
-            // T-280: -ss the keyframe minus the format start (I16), 1 ms early and floored to the microsecond (the builder's lead, review
-            // round 1), -t to the same end (I17), the latch from the probe. The progress total and the reported start stay the keyframe's.
+            // T-280: -ss the keyframe minus the format start (I16), 2 ms early and floored to the microsecond (the builder's lead, review
+            // rounds 1 and 2), -t to the same end (I17), the latch from the probe. The progress total and the reported start stay the keyframe's.
             var seek = SmartCutArgsBuilder.EndTrimSeek(inputPath, info.ToSeekOffset(inpoint), end - inpoint, bound.DropFrom, finalTemp);
             if (!SplitArgsBuilder.SatisfiesCopyInvariant(seek.ToList()))
             {

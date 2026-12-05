@@ -453,15 +453,19 @@ public static class SmartCutArgsBuilder
     /// file ends before any packet that must be dropped) writes no <c>-bsf:v</c>. The tokens satisfy
     /// <see cref="SplitArgsBuilder.SatisfiesCopyInvariant"/>, which the engine asserts before the run.</para>
     ///
-    /// <para><b>The seek starts <see cref="EndTrimSeekLead"/> before the keyframe (T-280 review round 1).</b> <c>-copypriorss 0</c> drops every
+    /// <para><b>The seek starts <see cref="EndTrimSeekLead"/> before the keyframe (T-280 review rounds 1 and 2).</b> <c>-copypriorss 0</c> drops every
     /// packet shown before the seek point, and the video stream waits for a keyframe, so a keyframe that sits even one tick before
     /// <c>-ss</c> is dropped with its whole GOP and <c>-t</c> ends before the next one: the file had no picture and the cut was Done. That
     /// happens whenever the written <c>-ss</c> lands above the keyframe's real time, which six decimals do on a timescale finer than a
     /// microsecond: measured at 10 MHz (100 ns, Windows Media Foundation's unit, so a Windows screen recording's), the keyframe at
     /// 2.0666669 s was written 2.066667, and the cut held sound only (a video-only source: an empty file with no stream, exit code 0); 1 MHz
-    /// and 90 kHz were right at every keyframe. So <c>-ss</c> is the seek floored to the microsecond less 1 ms, under one frame interval,
-    /// never above the keyframe however its time was rounded, and never below 0. Nothing earlier is copied: the video still starts at the
-    /// keyframe, the first keyframe at or after the seek point (so <c>startdts</c>, and X, are unchanged), and the sound starts at most 1 ms
+    /// and 90 kHz were right at every keyframe. So <c>-ss</c> is the seek floored to the microsecond less 2 ms, under one frame interval,
+    /// never above the keyframe however its time was rounded, and never below 0. Why 2 ms and not 1: the MP4 muxer writes the keyframe's
+    /// offset into the part as an empty edit in whole milliseconds, rounded down; at 1/15360 (ffmpeg's x264 default at 30 fps) 1 ms is
+    /// 15.36 ticks, which rounds to no empty edit and a first edit whose media time is 15 ticks before the keyframe, so every later open of
+    /// the part printed "Missing key frame"; 2 ms leaves a whole millisecond after that rounding on 600, 15360, 90 kHz and 10 MHz, and the
+    /// first edit names the keyframe on all four (review round 2). It is also no shorter than the probe's 2 ms landing tolerance. Nothing earlier is copied: the video still starts at the
+    /// keyframe, the first keyframe at or after the seek point (so <c>startdts</c>, and X, are unchanged), and the sound starts at most 2 ms
     /// before it. <c>-t</c> runs from the written seek point to the same end, so it is <paramref name="duration"/> plus what the seek point
     /// was moved back by.</para>
     /// </summary>
@@ -492,8 +496,11 @@ public static class SmartCutArgsBuilder
         return args.Output(outputPath);
     }
 
-    /// <summary>How far before the keyframe <see cref="EndTrimSeek"/> starts its seek (T-280 review round 1): 1 ms, under one frame interval.</summary>
-    public static readonly TimeSpan EndTrimSeekLead = TimeSpan.FromMilliseconds(1);
+    /// <summary>
+    /// How far before the keyframe <see cref="EndTrimSeek"/> starts its seek (T-280 review rounds 1 and 2): 2 ms, under one frame interval,
+    /// and a whole millisecond after the MP4 muxer rounds the keyframe's offset down on the common video timescales.
+    /// </summary>
+    public static readonly TimeSpan EndTrimSeekLead = TimeSpan.FromMilliseconds(2);
 
     private const long TicksPerMicrosecond = TimeSpan.TicksPerMillisecond / 1000;
 

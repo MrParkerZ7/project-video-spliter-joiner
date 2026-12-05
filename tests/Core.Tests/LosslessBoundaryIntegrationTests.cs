@@ -216,6 +216,15 @@ public sealed class LosslessBoundaryFixtures : IDisposable
             case "ts1e7vo":
                 return await MakeTimescaleAsync("ts1e7vo.mp4", audio: false);
 
+            // T-280 review round 2: the same recipe at the other common video timescales - 600 (QuickTime's classic), 15360 (ffmpeg's
+            // x264 default for 30 fps) and 90 kHz - where the end trim's lead must leave an edit list that names the keyframe.
+            case "ts600":
+                return await MakeTimescaleAsync("ts600.mp4", audio: true, timescale: 600);
+            case "ts15360":
+                return await MakeTimescaleAsync("ts15360.mp4", audio: true, timescale: 15360);
+            case "ts90k":
+                return await MakeTimescaleAsync("ts90k.mp4", audio: true, timescale: 90000);
+
             // T-280's long cut: 600 s of testsrc 320x240 at 30 fps, -g 30, AAC: more than 16,384 video packets. Built once per machine
             // and kept in a cache folder of its own (about 20 s to build), never a user's video.
             case "long600":
@@ -257,8 +266,11 @@ public sealed class LosslessBoundaryFixtures : IDisposable
         return path;
     }
 
-    /// <summary>T-280 review round 1's 10 MHz-timescale source: 8 s of testsrc 320x240 at 30 fps, x264 -g 31 with three B-frames, AAC unless video-only.</summary>
-    private async Task<string> MakeTimescaleAsync(string name, bool audio)
+    /// <summary>
+    /// T-280 review round 1's source: 8 s of testsrc 320x240 at 30 fps, x264 -g 31 with three B-frames, AAC unless video-only, its video
+    /// stored at <paramref name="timescale"/> ticks a second (10 MHz by default, Windows Media Foundation's unit).
+    /// </summary>
+    private async Task<string> MakeTimescaleAsync(string name, bool audio, int timescale = 10_000_000)
     {
         var path = Path.Combine(Dir, name);
         var args = FfmpegArgs.ForFfmpeg().Raw("-y", "-loglevel", "error").Raw("-f", "lavfi", "-i", "testsrc=size=320x240:rate=30");
@@ -269,7 +281,7 @@ public sealed class LosslessBoundaryFixtures : IDisposable
 
         args.Raw("-t", "8", "-c:v", "libx264", "-g", "31", "-keyint_min", "31", "-sc_threshold", "0", "-bf", "3", "-pix_fmt", "yuv420p")
             .Raw(audio ? new[] { "-c:a", "aac" } : new[] { "-an" })
-            .Raw("-video_track_timescale", "10000000");
+            .Raw("-video_track_timescale", timescale.ToString(CultureInfo.InvariantCulture));
         var run = await Runner().RunAsync(args.Output(path));
         run.ExitCode.Should().Be(0, run.StdErrText);
         return path;

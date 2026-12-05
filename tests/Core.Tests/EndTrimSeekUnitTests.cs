@@ -51,8 +51,8 @@ public sealed class EndTrimSeekUnitTests : IDisposable
         var tokens = SmartCutArgsBuilder.EndTrimSeek(@"C:\in\src.mp4", S(4), S(5.1), S(5), @"C:\out\final.mp4").ToList();
 
         tokens.Should().Equal(
-            "-hide_banner", "-nostdin", "-y", "-ss", "3.999", "-i", @"C:\in\src.mp4", "-map", "0", "-c", "copy", "-copypriorss", "0",
-            "-t", "5.101", "-bsf:v", "noise=drop=gte((dts-startdts)*tb\\,5.000000)", @"C:\out\final.mp4");
+            "-hide_banner", "-nostdin", "-y", "-ss", "3.998", "-i", @"C:\in\src.mp4", "-map", "0", "-c", "copy", "-copypriorss", "0",
+            "-t", "5.102", "-bsf:v", "noise=drop=gte((dts-startdts)*tb\\,5.000000)", @"C:\out\final.mp4");
         SplitArgsBuilder.SatisfiesCopyInvariant(tokens).Should().BeTrue("a stream copy: a bare copy token and no encoder token");
         tokens.Should().NotContain("-avoid_negative_ts", "make_zero moved the picture 9.07 s after the sound again");
         tokens.Should().NotContain(SplitArgsBuilder.ForbiddenEncoderTokens);
@@ -66,7 +66,7 @@ public sealed class EndTrimSeekUnitTests : IDisposable
         var tokens = SmartCutArgsBuilder.EndTrimSeek("src.mp4", S(9), S(0.95), null, "out.mp4").ToList().ToList();
 
         tokens.Should().NotContain("-bsf:v");
-        tokens.Should().ContainInOrder("-ss", "8.999", "-i", "src.mp4", "-map", "0", "-c", "copy", "-copypriorss", "0", "-t", "0.951", "out.mp4");
+        tokens.Should().ContainInOrder("-ss", "8.998", "-i", "src.mp4", "-map", "0", "-c", "copy", "-copypriorss", "0", "-t", "0.952", "out.mp4");
         tokens[^1].Should().Be("out.mp4");
         SplitArgsBuilder.SatisfiesCopyInvariant(tokens).Should().BeTrue();
     }
@@ -88,8 +88,8 @@ public sealed class EndTrimSeekUnitTests : IDisposable
             var tokens = SmartCutArgsBuilder.EndTrimSeek("src.mp4", S(10.25), S(1.5), S(x), "out.mp4").ToList().ToList();
 
             tokens[tokens.IndexOf("-bsf:v") + 1].Should().Be($"noise=drop=gte((dts-startdts)*tb\\,{expected})");
-            tokens[tokens.IndexOf("-ss") + 1].Should().Be("10.249");
-            tokens[tokens.IndexOf("-t") + 1].Should().Be("1.501");
+            tokens[tokens.IndexOf("-ss") + 1].Should().Be("10.248");
+            tokens[tokens.IndexOf("-t") + 1].Should().Be("1.502");
         }
         finally
         {
@@ -119,18 +119,19 @@ public sealed class EndTrimSeekUnitTests : IDisposable
 
     // serves-spec: SPEC-001#I71 - T-280 review round 1: a keyframe at 2.0666669 s (a 100 ns timescale) written to the microsecond rounds UP
     // to 2.066667, the keyframe lands 1 tick before the seek, -copypriorss 0 drops it with its GOP and the file has no picture. The seek is
-    // the keyframe floored to the microsecond, less 1 ms (under a frame interval), and -t runs to the same end: 2.065666 + 0.431334 = 2.497.
+    // the keyframe floored to the microsecond, less 2 ms (under a frame interval; review round 2), and -t runs to the same end:
+    // 2.064666 + 0.432334 = 2.497.
     [Trait("serves-spec", "SPEC-001")]
     [Fact]
-    public void EndTrimSeek_StartsOneMillisecondBeforeTheKeyframe_FlooredToTheMicrosecond_AndEndsWhereItWould()
+    public void EndTrimSeek_StartsTwoMillisecondsBeforeTheKeyframe_FlooredToTheMicrosecond_AndEndsWhereItWould()
     {
         var keyframe = TimeSpan.FromTicks(20_666_669);
         var end = S(2.497);
 
         var tokens = SmartCutArgsBuilder.EndTrimSeek("src.mp4", keyframe, end - keyframe, S(0.483334), "out.mp4").ToList().ToList();
 
-        tokens[tokens.IndexOf("-ss") + 1].Should().Be("2.065666", "floor(2.0666669, 1 us) - 1 ms, never above the keyframe");
-        tokens[tokens.IndexOf("-t") + 1].Should().Be("0.431334", "the end minus the seek point");
+        tokens[tokens.IndexOf("-ss") + 1].Should().Be("2.064666", "floor(2.0666669, 1 us) - 2 ms, never above the keyframe");
+        tokens[tokens.IndexOf("-t") + 1].Should().Be("0.432334", "the end minus the seek point");
         tokens[tokens.IndexOf("-bsf:v") + 1].Should().EndWith("0.483334)", "X counts from the keyframe, the first packet copied: unchanged");
     }
 
@@ -481,8 +482,8 @@ public sealed class EndTrimSeekUnitTests : IDisposable
         total.Should().Be(S(5.1), "the progress total is the end minus the keyframe");
         tokens.Should().NotContain("concat");
         tokens.Take(tokens.Count - 1).Should().Equal(
-            "-hide_banner", "-nostdin", "-y", "-ss", "3.999", "-i", Path.Combine(_dir, "clip.mp4"), "-map", "0", "-c", "copy",
-            "-copypriorss", "0", "-t", "5.101", "-bsf:v", "noise=drop=gte((dts-startdts)*tb\\,5.000000)");
+            "-hide_banner", "-nostdin", "-y", "-ss", "3.998", "-i", Path.Combine(_dir, "clip.mp4"), "-map", "0", "-c", "copy",
+            "-copypriorss", "0", "-t", "5.102", "-bsf:v", "noise=drop=gte((dts-startdts)*tb\\,5.000000)");
         Path.GetFileName(Path.GetDirectoryName(tokens[^1])!).Should().StartWith(".vsj-smartcut-", "the run writes into the temp folder");
         File.ReadAllText(result.OutputPath!).Should().Be("seg", "the run's file is moved into place");
         Directory.GetDirectories(Path.Combine(_dir, "out"), ".vsj-smartcut-*").Should().BeEmpty();
@@ -512,8 +513,8 @@ public sealed class EndTrimSeekUnitTests : IDisposable
         var (runner, _, _, _) = await CutAsync(probe, 4, 5.5);
 
         var tokens = runner.Runs.Single().Tokens;
-        tokens[tokens.ToList().IndexOf("-ss") + 1].Should().Be("3.9985", "4 s less the format start, less the 1 ms lead");
-        tokens[tokens.ToList().IndexOf("-t") + 1].Should().Be("1.501");
+        tokens[tokens.ToList().IndexOf("-ss") + 1].Should().Be("3.9975", "4 s less the format start, less the 2 ms lead");
+        tokens[tokens.ToList().IndexOf("-t") + 1].Should().Be("1.502");
     }
 
     // serves-spec: SPEC-001#I71 (boundary) - the file's first keyframe: no aim is asked (T-237), the bound is, and its own first read confirms

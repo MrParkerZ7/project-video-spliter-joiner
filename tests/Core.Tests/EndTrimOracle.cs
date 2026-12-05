@@ -14,8 +14,12 @@ namespace VideoSplitJoiner.Core.Tests;
 /// frame of a GOP that starts at or after E (in an open GOP, not that GOP's leading pictures either: they need its keyframe). A
 /// frame's GOP is the last keyframe before it in DECODING order.</item>
 /// <item><b>Sound:</b> from K to E, as shown (ffprobe's defaults) and as stored (<c>-ignore_editlist 1</c>), within one audio frame
-/// (1024 / sample rate) at each end; the packets are the source's own (per-packet MD5), consecutive from the first at or after K (less
-/// the seek's 1 ms lead, T-280 review round 1).</item>
+/// (1024 / sample rate) at each end; the packets are the source's own (per-packet MD5), consecutive from the first at or after K. The seek
+/// starts 2 ms before K (T-280 review rounds 1 and 2), so the file's origin is K less 2 ms and the keyframe sits up to 2 ms in: every
+/// check that measures from that origin (the first packet, the sound's end, the picture's end, the container) allows the lead plus one
+/// tick of the source's video time base (<see cref="LeadAllowance"/>). That cannot hide an extra frame or packet: 2 ms and a tick (at
+/// most 1.7 ms, at a 600 timescale) is under any frame interval up to 240 fps (4.2 ms) and under any audio packet (an AAC frame is 21 ms
+/// or more).</item>
 /// <item><b>Start:</b> the picture's and the sound's <c>start_time</c> within one audio frame of 0 (ffprobe's defaults).</item>
 /// <item><b>Length:</b> the container's duration is the later of the sound's end and the picture's end within 1 ms; with no sound, the
 /// container ends at the picture's end within one frame interval. The picture ends no later than the end (presentation time plus its
@@ -45,7 +49,8 @@ internal static class EndTrimOracle
         IReadOnlyList<(double Pts, string Hash)> AudioPackets,
         int HasBFrames,
         double FrameInterval,
-        double AudioFrame)
+        double AudioFrame,
+        double VideoTick)
     {
         public bool HasAudio => !double.IsNaN(AudioFrame);
 
@@ -135,8 +140,14 @@ internal static class EndTrimOracle
 
     private static readonly double Eps = 1e-6;
 
-    /// <summary>The end trim's seek starts this far before K (SmartCutArgsBuilder.EndTrimSeekLead, T-280 review round 1), in seconds.</summary>
-    private const double SeekLead = 0.001;
+    /// <summary>The end trim's seek starts this far before K (SmartCutArgsBuilder.EndTrimSeekLead, T-280 review rounds 1 and 2), in seconds.</summary>
+    private const double SeekLead = 0.002;
+
+    /// <summary>
+    /// What a check measured from the file's origin (K less the lead) allows: the lead, and one tick of the source's video time base, by
+    /// which the muxer may round the keyframe's offset (2.018 ms at 1/15360).
+    /// </summary>
+    public static double LeadAllowance(Source s) => SeekLead + s.VideoTick;
 
     private static FfprobeRunner Prober() => new(new FfmpegBinaryLocator(
         ffmpegOverride: FfmpegTestBinaries.FfmpegRequired, ffprobeOverride: FfmpegTestBinaries.FfprobeRequired));
@@ -172,12 +183,15 @@ internal static class EndTrimOracle
 
         int hasB;
         double interval;
-        using (var doc = await ProbeJsonAsync("-select_streams", "v:0", "-show_entries", "stream=has_b_frames,r_frame_rate", path))
+        double tick;
+        using (var doc = await ProbeJsonAsync("-select_streams", "v:0", "-show_entries", "stream=has_b_frames,r_frame_rate,time_base", path))
         {
             var s = doc.RootElement.GetProperty("streams")[0];
             hasB = s.GetProperty("has_b_frames").GetInt32();
             var rate = s.GetProperty("r_frame_rate").GetString()!.Split('/');
             interval = double.Parse(rate[1], CultureInfo.InvariantCulture) / double.Parse(rate[0], CultureInfo.InvariantCulture);
+            var tb = s.GetProperty("time_base").GetString()!.Split('/');
+            tick = double.Parse(tb[0], CultureInfo.InvariantCulture) / double.Parse(tb[1], CultureInfo.InvariantCulture);
         }
 
         var audioFrame = double.NaN;
@@ -191,7 +205,7 @@ internal static class EndTrimOracle
         }
 
         var audio = double.IsNaN(audioFrame) ? new List<(double, string)>() : await AudioPacketsAsync(path);
-        return new Source(path, frames, packets, audio, hasB, interval, audioFrame);
+        return new Source(path, frames, packets, audio, hasB, interval, audioFrame, tick);
     }
 
     private static async Task<List<(double Pts, string Hash)>> AudioPacketsAsync(string path)
@@ -273,8 +287,10 @@ internal static class EndTrimOracle
         }
 
         var want = e - k;
-        double Over(double value, double target) => Math.Max(0, Math.Abs(value - target) - s.AudioFrame);
-        return Over(o.Audio.Start, 0) + Over(o.Audio.End, want) + Over(o.AudioStored.Start, 0) + Over(o.AudioStored.End, want);
+        double Over(double value, double target, double tolerance) => Math.Max(0, Math.Abs(value - target) - tolerance);
+        var end = s.AudioFrame + LeadAllowance(s); // the sound's end is measured from K less the lead (T-280 review round 2)
+        return Over(o.Audio.Start, 0, s.AudioFrame) + Over(o.Audio.End, want, end)
+               + Over(o.AudioStored.Start, 0, s.AudioFrame) + Over(o.AudioStored.End, want, end);
     }
 
     /// <summary>How far the container's duration is outside the oracle's band (seconds; 0 inside it).</summary>
@@ -284,7 +300,7 @@ internal static class EndTrimOracle
         var pictureLimit = s.AllowedPictureEnd(k, e);
         var tolerance = s.HasAudio ? s.AudioFrame : s.FrameInterval;
         var low = s.HasAudio ? want - tolerance : 0;
-        var high = Math.Max(want + tolerance, pictureLimit) + 0.001 + SeekLead;
+        var high = Math.Max(want + tolerance, pictureLimit) + 0.001 + LeadAllowance(s);
         return Math.Max(0, Math.Max(low - o.FormatDuration, o.FormatDuration - high));
     }
 
@@ -355,22 +371,25 @@ internal static class EndTrimOracle
             }
             else
             {
-                void Near(double value, double target, string what)
+                void Near(double value, double target, string what, double tolerance)
                 {
-                    if (Math.Abs(value - target) > s.AudioFrame)
+                    if (Math.Abs(value - target) > tolerance)
                     {
                         violations.Add(string.Create(CultureInfo.InvariantCulture, $"{what} at {value:0.000} s, not {target:0.000} s"));
                     }
                 }
 
-                Near(o.Audio.Start, 0, "start: the sound starts (shown)");
-                Near(o.Audio.End, want, "sound: it ends (shown)");
-                Near(o.AudioStored.Start, 0, "sound: it starts (stored)");
-                Near(o.AudioStored.End, want, "sound: it ends (stored)");
+                // The sound's end is measured from the file's origin, K less the lead (T-280 review round 2): one audio frame and the
+                // lead's allowance; its start is the sound at K, within one audio frame.
+                var endTolerance = s.AudioFrame + LeadAllowance(s);
+                Near(o.Audio.Start, 0, "start: the sound starts (shown)", s.AudioFrame);
+                Near(o.Audio.End, want, "sound: it ends (shown)", endTolerance);
+                Near(o.AudioStored.Start, 0, "sound: it starts (stored)", s.AudioFrame);
+                Near(o.AudioStored.End, want, "sound: it ends (stored)", endTolerance);
 
-                // From the first packet at or after K less the seek's 1 ms lead (T-280 review round 1): a packet shown in that last
-                // millisecond before K is the sound at K, within the rule's one audio frame.
-                var first = s.AudioPackets.Select((p, i) => (p, i)).FirstOrDefault(x => x.p.Pts >= k - SeekLead - Eps, (default, -1)).Item2;
+                // From the first packet at or after K less the lead's allowance (T-280 review rounds 1 and 2): a packet shown in those
+                // last 2 ms before K is the sound at K, within the rule's one audio frame.
+                var first = s.AudioPackets.Select((p, i) => (p, i)).FirstOrDefault(x => x.p.Pts >= k - LeadAllowance(s) - Eps, (default, -1)).Item2;
                 var expected = first < 0 ? new List<string>() : s.AudioPackets.Skip(first).Take(o.AudioHashes.Count).Select(p => p.Hash).ToList();
                 if (first < 0 || !o.AudioHashes.SequenceEqual(expected))
                 {
@@ -383,8 +402,9 @@ internal static class EndTrimOracle
         if (o.Video is not null)
         {
             var pictureLimit = s.AllowedPictureEnd(k, e);
-            // The seek's 1 ms lead places the keyframe 1 ms into the file (T-280 review round 1): the picture ends up to 1 ms later.
-            if (o.Video.End > pictureLimit + 0.001 + SeekLead)
+            // The seek's lead places the keyframe up to 2 ms and a tick into the file (T-280 review rounds 1 and 2): the picture ends that
+            // much later.
+            if (o.Video.End > pictureLimit + 0.001 + LeadAllowance(s))
             {
                 violations.Add(string.Create(CultureInfo.InvariantCulture, $"length: the picture ends at {o.Video.End:0.000} s, past {pictureLimit:0.000} s"));
             }
@@ -392,7 +412,7 @@ internal static class EndTrimOracle
             if (s.HasAudio && o.Audio is not null)
             {
                 var later = Math.Max(o.Audio.End, o.Video.End);
-                if (Math.Abs(o.FormatDuration - later) > 0.001 + SeekLead)
+                if (Math.Abs(o.FormatDuration - later) > 0.001 + LeadAllowance(s))
                 {
                     violations.Add(string.Create(CultureInfo.InvariantCulture, $"length: the container is {o.FormatDuration:0.000} s, not {later:0.000} s"));
                 }
