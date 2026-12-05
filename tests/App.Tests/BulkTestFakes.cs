@@ -472,8 +472,14 @@ internal sealed class FakeSettings : IAppSettings
 
 
     public bool? BulkApplyCutToAllRows { get; set; }
-    public bool? BulkAutoDeleteOriginals { get; set; }
-    public bool? BulkAutoEmptyRecycleBin { get; set; }
+    // T-282: the two destructive flags log each write in order, so a test can pin that a stored bin-on is
+    // cleared BEFORE the auto-delete flag is written (a crash between the two writes must not leave
+    // auto-delete-off beside bin-on).  Writes made while a test builds its starting file are cleared by the test.
+    private bool? _bulkAutoDeleteOriginals;
+    private bool? _bulkAutoEmptyRecycleBin;
+    public List<string> DestructiveWrites { get; } = new();
+    public bool? BulkAutoDeleteOriginals { get => _bulkAutoDeleteOriginals; set { _bulkAutoDeleteOriginals = value; DestructiveWrites.Add("AutoDelete=" + value); } }
+    public bool? BulkAutoEmptyRecycleBin { get => _bulkAutoEmptyRecycleBin; set { _bulkAutoEmptyRecycleBin = value; DestructiveWrites.Add("Bin=" + value); } }
     public bool? BulkAutoClearAfterRun { get; set; }
 
     // T-252: the Profiles card's remembered fold counts its writes (the T-186 pattern below), so a test can prove

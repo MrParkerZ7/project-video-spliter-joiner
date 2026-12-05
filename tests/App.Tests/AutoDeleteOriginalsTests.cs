@@ -336,4 +336,164 @@ public sealed class AutoDeleteOriginalsTests
         vm.DestructiveOutputNote.Should().NotContain(
             "PERMANENT", "binning IS recoverable — overstating it would train people to ignore the note");
     }
+
+    // ---- T-282: the bin flag reads off while auto-delete is off (SPEC-011 I135, the Split rule of T-276) --------
+
+    private static (BulkCutViewModel Vm, FakeSettings Settings, List<string?> Raised, Func<int> Asked) Inconsistent(
+        bool autoDelete, bool bin)
+    {
+        var settings = new FakeSettings { BulkAutoDeleteOriginals = autoDelete, BulkAutoEmptyRecycleBin = bin };
+        var vm = new BulkCutViewModel(
+            new BulkFakeProbe(), new ThrowingFakeSplitEngine(), new FakeThumbnailService(),
+            settings, new FakeBulkTrimEngine());
+        settings.DestructiveWrites.Clear();   // what the test built is the starting file, not a write of the VM
+        var raised = new List<string?>();
+        vm.PropertyChanged += (_, e) => raised.Add(e.PropertyName);
+        var asked = 0;
+        vm.ConfirmPermanentDeletion = () => { asked++; return true; };
+        return (vm, settings, raised, () => asked);
+    }
+
+    [Trait("serves-spec", "SPEC-011")]
+    [Fact]
+    public void AnInconsistentFile_ReadsTheBinFlagOffAndSaysNothing_WithoutWritingTheSetting()
+    {
+        var (vm, settings, _, _) = Inconsistent(autoDelete: false, bin: true);
+
+        vm.AutoEmptyRecycleBin.Should().BeFalse("the bin flag is meaningless while auto-delete is off");
+        vm.DestructiveOutputNote.Should().BeNull("nothing destructive is armed");
+        settings.BulkAutoEmptyRecycleBin.Should().BeTrue("reading never writes the settings file");
+        settings.DestructiveWrites.Should().BeEmpty();
+    }
+
+    [Trait("serves-spec", "SPEC-011")]
+    [Fact]
+    public void BothStoredOn_ReadsArmed_AndTheNoteSaysPermanent()
+    {
+        var (vm, _, _, _) = Inconsistent(autoDelete: true, bin: true);
+
+        vm.AutoEmptyRecycleBin.Should().BeTrue();
+        vm.DestructiveOutputNote.Should().Contain("PERMANENT");
+    }
+
+    [Trait("serves-spec", "SPEC-011")]
+    [Fact]
+    public void FromAnInconsistentFile_TurningAutoDeleteOnNeverArmsTheStaleBinFlag_AndRaisesAllThree()
+    {
+        var (vm, settings, raised, asked) = Inconsistent(autoDelete: false, bin: true);
+
+        vm.AutoDeleteOriginals = true;
+
+        raised.Should().Contain(nameof(BulkCutViewModel.CanAutoEmptyRecycleBin));
+        raised.Should().Contain(nameof(BulkCutViewModel.AutoEmptyRecycleBin));
+        raised.Should().Contain(nameof(BulkCutViewModel.DestructiveOutputNote));
+        vm.AutoEmptyRecycleBin.Should().BeFalse("a stale true must not arm permanent deletion");
+        settings.BulkAutoEmptyRecycleBin.Should().BeFalse("the stale true is written false first");
+        vm.DestructiveOutputNote.Should().Contain("Recycle Bin").And.NotContain("PERMANENT");
+        asked().Should().Be(0, "nothing asked yet");
+
+        vm.AutoEmptyRecycleBin = true;   // arming goes through I135's one question
+        asked().Should().Be(1);
+        vm.AutoEmptyRecycleBin.Should().BeTrue();
+        vm.DestructiveOutputNote.Should().Contain("PERMANENT");
+    }
+
+    [Trait("serves-spec", "SPEC-011")]
+    [Fact]
+    public void FromAnInconsistentFile_ARefusedQuestionKeepsTheBinFlagOff()
+    {
+        var (vm, settings, _, _) = Inconsistent(autoDelete: false, bin: true);
+        vm.ConfirmPermanentDeletion = () => false;
+
+        vm.AutoDeleteOriginals = true;
+        vm.AutoEmptyRecycleBin = true;
+
+        vm.AutoEmptyRecycleBin.Should().BeFalse();
+        settings.BulkAutoEmptyRecycleBin.Should().NotBe(true);
+    }
+
+    [Trait("serves-spec", "SPEC-011")]
+    [Fact]
+    public void TurningAutoDeleteOff_WritesTheBinFlagFalseBeforeTheAutoDeleteFlag_AndRaisesAllThree()
+    {
+        var (vm, settings, raised, _) = Inconsistent(autoDelete: true, bin: true);
+
+        vm.AutoDeleteOriginals = false;
+
+        raised.Should().Contain(nameof(BulkCutViewModel.CanAutoEmptyRecycleBin));
+        raised.Should().Contain(nameof(BulkCutViewModel.AutoEmptyRecycleBin));
+        raised.Should().Contain(nameof(BulkCutViewModel.DestructiveOutputNote));
+        settings.BulkAutoEmptyRecycleBin.Should().BeFalse();
+        settings.DestructiveWrites.Should().Equal(
+            new[] { "Bin=False", "AutoDelete=False" },
+            "a crash between the two writes must never leave auto-delete off beside bin on");
+        vm.DestructiveOutputNote.Should().BeNull();
+    }
+
+    [Trait("serves-spec", "SPEC-011")]
+    [Fact]
+    public void FromAnInconsistentFile_TurningAutoDeleteOnWritesTheBinFlagFalseFirst()
+    {
+        var (vm, settings, _, _) = Inconsistent(autoDelete: false, bin: true);
+
+        vm.AutoDeleteOriginals = true;
+
+        settings.DestructiveWrites.Should().Equal(new[] { "Bin=False", "AutoDelete=True" });
+    }
+
+    [Trait("serves-spec", "SPEC-011")]
+    [Fact]
+    public void ClearingTheBinFlagWhileAutoDeleteIsOff_StillWritesTheStoredFlagOff()
+    {
+        var (vm, settings, _, _) = Inconsistent(autoDelete: false, bin: true);
+
+        vm.AutoEmptyRecycleBin = false;
+
+        settings.BulkAutoEmptyRecycleBin.Should().BeFalse("a stale stored true is cleared, not skipped");
+    }
+
+    [Trait("serves-spec", "SPEC-011")]
+    [Fact]
+    public void UntickingTheBinBoxWhileAutoDeleteIsOn_RaisesBothAndDropsThePermanentWording()
+    {
+        var (vm, settings, raised, _) = Inconsistent(autoDelete: true, bin: false);
+        vm.AutoEmptyRecycleBin = true;   // armed through a yes to the question
+        vm.AutoEmptyRecycleBin.Should().BeTrue("precondition");
+        raised.Clear();
+
+        vm.AutoEmptyRecycleBin = false;
+
+        raised.Should().Contain(nameof(BulkCutViewModel.AutoEmptyRecycleBin));
+        raised.Should().Contain(nameof(BulkCutViewModel.DestructiveOutputNote));
+        vm.DestructiveOutputNote.Should().Contain("Recycle Bin").And.NotContain("PERMANENT");
+        settings.BulkAutoEmptyRecycleBin.Should().BeFalse();
+        vm.AutoDeleteOriginals.Should().BeTrue("only the bin box was cleared");
+    }
+
+    [Trait("serves-spec", "SPEC-011")]
+    [Fact]
+    public void TheBinBoxCannotBeArmedOnItsOwn_StoresNothingAndAsksNothing()
+    {
+        var (vm, settings, _, asked) = Inconsistent(autoDelete: false, bin: false);
+
+        vm.AutoEmptyRecycleBin = true;
+
+        vm.AutoEmptyRecycleBin.Should().BeFalse();
+        settings.BulkAutoEmptyRecycleBin.Should().NotBe(true);
+        asked().Should().Be(0, "the question is not even asked while auto-delete is off");
+    }
+
+    [Trait("serves-spec", "SPEC-011")]
+    [Fact]
+    public void AutoDeleteTurnedOffInsideTheQuestion_ThenAYes_StoresNoBinFlag()
+    {
+        var (vm, settings, _, _) = Inconsistent(autoDelete: true, bin: false);
+        vm.ConfirmPermanentDeletion = () => { vm.AutoDeleteOriginals = false; return true; };
+
+        vm.AutoEmptyRecycleBin = true;
+
+        settings.BulkAutoEmptyRecycleBin.Should().NotBe(true, "a yes must not arm bin-on beside auto-delete-off");
+        vm.AutoEmptyRecycleBin.Should().BeFalse();
+        vm.AutoDeleteOriginals.Should().BeFalse();
+    }
 }

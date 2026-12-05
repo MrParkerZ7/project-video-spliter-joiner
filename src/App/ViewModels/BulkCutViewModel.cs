@@ -1201,17 +1201,24 @@ public sealed class BulkCutViewModel : ObservableObject
                 return;
             }
 
+            // T-282 - whichever way this flips, a stored bin flag of true is stale: either it is the disarm
+            // (emptying the bin is meaningless without the delete, and leaving it armed would let a later
+            // re-tick of THIS box silently re-enable permanent deletion without asking again), or it came from
+            // an inconsistent file (auto-delete off, bin flag on) and must not arm permanent deletion on a
+            // consent nobody gave. It is written to the SETTING directly, and BEFORE the auto-delete flag, so a
+            // crash or failed save between the two writes cannot leave that inconsistent file behind; the getter
+            // is gated on this very flag and would read false and skip the write. Arming goes only through
+            // AutoEmptyRecycleBin's one question.
+            if (_settings.BulkAutoEmptyRecycleBin == true)
+            {
+                _settings.BulkAutoEmptyRecycleBin = false;
+            }
+
             _settings.BulkAutoDeleteOriginals = value;
             OnPropertyChanged();
             OnPropertyChanged(nameof(CanAutoEmptyRecycleBin));
+            OnPropertyChanged(nameof(AutoEmptyRecycleBin));
             OnPropertyChanged(nameof(DestructiveOutputNote));
-
-            if (!value)
-            {
-                // Emptying the bin is meaningless without the delete, and leaving it armed would let a
-                // later re-tick of THIS box silently re-enable permanent deletion without asking again.
-                AutoEmptyRecycleBin = false;
-            }
         }
     }
 
@@ -1226,9 +1233,20 @@ public sealed class BulkCutViewModel : ObservableObject
     /// </summary>
     public bool AutoEmptyRecycleBin
     {
-        get => _settings.BulkAutoEmptyRecycleBin ?? false;
+        // T-282 - reads off while auto-delete is off, whatever the file says; reading never writes.
+        get => AutoDeleteOriginals && (_settings.BulkAutoEmptyRecycleBin ?? false);
         set
         {
+            if (!value && _settings.BulkAutoEmptyRecycleBin == true)
+            {
+                // Clear the stored flag itself: the gated getter reads false while auto-delete is off, and a
+                // comparison against it would skip the write and leave a stale true behind.
+                _settings.BulkAutoEmptyRecycleBin = false;
+                OnPropertyChanged();
+                OnPropertyChanged(nameof(DestructiveOutputNote));
+                return;
+            }
+
             if (AutoEmptyRecycleBin == value)
             {
                 return;
@@ -1237,7 +1255,9 @@ public sealed class BulkCutViewModel : ObservableObject
             if (value)
             {
                 // Meaningless on its own, and arming it silently would be the worst possible default.
-                if (!AutoDeleteOriginals || !ConfirmPermanentDeletion())
+                // AutoDeleteOriginals is read again after the question: the callback is host code and may have
+                // turned auto-delete off, and a yes must not store bin-on beside auto-delete-off.
+                if (!AutoDeleteOriginals || !ConfirmPermanentDeletion() || !AutoDeleteOriginals)
                 {
                     OnPropertyChanged();   // snap the checkbox back
                     return;
