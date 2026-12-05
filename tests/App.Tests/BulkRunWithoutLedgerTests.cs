@@ -223,4 +223,100 @@ public sealed class BulkRunWithoutLedgerTests
         rig.Vm.Items.Should().HaveCount(2, "auto-clear runs only after a clean (Completed) batch");
         rig.Vm.BatchState.Should().Be(BulkBatchState.Failed);
     }
+
+    // ---- T-278: the ledger comes back but leaves a row out ----------------------------------------------------
+
+    /// <summary>A result that lists only the first <paramref name="kept"/> items, each Done: the rest have no entry.</summary>
+    private static BatchResult DoneForFirst(System.Collections.Generic.IReadOnlyList<BulkTrimItem> items, int kept, BatchOutcome outcome = BatchOutcome.Completed) =>
+        new(outcome, items.Take(kept)
+            .Select(i => new BulkTrimItemResult(i, ItemOutcome.Done, i.DesiredOutputPath, null, Array.Empty<string>()))
+            .ToList());
+
+    [Fact]
+    [Trait("serves-spec", "SPEC-011")]
+    public void ARowTheResultLeavesOut_GoesBackToItsComputedState_NotQueued()
+    {
+        using var rig = new Rig();
+        var a = rig.AddReady(PathA);
+        var b = rig.AddReady(PathB);
+        rig.Engine.ResultFactory = (items, _) => DoneForFirst(items, 1);
+
+        rig.Run();
+
+        a.RowState.Should().Be(RowState.Done, "a row with an entry takes its outcome (I45)");
+        b.RowState.Should().Be(RowState.Ready, "a row the result leaves out reverts to its computed state, never left Queued");
+        b.Progress.Should().Be(0d);
+        rig.Vm.BatchState.Should().Be(BulkBatchState.Completed, "the batch outcome still comes from the engine's result (I47)");
+        rig.Vm.Operation.ResultSummary.Should().Be("Trimmed 1");
+    }
+
+    [Fact]
+    [Trait("serves-spec", "SPEC-011")]
+    public void ARowTheResultLeavesOut_OnARunThatWaitedForScans_GoesBackToItsComputedState()
+    {
+        using var rig = new Rig();
+        var a = rig.AddReady(PathA);
+        var b = rig.AddScanningWithCut(PathB);
+        rig.Engine.ResultFactory = (items, _) => DoneForFirst(items, 1);
+
+        var run = rig.Vm.RunBatchAsync();
+        rig.Pump.DrainToEmpty();
+        rig.Vm.BatchState.Should().Be(BulkBatchState.WaitingForScans, "precondition: the run waits for b's scan");
+        rig.Probe.ReleaseScan(PathB);
+        rig.Finish(run);
+
+        rig.Engine.CallCount.Should().Be(1);
+        a.RowState.Should().Be(RowState.Done);
+        b.RowState.Should().Be(RowState.Ready, "the left-out row reverts on the waiting path too");
+        rig.Vm.BatchState.Should().Be(BulkBatchState.Completed);
+    }
+
+    [Fact]
+    [Trait("serves-spec", "SPEC-011")]
+    public void AResultThatCoversEveryRow_IsUnchanged_EachRowTakesItsOwnOutcome()
+    {
+        using var rig = new Rig();
+        var a = rig.AddReady(PathA);
+        var b = rig.AddReady(PathB);
+        rig.Engine.ResultFactory = (items, _) => new BatchResult(
+            BatchOutcome.CompletedWithFailures,
+            new[]
+            {
+                new BulkTrimItemResult(items[0], ItemOutcome.Done, items[0].DesiredOutputPath, null, Array.Empty<string>()),
+                new BulkTrimItemResult(items[1], ItemOutcome.Failed, null, null, Array.Empty<string>()),
+            });
+
+        rig.Run();
+
+        a.RowState.Should().Be(RowState.Done);
+        b.RowState.Should().Be(RowState.Failed, "a settled row is never reverted");
+        rig.Vm.BatchState.Should().Be(BulkBatchState.CompletedWithFailures);
+    }
+
+    [Fact]
+    [Trait("serves-spec", "SPEC-011")]
+    public void ACancelledRun_KeepsEachEntrysOutcome_AndRevertsARowTheResultLeavesOut()
+    {
+        using var rig = new Rig();
+        var a = rig.AddReady(PathA);
+        var b = rig.AddReady(PathB);
+        var c = rig.AddReady(@"C:\v\c.mp4");
+        var d = rig.AddReady(@"C:\v\d.mp4");
+        rig.Engine.ResultFactory = (items, _) => new BatchResult(
+            BatchOutcome.Cancelled,
+            new[]
+            {
+                new BulkTrimItemResult(items[0], ItemOutcome.Done, items[0].DesiredOutputPath, null, Array.Empty<string>()),
+                new BulkTrimItemResult(items[1], ItemOutcome.Cancelled, null, null, Array.Empty<string>()),
+                new BulkTrimItemResult(items[2], ItemOutcome.NotStarted, null, null, Array.Empty<string>()),
+            });
+
+        rig.Run();
+
+        a.RowState.Should().Be(RowState.Done);
+        b.RowState.Should().Be(RowState.Cancelled, "a Cancelled entry stays (I17)");
+        c.RowState.Should().Be(RowState.Ready, "a NotStarted entry reverts (I46)");
+        d.RowState.Should().Be(RowState.Ready, "a row with no entry reverts too");
+        rig.Vm.BatchState.Should().Be(BulkBatchState.Cancelled);
+    }
 }

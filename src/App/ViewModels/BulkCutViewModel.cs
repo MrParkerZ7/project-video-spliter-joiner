@@ -2975,6 +2975,10 @@ public sealed class BulkCutViewModel : ObservableObject
 
                 ApplyLedger(batch, rows);
 
+                // T-278 (SPEC-011 I45/I47): a row the result leaves out keeps its Queued overlay no longer — it reverts to its
+                // computed state. The batch outcome and BatchState still come from the result.
+                RevertUnsettledRows(rows);
+
                 // Re-throw so the aggregate op lands in Cancelled AFTER the ledger set per-row states.
                 if (batch.Outcome == BatchOutcome.Cancelled)
                 {
@@ -3123,6 +3127,9 @@ public sealed class BulkCutViewModel : ObservableObject
                         batch = await _bulkTrimEngine.RunAsync(items, options, engineProgress, ct).ConfigureAwait(true);
 
                         ApplyLedger(batch, rows, clauses);
+
+                        // T-278 (SPEC-011 I45/I47): as on the direct run, a row the result leaves out reverts to its computed state.
+                        RevertUnsettledRows(rows);
 
                         if (batch.Outcome == BatchOutcome.Cancelled)
                         {
