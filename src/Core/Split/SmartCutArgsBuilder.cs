@@ -430,4 +430,74 @@ public static class SmartCutArgsBuilder
             $"inpoint {SplitPlanner.ToFfmpegSeconds(inpoint)}",
             $"outpoint {SplitPlanner.ToFfmpegSeconds(outpoint)}") + "\n";
     }
+
+    /// <summary>
+    /// The end trim of an MP4 or QuickTime source as one input seek with a video decoding-time bound (T-280, SPEC-001 I71 / I75), in
+    /// place of <see cref="RenderEndTrimList"/>'s concat, a stream copy:
+    ///
+    /// <code>
+    /// -y -ss &lt;seek&gt; -i &lt;source&gt; -map 0 -c copy -copypriorss 0 -t &lt;duration&gt; [-bsf:v noise=drop=gte((dts-startdts)*tb\,X)] &lt;output&gt;
+    /// </code>
+    ///
+    /// <para>The concat decides on decoding times twice, and on a burst-style file (a screen recording: short bursts of frames, long idle
+    /// stretches) both go wrong: it ends the whole file at the first packet of ANY stream whose decoding time reaches the end, so it copies
+    /// the next burst's first packets (decoded before the end) or stops before the burst's last frames are read; and the MP4 demuxer starts
+    /// the other streams at the keyframe's decoding time, 9 s early on the fixture. Here <c>-copypriorss 0</c> drops the sound shown before
+    /// the keyframe, <c>-t</c> ends the sound, and the <c>noise</c> bitstream filter drops every video packet whose decoding time, counted
+    /// from the first copied packet's (the keyframe's), is at or past X (<see cref="EndTrimBound.DropFrom"/>). No
+    /// <c>-avoid_negative_ts</c>: <c>make_zero</c> moved the picture 9.07 s after the sound again.</para>
+    ///
+    /// <para><paramref name="seek"/> is the keyframe minus the format start (I16) and <paramref name="duration"/> the end minus the keyframe
+    /// (I17); both are clamped at zero and written by <see cref="SplitPlanner.ToFfmpegSeconds"/>. X is in seconds, invariant culture, six
+    /// decimals, and the filter is ONE token whose comma is escaped for the bitstream-filter parser. A null <paramref name="dropFrom"/> (the
+    /// file ends before any packet that must be dropped) writes no <c>-bsf:v</c>. The tokens satisfy
+    /// <see cref="SplitArgsBuilder.SatisfiesCopyInvariant"/>, which the engine asserts before the run.</para>
+    ///
+    /// <para><b>The seek starts <see cref="EndTrimSeekLead"/> before the keyframe (T-280 review round 1).</b> <c>-copypriorss 0</c> drops every
+    /// packet shown before the seek point, and the video stream waits for a keyframe, so a keyframe that sits even one tick before
+    /// <c>-ss</c> is dropped with its whole GOP and <c>-t</c> ends before the next one: the file had no picture and the cut was Done. That
+    /// happens whenever the written <c>-ss</c> lands above the keyframe's real time, which six decimals do on a timescale finer than a
+    /// microsecond: measured at 10 MHz (100 ns, Windows Media Foundation's unit, so a Windows screen recording's), the keyframe at
+    /// 2.0666669 s was written 2.066667, and the cut held sound only (a video-only source: an empty file with no stream, exit code 0); 1 MHz
+    /// and 90 kHz were right at every keyframe. So <c>-ss</c> is the seek floored to the microsecond less 1 ms, under one frame interval,
+    /// never above the keyframe however its time was rounded, and never below 0. Nothing earlier is copied: the video still starts at the
+    /// keyframe, the first keyframe at or after the seek point (so <c>startdts</c>, and X, are unchanged), and the sound starts at most 1 ms
+    /// before it. <c>-t</c> runs from the written seek point to the same end, so it is <paramref name="duration"/> plus what the seek point
+    /// was moved back by.</para>
+    /// </summary>
+    public static FfmpegArgs EndTrimSeek(string sourcePath, TimeSpan seek, TimeSpan duration, TimeSpan? dropFrom, string outputPath)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(sourcePath);
+        ArgumentException.ThrowIfNullOrWhiteSpace(outputPath);
+
+        var at = seek > TimeSpan.Zero ? seek : TimeSpan.Zero;
+        var floored = TimeSpan.FromTicks(at.Ticks - (at.Ticks % TicksPerMicrosecond));
+        var written = floored > EndTrimSeekLead ? floored - EndTrimSeekLead : TimeSpan.Zero;
+        var length = (duration > TimeSpan.Zero ? duration : TimeSpan.Zero) + (at - written);
+
+        var args = FfmpegArgs.ForFfmpeg()
+            .Raw("-y")
+            .Raw("-ss", SplitPlanner.ToFfmpegSeconds(written))
+            .Input(sourcePath)
+            .Raw("-map", "0")
+            .Raw("-c", "copy")
+            .Raw("-copypriorss", "0")
+            .Raw("-t", SplitPlanner.ToFfmpegSeconds(length));
+
+        if (dropFrom is { } x)
+        {
+            args.Raw("-bsf:v", EndTrimDropFilter(x));
+        }
+
+        return args.Output(outputPath);
+    }
+
+    /// <summary>How far before the keyframe <see cref="EndTrimSeek"/> starts its seek (T-280 review round 1): 1 ms, under one frame interval.</summary>
+    public static readonly TimeSpan EndTrimSeekLead = TimeSpan.FromMilliseconds(1);
+
+    private const long TicksPerMicrosecond = TimeSpan.TicksPerMillisecond / 1000;
+
+    /// <summary>The <c>noise</c> bitstream filter of <see cref="EndTrimSeek"/>: <c>noise=drop=gte((dts-startdts)*tb\,X)</c>, X to six decimals.</summary>
+    internal static string EndTrimDropFilter(TimeSpan dropFrom) =>
+        string.Create(System.Globalization.CultureInfo.InvariantCulture, $"noise=drop=gte((dts-startdts)*tb\\,{dropFrom.TotalSeconds:0.000000})");
 }

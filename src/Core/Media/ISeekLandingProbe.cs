@@ -17,4 +17,30 @@ public interface ISeekLandingProbe
     /// not a keyframe); never an error.
     /// </summary>
     Task<TimeSpan?> GetSeekLandingAsync(string path, TimeSpan aim, CancellationToken ct = default);
+
+    /// <summary>
+    /// The decoding-time bound of an end-only Exact cut from <paramref name="keyframe"/> to <paramref name="end"/> (T-280, SPEC-001 I71 /
+    /// I75): the video packets are kept, in decoding order from the keyframe, up to the STOP, the first packet whose decoding time is at
+    /// or past <paramref name="end"/> or that is a keyframe shown at or after it, and every packet from the stop on is dropped.
+    /// <paramref name="lastKeyframe"/> is the last keyframe of the list shown before <paramref name="end"/>: no stop comes before it (every
+    /// packet before it decodes before it, and it is shown before the end), and the keyframe after it is shown at or after the end, so the
+    /// stop is found by reading one GOP from it, whatever the cut's length.
+    /// <para>The answer's <see cref="EndTrimBound.DropFrom"/> is the decoding time, counted from the keyframe's, from which the video is
+    /// dropped: midway between the last kept packet's decoding time and the stop's. Null DropFrom: the file ends before any stop, and
+    /// nothing is dropped.</para>
+    /// <para>Null when it cannot be said: no file, ffprobe failed, no packet, a first packet of the seek to <paramref name="keyframe"/>
+    /// that is not a keyframe at that time, a first packet of the read from <paramref name="lastKeyframe"/> that is not a keyframe between
+    /// <paramref name="keyframe"/> and <paramref name="lastKeyframe"/>, a packet with no time, decoding times that do not rise by more
+    /// than 2 µs at the stop, or more than 16,384 packets read without reaching it; never an error. Times are source timestamps, as the
+    /// keyframe list's.</para>
+    /// </summary>
+    Task<EndTrimBound?> GetEndTrimBoundAsync(
+        string path, TimeSpan keyframe, TimeSpan lastKeyframe, TimeSpan end, CancellationToken ct = default);
 }
+
+/// <summary>
+/// The answer of <see cref="ISeekLandingProbe.GetEndTrimBoundAsync"/> (T-280): the decoding time, counted from the cut's keyframe, from
+/// which the video of an end-only Exact cut is dropped; null when the file ends before any packet that must be dropped.
+/// </summary>
+/// <param name="DropFrom">The latch of <c>noise=drop=gte((dts-startdts)*tb\,X)</c>, or null for no bound at all.</param>
+public sealed record EndTrimBound(TimeSpan? DropFrom);

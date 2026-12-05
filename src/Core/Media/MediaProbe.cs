@@ -767,6 +767,173 @@ public sealed class MediaProbe : IMediaProbe, IVideoFrameProbe, ISeekLandingProb
         return IsKeyframeFlag(packet.Flags) && TryParseSeconds(packet.PtsTime ?? packet.DtsTime, out var time) ? time : null;
     }
 
+    /// <summary>
+    /// How far the keyframe a bound read lands on may be from the time asked (T-280): <c>SeekAim.LandingTolerance</c>, the tolerance the
+    /// seek's own aim is checked with (the keyframe list's times are rounded to a microsecond). Pinned equal to it by a test.
+    /// </summary>
+    internal static readonly TimeSpan EndTrimLandingTolerance = TimeSpan.FromMilliseconds(2);
+
+    /// <summary>The most video packets a bound read takes from the last keyframe before the end (T-280): about 9 minutes at 30 fps.</summary>
+    internal const int EndTrimMaxPackets = 16_384;
+
+    /// <summary>The first bound read when the GOP's length or the frame rate is not known (T-280).</summary>
+    internal const int EndTrimPacketsWhenUnknown = 512;
+
+    /// <summary>
+    /// Packets added to the estimate of one GOP (T-280): 16, the deepest reordering H.264 allows (its <c>has_b_frames</c> is at most 16,
+    /// and the probe does not keep the stream's own), and 16 more for the estimate's error. A read that falls short is read again.
+    /// </summary>
+    internal const int EndTrimPacketMargin = 32;
+
+    /// <summary>The stop's decoding time must be more than this above the last kept packet's, or the 6-decimal latch could not split them (T-280).</summary>
+    internal static readonly TimeSpan EndTrimMinStopGap = TimeSpan.FromTicks(20); // 2 µs
+
+    /// <inheritdoc />
+    public async Task<EndTrimBound?> GetEndTrimBoundAsync(
+        string path, TimeSpan keyframe, TimeSpan lastKeyframe, TimeSpan end, CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(path) || !File.Exists(path) || keyframe < TimeSpan.Zero || lastKeyframe < keyframe || end <= lastKeyframe)
+        {
+            return null;
+        }
+
+        // (a) Where a seek aimed at the keyframe lands, read as GetSeekLandingAsync reads it: it must be the keyframe, at its time. Its
+        // decoding time is the first copied packet's, which the latch counts from (startdts).
+        var landed = await ReadBoundPacketsAsync(path, keyframe, 1, ct).ConfigureAwait(false);
+        if (landed is not { Count: > 0 } || !landed[0].Key || (landed[0].Pts - keyframe).Duration() > EndTrimLandingTolerance)
+        {
+            return null;
+        }
+
+        var keyframeDts = landed[0].Dts;
+
+        // (b) From the last keyframe before the end, in decoding order, to the stop. A seek to it may land on an earlier keyframe of the
+        // cut (the T-237 file class): no stop comes before the last keyframe anyway, so the walk goes on from there. A read that ends at
+        // its count before the stop is read again with twice the count, up to the cap; one that ends before its count is the end of the file.
+        for (var count = EstimateGopPackets(path, lastKeyframe); ; count = Math.Min(count * 2, EndTrimMaxPackets))
+        {
+            var packets = await ReadBoundPacketsAsync(path, lastKeyframe, count, ct).ConfigureAwait(false);
+            if (packets is not { Count: > 0 }
+                || !packets[0].Key
+                || packets[0].Pts < keyframe - EndTrimLandingTolerance
+                || packets[0].Pts > lastKeyframe + EndTrimLandingTolerance)
+            {
+                return null;
+            }
+
+            for (var i = 0; i < packets.Count; i++)
+            {
+                var p = packets[i];
+                if (p.Dts < end && !(p.Key && p.Pts >= end))
+                {
+                    continue;
+                }
+
+                // The stop. Never the first packet: it is a keyframe shown, and so decoded, before the end.
+                if (i == 0 || p.Dts - packets[i - 1].Dts <= EndTrimMinStopGap)
+                {
+                    return null;
+                }
+
+                var lastKept = packets[i - 1].Dts;
+                var midpoint = TimeSpan.FromTicks(lastKept.Ticks + ((p.Dts.Ticks - lastKept.Ticks) / 2));
+                return new EndTrimBound(midpoint - keyframeDts);
+            }
+
+            if (packets.Count < count)
+            {
+                return new EndTrimBound(null); // the file ends before any stop: nothing to drop
+            }
+
+            if (count >= EndTrimMaxPackets)
+            {
+                return null;
+            }
+        }
+    }
+
+    /// <summary>A video packet of a bound read: its presentation and decoding time (each standing in for the other when absent) and its key flag.</summary>
+    private readonly record struct BoundPacket(TimeSpan Pts, TimeSpan Dts, bool Key);
+
+    /// <summary>
+    /// The first <paramref name="count"/> video packets ffprobe reads after a seek aimed at <paramref name="from"/> (<c>-read_intervals
+    /// FROM%+#COUNT</c>, the seek of <see cref="GetSeekLandingAsync"/>), in decoding order. Null when the read fails, its output is not
+    /// JSON, or a packet has no time at all.
+    /// </summary>
+    private async Task<List<BoundPacket>?> ReadBoundPacketsAsync(string path, TimeSpan from, int count, CancellationToken ct)
+    {
+        var interval = string.Create(CultureInfo.InvariantCulture, $"{from.TotalSeconds:0.######}%+#{count}");
+        var args = FfmpegArgs.ForFfprobe()
+            .Raw(
+                "-v", "error",
+                "-select_streams", "v:0",
+                "-read_intervals", interval,
+                "-show_entries", "packet=pts_time,dts_time,flags",
+                "-print_format", "json")
+            .Input(path);
+
+        string json;
+        try
+        {
+            json = await _ffprobe.RunJsonAsync(args, ct).ConfigureAwait(false);
+        }
+        catch (FfprobeException)
+        {
+            return null;
+        }
+
+        FfprobePacketsRoot? root;
+        try
+        {
+            root = JsonDeserialize<FfprobePacketsRoot>(json);
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+
+        var packets = new List<BoundPacket>();
+        foreach (var p in root?.Packets ?? new List<FfprobePacket>())
+        {
+            var hasPts = TryParseSeconds(p.PtsTime, out var pts);
+            var hasDts = TryParseSeconds(p.DtsTime, out var dts);
+            if (!hasPts && !hasDts)
+            {
+                return null;
+            }
+
+            packets.Add(new BoundPacket(hasPts ? pts : dts, hasDts ? dts : pts, IsKeyframeFlag(p.Flags)));
+        }
+
+        return packets;
+    }
+
+    /// <summary>
+    /// The first count of a bound read (T-280): the packets of the GOP that starts at <paramref name="lastKeyframe"/>, from the keyframe
+    /// list and the first video stream's average frame rate this probe already holds for the file, plus <see cref="EndTrimPacketMargin"/>;
+    /// <see cref="EndTrimPacketsWhenUnknown"/> when it holds neither (nothing is read to find them).
+    /// </summary>
+    private int EstimateGopPackets(string path, TimeSpan lastKeyframe)
+    {
+        if (!TryBuildCacheKey(path, out var key)
+            || !_keyframeCache.TryGetValue(key, out var keyframes)
+            || !_probeCache.TryGetValue(key, out var probed)
+            || probed.Info.VideoStreams.Count == 0
+            || probed.Info.VideoStreams[0].FrameRate is not { } fps
+            || !double.IsFinite(fps)
+            || fps <= 0)
+        {
+            return EndTrimPacketsWhenUnknown;
+        }
+
+        var after = lastKeyframe + FrameTimeTolerance;
+        var next = keyframes.FirstOrDefault(k => k > after);
+        var gopEnd = next > after ? next : probed.Info.StartTime + probed.Info.Duration;
+        var gop = Math.Max(0d, (gopEnd - lastKeyframe).TotalSeconds);
+        var estimate = Math.Ceiling(gop * fps) + EndTrimPacketMargin;
+        return (int)Math.Clamp(estimate, EndTrimPacketMargin, EndTrimMaxPackets);
+    }
+
     /// <summary>How far the packet <see cref="IsIdrKeyframeAsync"/> reads may be from the keyframe time it was asked about.</summary>
     private static readonly TimeSpan IdrKeyframeTimeTolerance = TimeSpan.FromMilliseconds(2);
 

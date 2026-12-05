@@ -866,4 +866,40 @@ public sealed class StreamCopySplitScenarioTests : IDisposable
         runner.Runs[0].TotalDuration.Should().Be(S(3));
         result.Warnings.Should().BeEmpty();
     }
+
+    // T-280: the END of an end-only Exact cut of a burst-style MP4 (a screen recording: bursts of 30 frames at 0, 10 and 20 s, nothing in
+    // between), the end in the idle stretch after the burst at 10 s. Before T-280 the concat wrote 32 frames (2 of the next burst), the
+    // picture 9.07 s after the sound, 10.6 s of sound and a 19.1 s file. Now: the burst's 30 frames, picture and sound from 0, the sound
+    // 1.5 s shown and stored, the file 1.516 s; the same on the .mov remux.
+    [Trait("case", "SC-split-R75-B1")]
+    [Trait("serves-spec", "SPEC-001")]
+    [SkippableTheory]
+    [InlineData(".mp4")]
+    [InlineData(".mov")]
+    public async Task SC_split_R75_B1_AnEndOnlyExactCutOfABurstStyleFile_KeepsExactlyItsFramesAndItsSound(string extension)
+    {
+        RequireBinaries();
+        var mp4 = await LosslessBoundaryFixtures.MakeBurstAsync(_dir, "burst300.mp4");
+        var src = mp4;
+        if (extension == ".mov")
+        {
+            src = Path.Combine(_dir, "burst300.mov");
+            var remux = await new FfmpegRunner(Locator()).RunAsync(
+                FfmpegArgs.ForFfmpeg().Raw("-y", "-loglevel", "error").Input(mp4).Raw("-map", "0", "-c", "copy").Output(src));
+            remux.ExitCode.Should().Be(0, remux.StdErrText);
+        }
+
+        var source = await EndTrimOracle.ReadSourceAsync(src, _dir);
+        var dest = Path.Combine(Out, "burst_cut" + extension);
+
+        var result = await new SmartCutEngine(new FfmpegRunner(Locator()), new MediaProbe(new FfprobeRunner(Locator())))
+            .CutAsync(src, S(10), S(11.5), dest);
+
+        result.FellBack.Should().BeFalse(result.FallbackReason);
+        result.EffectiveStart.Should().Be(S(10));
+        var verdict = await EndTrimOracle.CheckAsync(source, dest, 10, 11.5, _dir, _output.WriteLine);
+        verdict.Passes.Should().BeTrue(verdict.Describe());
+        verdict.Frames.Should().Be(30);
+        NoTempDir(Out);
+    }
 }

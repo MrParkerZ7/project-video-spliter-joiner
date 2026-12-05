@@ -46,6 +46,11 @@ public sealed class SeekAimTests : IDisposable
             Asked.Add(aim);
             return Task.FromResult(_landing(aim));
         }
+
+        // T-280: this fake cannot say the end trim's bound, so an end trim over it keeps the concat.
+        public Task<EndTrimBound?> GetEndTrimBoundAsync(
+            string path, TimeSpan keyframe, TimeSpan lastKeyframe, TimeSpan end, CancellationToken ct = default) =>
+            Task.FromResult<EndTrimBound?>(null);
     }
 
     /// <summary>The landing of a file whose seek lands on the previous keyframe for every aim before <paramref name="landsFrom"/> past the keyframe.</summary>
@@ -302,6 +307,9 @@ public sealed class SeekAimTests : IDisposable
         public ThrowingLanding(Exception ex) => _ex = ex;
 
         public Task<TimeSpan?> GetSeekLandingAsync(string path, TimeSpan aim, CancellationToken ct = default) => throw _ex;
+
+        public Task<EndTrimBound?> GetEndTrimBoundAsync(
+            string path, TimeSpan keyframe, TimeSpan lastKeyframe, TimeSpan end, CancellationToken ct = default) => throw _ex;
     }
 
     // ---- The per-segment path (SplitEngine) ----------------------------------------------------------------------------------
@@ -598,19 +606,39 @@ public sealed class SeekAimTests : IDisposable
     }
 }
 
-/// <summary>A fixed-info probe that also answers where a seek lands.</summary>
+/// <summary>
+/// A fixed-info probe that also answers where a seek lands, and (T-280) the end trim's bound: null by default, so an end trim over it
+/// keeps the concat unless a test hands it an answer. Records every aim and every bound it was asked.
+/// </summary>
 internal sealed class LandingInfoProbe : IMediaProbe, ISeekLandingProbe
 {
     private readonly FixedInfoProbe _inner;
     private readonly Func<TimeSpan, TimeSpan?> _landing;
+    private readonly Func<(TimeSpan Keyframe, TimeSpan LastKeyframe, TimeSpan End), EndTrimBound?> _bound;
 
-    public LandingInfoProbe(MediaInfo info, IReadOnlyList<TimeSpan> keyframes, Func<TimeSpan, TimeSpan?> landing)
+    public LandingInfoProbe(
+        MediaInfo info,
+        IReadOnlyList<TimeSpan> keyframes,
+        Func<TimeSpan, TimeSpan?> landing,
+        Func<(TimeSpan Keyframe, TimeSpan LastKeyframe, TimeSpan End), EndTrimBound?>? bound = null)
     {
         _inner = new FixedInfoProbe(info, keyframes);
         _landing = landing;
+        _bound = bound ?? (_ => null);
     }
 
     public List<TimeSpan> Asked { get; } = new();
+
+    /// <summary>T-280: the (keyframe, last keyframe, end) of every bound asked.</summary>
+    public List<(TimeSpan Keyframe, TimeSpan LastKeyframe, TimeSpan End)> BoundAsked { get; } = new();
+
+    public Task<EndTrimBound?> GetEndTrimBoundAsync(
+        string path, TimeSpan keyframe, TimeSpan lastKeyframe, TimeSpan end, CancellationToken ct = default)
+    {
+        ct.ThrowIfCancellationRequested();
+        BoundAsked.Add((keyframe, lastKeyframe, end));
+        return Task.FromResult(_bound((keyframe, lastKeyframe, end)));
+    }
 
     public Task<ProbeResult> ProbeAsync(string path, CancellationToken ct = default) => _inner.ProbeAsync(path, ct);
 

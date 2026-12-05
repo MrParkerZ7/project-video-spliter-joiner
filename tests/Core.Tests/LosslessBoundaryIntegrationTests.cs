@@ -171,9 +171,138 @@ public sealed class LosslessBoundaryFixtures : IDisposable
                     return path;
                 }
 
+            // T-280: a burst-style file (a screen recording, a security camera clip, a timelapse): 30 s of testsrc at 30 fps of which the
+            // first 30 frames of every 300 are kept (bursts of 1 s at 0, 10 and 20 s, each followed by 9 s of nothing), x264 -g 30 with
+            // three B-frames (has_b_frames 2), AAC. The first packets of each burst carry decoding times from the previous burst's last
+            // frames: the keyframe at 10.0 s decodes at 0.933 s, the one at 20.0 s at 10.933 s.
+            case "burst300":
+                return await MakeBurstAsync(Dir, "burst300.mp4");
+            case "burst300mov":
+                return await RemuxAsync(await GetAsync("burst300"), "burst300.mov");
+            case "burst300mkv":
+                return await RemuxAsync(await GetAsync("burst300"), "burst300.mkv");
+            case "burst300ts":
+                return await RemuxAsync(await GetAsync("burst300"), "burst300.ts");
+
+            // The same picture with no sound (T-280: a stream copy does not hold the last frame to the end).
+            case "burst300vo":
+                return await MakeBurstAsync(Dir, "burst300vo.mp4", audio: false);
+
+            // One frame per burst, every frame a keyframe (-g 1): the frames at 0, 10 and 20 s.
+            case "burst1":
+                return await MakeBurstAsync(Dir, "burst1.mp4", select: "eq(mod(n,300),0)", gop: 1);
+
+            // T-224's end-trim source (SmartCutEndTrimIntegrationTests): 12 s, 25 fps, a closed GOP of 50 frames, two B-frames.
+            case "g50":
+                return await SmartCutJointIntegrityTests.MakeFixtureAsync(
+                    Dir, "g50.mp4", 12, 25, "-c:v", "libx264", "-g", "50", "-keyint_min", "50", "-sc_threshold", "0", "-bf", "2");
+            case "g50bf0":
+                return await SmartCutJointIntegrityTests.MakeFixtureAsync(
+                    Dir, "g50bf0.mp4", 12, 25, "-c:v", "libx264", "-g", "50", "-keyint_min", "50", "-sc_threshold", "0", "-bf", "0");
+            case "g50avi":
+                return await RemuxAsync(await GetAsync("g50"), "g50.avi");
+
+            // An open-GOP H.264 file (x264 open-gop=1, SmartCutOpenGopIntegrationTests' recipe): every keyframe after the first is a
+            // non-IDR I-frame whose leading B-frames are shown before it and decode after it.
+            case "opengop":
+                return await SmartCutJointIntegrityTests.MakeFixtureAsync(
+                    Dir, "opengop.mp4", 12, 25, "-c:v", "libx264", "-x264-params", "open-gop=1:keyint=50:min-keyint=50:scenecut=0");
+
+            // T-280 review round 1: a CFR B-frame MP4 whose video timescale is 10,000,000 (100 ns, Windows Media Foundation's native unit,
+            // so a Windows screen recording's), GOP 31 frames: keyframes at 1.0333333, 2.0666667, 3.1, 4.1333333, 5.1666667 ... s, whose
+            // microsecond times round up at 2.0666667 and 5.1666667 s. With and without sound.
+            case "ts1e7":
+                return await MakeTimescaleAsync("ts1e7.mp4", audio: true);
+            case "ts1e7vo":
+                return await MakeTimescaleAsync("ts1e7vo.mp4", audio: false);
+
+            // T-280's long cut: 600 s of testsrc 320x240 at 30 fps, -g 30, AAC: more than 16,384 video packets. Built once per machine
+            // and kept in a cache folder of its own (about 20 s to build), never a user's video.
+            case "long600":
+                return await CachedAsync("long600-v1.mp4", () => SmartCutJointIntegrityTests.MakeFixtureAsync(
+                    Dir, "long600.mp4", 600, 30, "-c:v", "libx264", "-g", "30", "-keyint_min", "30", "-sc_threshold", "0"));
+
             default:
                 throw new ArgumentOutOfRangeException(nameof(shape), shape, "unknown fixture shape");
         }
+    }
+
+    /// <summary>
+    /// T-280's burst recipe: 30 s of <c>testsrc</c> 320x240 at 30 fps with the frames <paramref name="select"/> keeps, variable frame
+    /// rate, libx264 with a GOP of <paramref name="gop"/> frames and three B-frames, and a 440 Hz AAC sine unless
+    /// <paramref name="audio"/> is false. Static so a test class without this fixture (the scenario file) makes the same file.
+    /// </summary>
+    internal static async Task<string> MakeBurstAsync(
+        string dir, string name, bool audio = true, string select = "lt(mod(n,300),30)", int gop = 30)
+    {
+        var path = Path.Combine(dir, name);
+        var g = gop.ToString(CultureInfo.InvariantCulture);
+        var args = FfmpegArgs.ForFfmpeg()
+            .Raw("-y", "-loglevel", "error")
+            .Raw("-f", "lavfi", "-i", "testsrc=size=320x240:rate=30:duration=30");
+        if (audio)
+        {
+            args.Raw("-f", "lavfi", "-i", "sine=frequency=440:duration=30");
+        }
+
+        args.Raw("-vf", $"select='{select}'", "-fps_mode", "vfr")
+            .Raw("-c:v", "libx264", "-g", g, "-keyint_min", g, "-sc_threshold", "0", "-bf", "3", "-pix_fmt", "yuv420p");
+        if (audio)
+        {
+            args.Raw("-c:a", "aac", "-shortest");
+        }
+
+        var run = await Runner().RunAsync(args.Output(path));
+        run.ExitCode.Should().Be(0, run.StdErrText);
+        return path;
+    }
+
+    /// <summary>T-280 review round 1's 10 MHz-timescale source: 8 s of testsrc 320x240 at 30 fps, x264 -g 31 with three B-frames, AAC unless video-only.</summary>
+    private async Task<string> MakeTimescaleAsync(string name, bool audio)
+    {
+        var path = Path.Combine(Dir, name);
+        var args = FfmpegArgs.ForFfmpeg().Raw("-y", "-loglevel", "error").Raw("-f", "lavfi", "-i", "testsrc=size=320x240:rate=30");
+        if (audio)
+        {
+            args.Raw("-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100");
+        }
+
+        args.Raw("-t", "8", "-c:v", "libx264", "-g", "31", "-keyint_min", "31", "-sc_threshold", "0", "-bf", "3", "-pix_fmt", "yuv420p")
+            .Raw(audio ? new[] { "-c:a", "aac" } : new[] { "-an" })
+            .Raw("-video_track_timescale", "10000000");
+        var run = await Runner().RunAsync(args.Output(path));
+        run.ExitCode.Should().Be(0, run.StdErrText);
+        return path;
+    }
+
+    /// <summary>
+    /// A fixture kept between runs in <c>%TEMP%\vsj-test-fixture-cache</c> under <paramref name="name"/> (which carries the recipe's
+    /// version): built by <paramref name="make"/> into this run's folder the first time, then copied in under a temporary name and
+    /// moved into place, so a half-written file is never taken for the fixture.
+    /// </summary>
+    private static async Task<string> CachedAsync(string name, Func<Task<string>> make)
+    {
+        var cacheDir = Path.Combine(Path.GetTempPath(), "vsj-test-fixture-cache");
+        var cached = Path.Combine(cacheDir, name);
+        if (File.Exists(cached) && new FileInfo(cached).Length > 0)
+        {
+            return cached;
+        }
+
+        Directory.CreateDirectory(cacheDir);
+        var made = await make();
+        var partial = cached + "." + Guid.NewGuid().ToString("N") + ".partial";
+        File.Copy(made, partial);
+        try
+        {
+            File.Move(partial, cached);
+        }
+        catch (IOException) when (File.Exists(cached))
+        {
+            File.Delete(partial); // another run put it there first
+        }
+
+        return cached;
     }
 
     /// <summary>
@@ -842,6 +971,9 @@ public sealed class LosslessBoundaryIntegrationTests : IClassFixture<LosslessBou
     // previous GOP too (202 frames against 140) and reported Done, the concat demuxer's inpoint having landed on the keyframe
     // before. The first frame is the keyframe's, the planned frames follow in the source's order, and the file holds at most the
     // end overrun of the other Exact cuts (T-220) beyond them. The B-frame and QuickTime constant-frame-rate files are the controls.
+    // T-280: an MP4 or QuickTime end trim on the seek route holds past the end only the frames the oracle allows (EndTrimOracle: at most
+    // has_b_frames, decoded before the end, never of a GOP that starts at or after it); one on the concat (an aim T-237 moved later)
+    // keeps the allowance of 3.
     [Trait("serves-spec", "SPEC-001")]
     [SkippableTheory]
     [InlineData("vfr", 5.0, 11.3)]
@@ -873,16 +1005,32 @@ public sealed class LosslessBoundaryIntegrationTests : IClassFixture<LosslessBou
         var first = LosslessBoundary.IndexAt(sourceFrames, S(keyframe));
         var planned = sourceFrames.Skip(first).Count(f => f.Seconds < end - LosslessBoundary.HalfFrame(sourceFrames));
 
-        var result = await new SmartCutEngine(new FfmpegRunner(Locator()), Probe()).CutAsync(src, S(keyframe), S(end), dest);
+        var runner = new SmartCutJointTiming.RecordingRealRunner(new FfmpegRunner(Locator()), Path.Combine(_dir, "kept"));
+        var result = await new SmartCutEngine(runner, Probe()).CutAsync(src, S(keyframe), S(end), dest);
 
         result.FellBack.Should().BeFalse(result.FallbackReason);
         result.Strategy.Should().Be(SmartCutStrategy.PureCopy, "the start is a keyframe: an end trim, nothing re-encoded");
         var outFrames = await LosslessBoundary.FramesAsync(dest, _dir);
-        _output.WriteLine($"{shape}: {outFrames.Count} frames, planned {planned}, first frame = {LosslessBoundary.Describe(sourceFrames, outFrames[0].Hash)}");
+        var route = runner.ConcatLists.Count == 1 ? "concat" : "seek";
+        _output.WriteLine($"{shape}: {outFrames.Count} frames, planned {planned}, first frame = {LosslessBoundary.Describe(sourceFrames, outFrames[0].Hash)} ({route})");
         outFrames[0].Hash.Should().Be(sourceFrames[first].Hash, "the file starts on the keyframe the cut was asked to start on");
-        outFrames.Count.Should().BeInRange(planned, planned + 3, "the planned frames, and stream copy's end overrun (T-220) at most");
         outFrames.Take(planned).Select(f => f.Hash).Should().Equal(
             sourceFrames.Skip(first).Take(planned).Select(f => f.Hash), "the source's frames from the keyframe, in order");
+        if (route == "concat")
+        {
+            // An aim T-237 moved later keeps the concat (T-280), and with it stream copy's end overrun (T-220).
+            outFrames.Count.Should().BeInRange(planned, planned + 3, "the planned frames, and stream copy's end overrun (T-220) at most");
+        }
+        else
+        {
+            // T-280's seek: past the end only the frames the oracle allows (at most has_b_frames, decoded before the end), and never a
+            // frame of a GOP that starts at or after the end.
+            var verdict = EndTrimOracle.Check(
+                await EndTrimOracle.ReadSourceAsync(src, _dir), await EndTrimOracle.ReadOutputAsync(dest, _dir), keyframe, end);
+            _output.WriteLine(verdict.Describe());
+            verdict.Violations.Where(v => v.StartsWith("picture", StringComparison.Ordinal)).Should().BeEmpty(verdict.Describe());
+            verdict.Extra.Should().BeLessThanOrEqualTo(await SmartCutJointTiming.HasBFramesAsync(src));
+        }
     }
 
     // serves-spec: SPEC-001#I75 - T-237 review 3: a real file in which no aim fits. The cut ends 17 ms past its keyframe, so the last aim in

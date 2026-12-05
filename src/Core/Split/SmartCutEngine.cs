@@ -92,7 +92,9 @@ public interface ISmartCutEngine
 /// <para><b>An end inside a GOP under a start on a keyframe is an end trim (T-224, SPEC-001 I71).</b> The planner calls a start
 /// on a keyframe a <c>PureCopy</c> whatever the end is, and the lossless cut ends at a keyframe, so that request used to come back
 /// with its outro snapped. It is now the joint without its head: one concat of the source itself, <c>inpoint</c> the keyframe and
-/// <c>outpoint</c> the end (<see cref="SmartCutArgsBuilder.RenderEndTrimList"/>), a stream copy. It asks the same encoder gate as
+/// <c>outpoint</c> the end (<see cref="SmartCutArgsBuilder.RenderEndTrimList"/>), a stream copy; on an MP4 or QuickTime source whose seek
+/// is known to land on its keyframe, one input seek with a video decoding-time bound instead (T-280, SPEC-001 I75,
+/// <see cref="SmartCutArgsBuilder.EndTrimSeek"/>): the concat's end and its sound start went wrong on a burst-style file. It asks the same encoder gate as
 /// every Exact cut, and a source with a subtitle, data or cover-picture stream keeps the lossless cut: for the end trim with the
 /// end's snap announced (<see cref="SmartCutResult.EndSnapped"/>), and for the head leg too (T-238) - the gate is asked before
 /// the frame snap and answers both with the one <see cref="SmartCutArgsBuilder.ExtraStreamsReason"/>.</para>
@@ -124,7 +126,7 @@ public sealed class SmartCutEngine : ISmartCutEngine
     /// </summary>
     internal bool FrameQuestionsActive => _frames is not null;
 
-    /// <summary>True when the probe can say where a seek lands (<see cref="ISeekLandingProbe"/>), so an end trim on an MP4 aims its inpoint where it lands on the keyframe (T-237); pinned for the production graph like <see cref="FrameQuestionsActive"/>.</summary>
+    /// <summary>True when the probe can say where a seek lands (<see cref="ISeekLandingProbe"/>), so an end trim on an MP4 aims its inpoint where it lands on the keyframe (T-237) and takes the seek with the probe's decoding-time bound where it lands there (T-280); pinned for the production graph like <see cref="FrameQuestionsActive"/>.</summary>
     internal bool SeekLandingActive => _landing is not null;
 
     /// <inheritdoc />
@@ -230,15 +232,18 @@ public sealed class SmartCutEngine : ISmartCutEngine
         // to say (SeekAim). When no aim lands on the keyframe the cut would begin earlier and be reported Done, so it is a fall back, before
         // anything is written, with the end snapped like every refusal of an end trim.
         var trimInpoint = TimeSpan.Zero;
+        var trimLandsOnKeyframe = false;
         if (endTrim)
         {
-            var (resolved, unresolved) = await ResolveEndTrimInpointAsync(inputPath, plan, keyframes, ok.Info, ct).ConfigureAwait(false);
+            var (resolved, unresolved, landsOnKeyframe) =
+                await ResolveEndTrimInpointAsync(inputPath, plan, keyframes, ok.Info, ct).ConfigureAwait(false);
             if (unresolved)
             {
                 return new SmartCutResult(null, plan.Strategy, FellBack: true, SeekNotExactReason, TimeSpan.Zero, EndSnapped: true);
             }
 
             trimInpoint = resolved;
+            trimLandsOnKeyframe = landsOnKeyframe;
         }
 
         var outDir = Path.GetDirectoryName(Path.GetFullPath(outputPath))
@@ -254,7 +259,8 @@ public sealed class SmartCutEngine : ISmartCutEngine
 
             if (endTrim)
             {
-                return await TrimEndAsync(inputPath, plan, keyframes, trimInpoint, outputPath, tempDir, progress, ct).ConfigureAwait(false);
+                return await TrimEndAsync(
+                    inputPath, ok.Info, plan, keyframes, trimInpoint, trimLandsOnKeyframe, outputPath, tempDir, progress, ct).ConfigureAwait(false);
             }
 
             var headPath = Path.Combine(tempDir, "head" + ext);
@@ -351,18 +357,30 @@ public sealed class SmartCutEngine : ISmartCutEngine
         && !SmartCutPlanner.IsOnKeyframe(e, keyframes);
 
     /// <summary>
-    /// A cut that starts on a keyframe and ends inside a GOP (T-224, SPEC-001 I71): the Exact joint without its head. One concat of
-    /// the source itself, <c>inpoint</c> the keyframe the cut starts on and <c>outpoint</c> the requested end
-    /// (<see cref="SmartCutArgsBuilder.RenderEndTrimList"/>) - a stream copy through the unchanged
-    /// <see cref="JoinArgsBuilder.ConcatCopy"/>, so nothing is re-encoded and the kept bytes are written once. The end is a decoding
-    /// time to the concat demuxer, so on a source with B-frames the file keeps up to <c>has_b_frames</c> frames past it (T-220), as
-    /// the end of every Exact cut with an end does.
+    /// A cut that starts on a keyframe and ends inside a GOP (T-224, SPEC-001 I71): the Exact joint without its head, a stream copy of the
+    /// source itself, nothing re-encoded and the kept bytes written once. Two routes:
+    ///
+    /// <para><b>An MP4 or QuickTime source whose seek is known to land on the keyframe (T-280, SPEC-001 I75)</b> - one video stream, the
+    /// probe can say where a seek lands (<see cref="ISeekLandingProbe"/>), the aim at the keyframe lands on it (or it is the file's first
+    /// keyframe), and the probe answers the end's decoding-time bound (<see cref="ISeekLandingProbe.GetEndTrimBoundAsync"/>, asked with the
+    /// last keyframe before the end): one input seek, <see cref="SmartCutArgsBuilder.EndTrimSeek"/>. The concat decides twice on decoding
+    /// times, and a burst-style file (bursts of frames, long idle stretches) breaks both: its end copied the next burst's first packets or
+    /// stopped before the burst's last frames, and its sound started at the keyframe's decoding time, 9 s early on the fixture. The seek
+    /// keeps every video packet decoded before the end in the GOPs that start before it (the concat's set less a GOP that starts at or
+    /// after the end, so T-220's overrun of up to <c>has_b_frames</c> frames stays), and the sound from the keyframe to the end.</para>
+    ///
+    /// <para><b>Every other case: the concat it always was</b>, <see cref="SmartCutArgsBuilder.RenderEndTrimList"/> through the unchanged
+    /// <see cref="JoinArgsBuilder.ConcatCopy"/>, byte for byte: an aim T-237 moved later than the keyframe or a landing it could not verify,
+    /// two video streams, a probe that cannot say, and any other container the encoder gate admits (AVI). Its end is a decoding time to the
+    /// concat demuxer, so on a source with B-frames the file keeps up to <c>has_b_frames</c> frames past it (T-220).</para>
     /// </summary>
     private async Task<SmartCutResult> TrimEndAsync(
         string inputPath,
+        MediaInfo info,
         SmartCutPlan plan,
         IReadOnlyList<TimeSpan> keyframes,
         TimeSpan listInpoint,
+        bool landsOnKeyframe,
         string outputPath,
         string tempDir,
         IProgress<double>? progress,
@@ -373,31 +391,89 @@ public sealed class SmartCutEngine : ISmartCutEngine
         // list should say what happens.
         var inpoint = NearestKeyframe(plan, keyframes);
         var end = plan.End!.Value;
+        var finalTemp = Path.Combine(tempDir, "final" + Path.GetExtension(outputPath));
+        var rowProgress = new RowProgress(progress);
+
+        var bound = landsOnKeyframe ? await AskEndTrimBoundAsync(inputPath, info, inpoint, keyframes, end, ct).ConfigureAwait(false) : null;
+        if (bound is not null)
+        {
+            // T-280: -ss the keyframe minus the format start (I16), 1 ms early and floored to the microsecond (the builder's lead, review
+            // round 1), -t to the same end (I17), the latch from the probe. The progress total and the reported start stay the keyframe's.
+            var seek = SmartCutArgsBuilder.EndTrimSeek(inputPath, info.ToSeekOffset(inpoint), end - inpoint, bound.DropFrom, finalTemp);
+            if (!SplitArgsBuilder.SatisfiesCopyInvariant(seek.ToList()))
+            {
+                throw new SplitException(
+                    "Internal error: built ffmpeg command violates the stream-copy invariant (would re-encode). Refusing to run.");
+            }
+
+            await RunEndTrimAsync(seek, inputPath, end - inpoint, rowProgress, ct).ConfigureAwait(false);
+            if (await HasPictureAsync(finalTemp, ct).ConfigureAwait(false))
+            {
+                rowProgress.Reach(1d);
+                MoveIntoPlace(finalTemp, outputPath);
+                rowProgress.Complete();
+                return new SmartCutResult(outputPath, plan.Strategy, false, null, TimeSpan.Zero, inpoint);
+            }
+
+            // T-280 review round 1: the run exited 0 but its file holds no picture (a keyframe dropped by -copypriorss 0 with its GOP, or
+            // anything else that leaves the video out): never moved into place. It is swept, and the cut is today's concat below, like any
+            // cut off the route.
+            File.Delete(finalTemp);
+        }
 
         // T-237: the list's inpoint is where a seek lands on the keyframe, asked of the demuxer before (ResolveEndTrimInpointAsync): the
         // keyframe's own time unless a seek aimed there lands on the keyframe before it. Nothing follows this entry, so the shift a later
         // inpoint makes to the file's timestamps moves nothing else. The progress total and the reported start stay the keyframe's.
-
         var listPath = Path.Combine(tempDir, "concat.txt");
         await File.WriteAllTextAsync(listPath, SmartCutArgsBuilder.RenderEndTrimList(inputPath, listInpoint, end), ct).ConfigureAwait(false);
-
-        var finalTemp = Path.Combine(tempDir, "final" + Path.GetExtension(outputPath));
-        var rowProgress = new RowProgress(progress);
-
-        // ffmpeg's time= counts the concat's output time, 0 .. End - inpoint: its one run owns the whole row.
-        var run = await _runner.RunAsync(
-            JoinArgsBuilder.ConcatCopy(listPath, finalTemp), end - inpoint, rowProgress.Slice(0d, 1d), ct).ConfigureAwait(false);
-        if (run.ExitCode != 0 || !File.Exists(finalTemp))
-        {
-            throw new SplitException(
-                $"Exact cut failed while cutting the end of '{Path.GetFileName(inputPath)}'.");
-        }
+        await RunEndTrimAsync(JoinArgsBuilder.ConcatCopy(listPath, finalTemp), inputPath, end - inpoint, rowProgress, ct).ConfigureAwait(false);
 
         rowProgress.Reach(1d);
         MoveIntoPlace(finalTemp, outputPath);
         rowProgress.Complete();
 
         return new SmartCutResult(outputPath, plan.Strategy, false, null, TimeSpan.Zero, inpoint);
+    }
+
+    /// <summary>
+    /// One end-trim run (T-224, T-280): ffmpeg's time= counts the run's output time, 0 .. End - keyframe, and the run owns the whole row's
+    /// fraction (a concat after a seek whose file had no picture reports into the same slice, which never goes back). A run that exits
+    /// non-zero or writes nothing is the end trim's one error.
+    /// </summary>
+    private async Task RunEndTrimAsync(FfmpegArgs args, string inputPath, TimeSpan total, RowProgress rowProgress, CancellationToken ct)
+    {
+        var output = args.ToList()[^1];
+        var run = await _runner.RunAsync(args, total, rowProgress.Slice(0d, 1d), ct).ConfigureAwait(false);
+        if (run.ExitCode != 0 || !File.Exists(output))
+        {
+            throw new SplitException(
+                $"Exact cut failed while cutting the end of '{Path.GetFileName(inputPath)}'.");
+        }
+    }
+
+    /// <summary>The span read for the first video packets of a seek's output (<see cref="HasPictureAsync"/>): its picture starts at the keyframe, about 0.</summary>
+    private static readonly TimeSpan PictureCheckWindow = TimeSpan.FromSeconds(2);
+
+    /// <summary>
+    /// True when the file the end trim's seek wrote holds a picture (T-280 review round 1): the probe reads it with a video stream, and, when
+    /// the probe can read frame times, a video packet in its first <see cref="PictureCheckWindow"/>. A file the probe cannot read, one with
+    /// no video stream (only the sound was kept) and one whose video stream holds no packet are not; frame times the probe cannot read are
+    /// not called missing, the stream being there. Two ffprobe reads of the output's header and its first packets.
+    /// </summary>
+    private async Task<bool> HasPictureAsync(string output, CancellationToken ct)
+    {
+        if (await _probe.ProbeAsync(output, ct).ConfigureAwait(false) is not ProbeResult.ProbeSucceeded { Info.HasVideo: true })
+        {
+            return false;
+        }
+
+        if (_frames is null)
+        {
+            return true;
+        }
+
+        var frames = await _frames.GetVideoFrameTimesAsync(output, TimeSpan.Zero, PictureCheckWindow, ct).ConfigureAwait(false);
+        return frames is null || frames.Count > 0;
     }
 
     /// <summary>The keyframe an end trim starts on: the nearest one in the plan's list (within the planner's 10 ms of the request).</summary>
@@ -409,21 +485,59 @@ public sealed class SmartCutEngine : ISmartCutEngine
     /// when a seek aimed at the keyframe lands earlier (an MP4 or QuickTime file with B-frames and irregular frame times: the output
     /// began a whole GOP early and was reported Done). The aim stays before the next keyframe and before the cut's end, because an
     /// inpoint after the outpoint is an error ffmpeg stops on. <c>Unresolved</c> when the probe said and no aim lands on the keyframe.
+    /// <c>LandsOnKeyframe</c> (T-280) when, on an MP4 or QuickTime source with the probe there, a seek aimed at the keyframe itself is known
+    /// to land on it: the aim's outcome is <c>OnKeyframe</c>, or the keyframe is the file's first, where no aim is asked (the bound's own
+    /// first read confirms it). False for <c>Unverified</c> and <c>Anchored</c>, which keep the concat.
     /// </summary>
-    private async Task<(TimeSpan Inpoint, bool Unresolved)> ResolveEndTrimInpointAsync(
+    private async Task<(TimeSpan Inpoint, bool Unresolved, bool LandsOnKeyframe)> ResolveEndTrimInpointAsync(
         string inputPath, SmartCutPlan plan, IReadOnlyList<TimeSpan> keyframes, MediaInfo info, CancellationToken ct)
     {
         var keyframe = NearestKeyframe(plan, keyframes);
-        if (!SplitArgsBuilder.IsMovContainer(info.Container) || _landing is null || keyframes.Count == 0 || keyframe <= keyframes[0])
+        if (!SplitArgsBuilder.IsMovContainer(info.Container) || _landing is null || keyframes.Count == 0)
         {
-            return (keyframe, false);
+            return (keyframe, false, false);
+        }
+
+        if (keyframe <= keyframes[0])
+        {
+            return (keyframe, false, true);
         }
 
         var after = keyframe + TimeSpan.FromMilliseconds(1);
         var next = keyframes.FirstOrDefault(k => k > after);
         var upper = next > TimeSpan.Zero ? next : info.StartTime + info.Duration;
         var choice = await SeekAim.ChooseAsync(_landing, inputPath, keyframe, plan.End!.Value < upper ? plan.End!.Value : upper, ct).ConfigureAwait(false);
-        return choice.Outcome == SeekAim.Outcome.Unresolved ? (keyframe, true) : (choice.Aim, false);
+        return choice.Outcome switch
+        {
+            SeekAim.Outcome.Unresolved => (keyframe, true, false),
+            SeekAim.Outcome.OnKeyframe => (choice.Aim, false, true),
+            _ => (choice.Aim, false, false),
+        };
+    }
+
+    /// <summary>
+    /// The end trim's decoding-time bound (T-280), or null for the concat: asked only of an MP4 or QuickTime source with one video stream
+    /// (the bound is read from the first video stream; a second real video track, a dual-lens camera say, keeps the concat) and a probe
+    /// that can say where a seek lands. The last keyframe before the end is the plan list's. A probe that throws (anything but a
+    /// cancellation) cannot say, which is the same as null.
+    /// </summary>
+    private async Task<EndTrimBound?> AskEndTrimBoundAsync(
+        string inputPath, MediaInfo info, TimeSpan keyframe, IReadOnlyList<TimeSpan> keyframes, TimeSpan end, CancellationToken ct)
+    {
+        if (_landing is null || !SplitArgsBuilder.IsMovContainer(info.Container) || info.VideoStreams.Count != 1)
+        {
+            return null;
+        }
+
+        var lastKeyframe = keyframes.Where(k => k >= keyframe && k < end).DefaultIfEmpty(keyframe).Max();
+        try
+        {
+            return await _landing.GetEndTrimBoundAsync(inputPath, keyframe, lastKeyframe, end, ct).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            return null;
+        }
     }
 
     /// <summary>The reason an end trim is not used when no seek aim lands on its keyframe (T-237, SPEC-001 I75). No parentheses and no internal terms.</summary>

@@ -1,3 +1,4 @@
+using System.Globalization;
 using FluentAssertions;
 using VideoSplitJoiner.Core.Bulk;
 using VideoSplitJoiner.Core.Errors;
@@ -24,13 +25,15 @@ namespace VideoSplitJoiner.Core.Tests;
 /// encoder. The first two tests use only what the shipped code already has (the Bulk engine with the real Exact engine and the
 /// joint check), so this file runs against the code before the fix, where the repro fails with the snapped length.</para>
 /// </summary>
-public sealed class SmartCutEndTrimIntegrationTests : IDisposable
+public sealed class SmartCutEndTrimIntegrationTests : IClassFixture<LosslessBoundaryFixtures>, IDisposable
 {
+    private readonly LosslessBoundaryFixtures _fx;
     private readonly ITestOutputHelper _output;
     private readonly string _dir;
 
-    public SmartCutEndTrimIntegrationTests(ITestOutputHelper output)
+    public SmartCutEndTrimIntegrationTests(LosslessBoundaryFixtures fx, ITestOutputHelper output)
     {
+        _fx = fx;
         _output = output;
         _dir = Path.Combine(Path.GetTempPath(), "vsj-t224-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(_dir);
@@ -109,16 +112,18 @@ public sealed class SmartCutEndTrimIntegrationTests : IDisposable
 
         // The oracle counts the source's frames before End minus half a frame, so a request that falls between two frames (7.1 s, the
         // frames at 7.08 and 7.12 s) leaves the frame it falls in out of the source's tail: the allowance is has_b_frames + 1 here.
-        // Sound and picture stay together. The copied audio begins at the packet the demuxer's seek lands on, up to the source's
-        // reorder delay (has_b_frames frames, plus the AAC frame it falls in) BEFORE the keyframe's picture - the same shift for both
-        // streams, so they stay in sync - and never after it; it ends where the picture does.
+        // Sound and picture stay together. T-280: on an MP4 the end trim is the input seek (SmartCutArgsBuilder.EndTrimSeek), so both
+        // start at 0 within one audio frame (the sound at the source's first audio packet at or after the keyframe: 0.017-0.020 s here),
+        // and the sound ends at the end asked, within one audio frame. Before T-280 the concat began the sound at the packet the demuxer's
+        // seek landed on, up to the reorder delay BEFORE the picture (the picture at 0.075-0.099 s), and ran it to where the picture ended.
         var videoStart = await SmartCutJointTiming.StreamStartAsync(dest, "v:0");
         var audioStart = await SmartCutJointTiming.StreamStartAsync(dest, "a:0");
         var audioDuration = await SmartCutJointTiming.StreamDurationAsync(dest, "a:0");
         _output.WriteLine($"video starts {videoStart:0.000000} s, audio starts {audioStart:0.000000} s, audio lasts {audioDuration:0.000} s");
-        (audioStart - videoStart).Should().BeLessThanOrEqualTo(0.001, "the sound never starts after the picture");
-        (videoStart - audioStart).Should().BeLessThan((hasB + 2) * interval, "the picture trails the sound by the reorder delay at most");
-        audioDuration.Should().BeInRange(want - 0.05, want + ((hasB + 1) * interval) + 0.05, "the audio ends where the picture does");
+        var audioFrame = 1024d / 44100;
+        videoStart.Should().BeApproximately(0, audioFrame, "the picture starts at 0");
+        audioStart.Should().BeApproximately(0, audioFrame, "the sound starts with the picture, within one audio frame");
+        (audioStart + audioDuration).Should().BeApproximately(want, audioFrame, "the sound ends at the end asked, within one audio frame");
 
         var report = await SmartCutJointIntegrity.CheckAsync(dest, src, S(intro), S(intro), _dir, default, S(outro), hasB + 1);
         _output.WriteLine(report.Describe());
@@ -126,11 +131,15 @@ public sealed class SmartCutEndTrimIntegrationTests : IDisposable
         report.Passes.Should().BeTrue("0 decode errors, and the source's own frames from the keyframe on, in order: " + report.Describe());
     }
 
-    // serves-spec: SPEC-001#I71 - the same cut through the engine itself: one ffmpeg run, a concat of the SOURCE ITSELF (inpoint the
-    // keyframe, outpoint the end) with no encoder, no head and no tail file; nothing is left in the output folder.
+    // serves-spec: SPEC-001#I71 / I75 - the same cut through the engine itself, on the MP4 (T-280, renamed from
+    // TheEndTrim_IsOneStreamCopyConcat_OfTheSourceItself): ONE ffmpeg run, an input seek on the SOURCE ITSELF with no encoder, no head, no
+    // tail file and no concat list (SmartCutArgsBuilder.EndTrimSeek: -ss the keyframe, -t the end minus it, the sound before the keyframe
+    // dropped, the video bounded by the decoding-time latch the probe read from the last GOP before the end: the keyframe at 8 s; the seek
+    // starts 1 ms before the keyframe and -t runs 1 ms longer, T-280 review round 1); nothing
+    // is left in the output folder. X is worked out here from the source's own packets, not by the code under test.
     [Trait("serves-spec", "SPEC-001")]
     [SkippableFact]
-    public async Task TheEndTrim_IsOneStreamCopyConcat_OfTheSourceItself()
+    public async Task TheEndTrimOfAnMp4_IsOneStreamCopySeek_OfTheSourceItself()
     {
         RequireBinaries();
         var src = await MakeSourceAsync();
@@ -143,6 +152,48 @@ public sealed class SmartCutEndTrimIntegrationTests : IDisposable
         result.OutputPath.Should().Be(dest);
         result.Strategy.Should().Be(SmartCutStrategy.PureCopy, "the start is on a keyframe: nothing is re-encoded");
         result.ReencodedDuration.Should().Be(TimeSpan.Zero);
+        result.EffectiveStart.Should().Be(S(4));
+        runner.Commands.Should().ContainSingle("one stream-copy run, no head encode");
+        runner.ConcatLists.Should().BeEmpty("no concat list on this route");
+        var tokens = runner.Commands.Single().ToList();
+        SplitArgsBuilder.SatisfiesCopyInvariant(tokens).Should().BeTrue("a stream copy: no encoder token");
+        tokens.IndexOf("-ss").Should().BeLessThan(tokens.IndexOf("-i"), "an input seek");
+        tokens[tokens.IndexOf("-ss") + 1].Should().Be("3.999", "1 ms before the keyframe (T-280 review round 1: the seek's lead)");
+        tokens[tokens.IndexOf("-i") + 1].Should().Be(src);
+        tokens[tokens.IndexOf("-t") + 1].Should().Be("5.101", "the end minus the seek point: the cut still ends at 9.1 s");
+        tokens[tokens.IndexOf("-copypriorss") + 1].Should().Be("0");
+        tokens.Should().NotContain("-avoid_negative_ts");
+
+        // The stop: from the keyframe at 8 s (the last before 9.1 s), in decoding order, the first packet decoded at or after 9.1 s or
+        // a keyframe shown at or after it; X is midway between the last kept packet's decoding time and the stop's, counted from 4 s's.
+        var packets = (await EndTrimOracle.ReadSourceAsync(src, _dir)).VideoPackets;
+        var keyDts = packets.Single(p => p.Key && Math.Abs(p.Pts - 4.0) < 0.001).Dts;
+        var from = packets.ToList().FindIndex(p => p.Key && Math.Abs(p.Pts - 8.0) < 0.001);
+        var stop = packets.Select((p, i) => (p, i)).First(x => x.i > from && (x.p.Dts >= 9.1 || (x.p.Key && x.p.Pts >= 9.1))).i;
+        var expected = ((packets[stop - 1].Dts + packets[stop].Dts) / 2) - keyDts;
+        var filter = tokens[tokens.IndexOf("-bsf:v") + 1];
+        filter.Should().MatchRegex(@"^noise=drop=gte\(\(dts-startdts\)\*tb\\,\d+\.\d{6}\)$", "one token, the comma escaped, X to six decimals");
+        double.Parse(filter[(filter.IndexOf("\\,", StringComparison.Ordinal) + 2)..^1], CultureInfo.InvariantCulture)
+            .Should().BeApproximately(expected, 2e-6, "X from the source's own packets");
+        _output.WriteLine($"-bsf:v {filter} (X worked out here: {expected:0.000000})");
+        File.Exists(dest).Should().BeTrue();
+        Directory.GetDirectories(Path.GetDirectoryName(dest)!, ".vsj-smartcut-*").Should().BeEmpty("the temp dir is swept");
+    }
+
+    // serves-spec: SPEC-001#I71 - an AVI remux of the same file keeps the concat (T-280: the new route is for MP4 and QuickTime only): one
+    // run, a concat of the SOURCE ITSELF, inpoint the keyframe and outpoint the end, no encoder; nothing left in the output folder.
+    [Trait("serves-spec", "SPEC-001")]
+    [SkippableFact]
+    public async Task TheEndTrimOfAnAvi_IsStillOneStreamCopyConcat_OfTheSourceItself()
+    {
+        RequireBinaries();
+        var src = await _fx.GetAsync("g50avi");
+        var dest = Path.Combine(_dir, "out", "cut.avi");
+        var runner = new SmartCutJointTiming.RecordingRealRunner(new FfmpegRunner(Locator()), Path.Combine(_dir, "kept"));
+
+        var result = await new SmartCutEngine(runner, Probe()).CutAsync(src, S(4), S(9.1), dest);
+
+        result.FellBack.Should().BeFalse(result.FallbackReason);
         result.EffectiveStart.Should().Be(S(4));
         runner.Commands.Should().ContainSingle("one concat, no head encode");
         JoinArgsBuilder.SatisfiesCopyInvariant(runner.Commands.Single()).Should().BeTrue("a stream copy: no encoder token");
@@ -286,5 +337,314 @@ public sealed class SmartCutEndTrimIntegrationTests : IDisposable
         row.Warnings.Should().Contain(w =>
             w.StartsWith(BulkTrimEngine.ExactFallbackPrefix) && w.Contains(SmartCutArgsBuilder.NonZeroStartTimeReason));
         File.Exists(dest).Should().BeTrue();
+    }
+
+    // ---- T-280: an end-only Exact cut of a burst-style MP4 keeps exactly its frames and its sound ------------------------------------
+    //
+    // The repro, written first and run on the shipped code (VSJ_REQUIRE_FFMPEG=1): on the burst file (bursts of 30 frames at 0, 10 and
+    // 20 s, -g 30, three B-frames) the concat end trim from the keyframe at 10.0 s to 11.5 s wrote 32 frames (2 of the next burst), the
+    // picture 9.07 s after the sound, 10.6 s of sound (456 AAC packets) and a 19.1 s container; to 10.5 s it wrote 2 of the 15 frames.
+    // The oracle is EndTrimOracle (the ticket's Design, rules 1 to 4).
+
+    private async Task<(SmartCutResult Result, string Dest)> CutAsync(string src, double k, double e, MediaProbe? probe = null, string? name = null)
+    {
+        var dest = Path.Combine(_dir, "t280", name ?? string.Create(CultureInfo.InvariantCulture, $"{Path.GetFileNameWithoutExtension(src)}-{k}-{e}{Path.GetExtension(src)}"));
+        var result = await new SmartCutEngine(new FfmpegRunner(Locator()), probe ?? Probe()).CutAsync(src, S(k), S(e), dest);
+        return (result, dest);
+    }
+
+    // serves-spec: SPEC-001#I71 / I75 - the oracle on the burst file and its .mov remux, an end in the idle stretch after a burst (11.5 s),
+    // inside the burst (10.5 s: the 15 frames before E and the 2 references past it), one frame interval after the burst (11.0 s), late
+    // in the idle stretch (11.9 s, 19.9 s), across two GOPs (0 -> 11.5 s: both bursts, nothing of the third; g50 4.0 -> 9.1 s), and on
+    // constant-frame-rate B-frame files (the 1 s GOP file 4.0 -> 4.1167 / 4.3 / 4.5 s, whose frames the concat already had right but
+    // whose sound it began 2 frames before the picture; its last GOP, 9.0 -> 9.95 s, where the file ends before any stop).
+    [Trait("serves-spec", "SPEC-001")]
+    [SkippableTheory]
+    [InlineData("burst300", 10.0, 11.5, 30)]
+    [InlineData("burst300mov", 10.0, 11.5, 30)]
+    [InlineData("burst300", 10.0, 10.5, 17)]
+    [InlineData("burst300", 10.0, 11.0, 30)]
+    [InlineData("burst300", 10.0, 11.9, 30)]
+    [InlineData("burst300", 10.0, 19.9, 30)]
+    [InlineData("burst300mov", 10.0, 10.5, 17)]
+    [InlineData("burst300mov", 10.0, 11.0, 30)]
+    [InlineData("burst300mov", 10.0, 11.9, 30)]
+    [InlineData("burst300mov", 10.0, 19.9, 30)]
+    [InlineData("burst300", 0.0, 11.5, 60)]
+    [InlineData("g50", 4.0, 9.1, 130)]
+    [InlineData("bframes", 4.0, 4.1167, 6)]
+    [InlineData("bframes", 4.0, 4.3, 11)]
+    [InlineData("bframes", 4.0, 4.5, 17)]
+    [InlineData("bframes", 9.0, 9.95, 30)]
+    [InlineData("burst300vo", 10.0, 11.5, 30)]
+    [InlineData("burst1", 10.0, 10.5, 1)]
+    // T-280 review round 1: a 100 ns video timescale (Windows Media Foundation's), at the keyframes whose microsecond times round up.
+    [InlineData("ts1e7", 2.066667, 2.497, 15)]
+    [InlineData("ts1e7", 5.166667, 5.597, 15)]
+    [InlineData("ts1e7vo", 2.066667, 2.497, 15)]
+    [InlineData("ts1e7vo", 5.166667, 5.597, 15)]
+    public async Task AnEndTrim_OfAnMp4OrQuickTimeSource_MeetsTheOracle(string shape, double k, double e, int frames)
+    {
+        RequireBinaries();
+        var src = await _fx.GetAsync(shape);
+        var source = await EndTrimOracle.ReadSourceAsync(src, _dir);
+
+        var (result, dest) = await CutAsync(src, k, e);
+
+        result.FellBack.Should().BeFalse(result.FallbackReason);
+        result.Strategy.Should().Be(SmartCutStrategy.PureCopy);
+        result.EffectiveStart.Should().Be(S(k));
+        var verdict = await EndTrimOracle.CheckAsync(source, dest, k, e, _dir, _output.WriteLine);
+        verdict.Passes.Should().BeTrue(verdict.Describe());
+        verdict.Frames.Should().Be(frames);
+        if (shape == "bframes" && k == 4.0)
+        {
+            // The ticket's table for the constant-frame-rate rows: the length at most E - K plus 3 frame intervals (0.567 s for 0.5 s).
+            (await EndTrimOracle.ReadOutputAsync(dest, _dir)).FormatDuration.Should().BeLessThanOrEqualTo(e - k + (3 * source.FrameInterval) + 0.001);
+        }
+    }
+
+    // serves-spec: SPEC-001#I71 / I75 - the same cut as the Bulk Cut row runs it (BulkTrimEngine with the real engines): Done, no
+    // warning, and the oracle.
+    [Trait("serves-spec", "SPEC-001")]
+    [SkippableFact]
+    public async Task ABurstEndTrim_ThroughTheBulkRow_IsDone_WithNoWarning_AndMeetsTheOracle()
+    {
+        RequireBinaries();
+        var src = await _fx.GetAsync("burst300");
+        var source = await EndTrimOracle.ReadSourceAsync(src, _dir);
+
+        var (row, dest) = await RunExactRowAsync(src, 10.0, 11.5, "burst_trimmed.mp4");
+
+        row.Outcome.Should().Be(ItemOutcome.Done, row.Error?.Message);
+        row.Warnings.Should().BeEmpty("the cut is exact, so there is nothing to warn about");
+        var verdict = await EndTrimOracle.CheckAsync(source, dest, 10.0, 11.5, _dir, _output.WriteLine);
+        verdict.Passes.Should().BeTrue(verdict.Describe());
+        verdict.Frames.Should().Be(30);
+    }
+
+    /// <summary>
+    /// Detail 1's sweep of the end over the burst file's GOP at 10.0 s and its idle stretch: every video packet's decoding time in
+    /// (10.0, 20.0) s, 1 ms either side of it, and every 0.1 s from 10.1 to 19.9 s; an end within 10 ms of a keyframe is not an end
+    /// trim (I71) and is left out.
+    /// </summary>
+    private static IReadOnlyList<double> SweepEnds(EndTrimOracle.Source source)
+    {
+        var ends = new SortedSet<double>();
+        foreach (var p in source.VideoPackets.Where(p => p.Dts > 10.0 && p.Dts < 20.0))
+        {
+            ends.Add(Math.Round(p.Dts - 0.001, 6));
+            ends.Add(Math.Round(p.Dts + 0.001, 6));
+        }
+
+        for (var i = 1; i <= 99; i++)
+        {
+            ends.Add(Math.Round(10.0 + (i / 10d), 6));
+        }
+
+        return ends.Where(e => e > 10.011 && e < 19.989).ToList();
+    }
+
+    // serves-spec: SPEC-001#I71 / I75 - Detail 1's sweep: the end trim from the keyframe at 10.0 s meets the oracle at every swept end.
+    // The shipped code's frame counts at each end are written to the output (the Build log quotes them).
+    [Trait("serves-spec", "SPEC-001")]
+    [SkippableFact]
+    public async Task TheBurstSweep_EveryEndInTheBurstAndItsIdleStretch_MeetsTheOracle()
+    {
+        RequireBinaries();
+        var src = await _fx.GetAsync("burst300");
+        var source = await EndTrimOracle.ReadSourceAsync(src, _dir);
+        var ends = SweepEnds(source);
+        ends.Count.Should().BeGreaterThan(140, "precondition: the sweep's ends");
+        var probe = Probe();
+        var gate = new SemaphoreSlim(4);
+
+        var verdicts = await Task.WhenAll(ends.Select(async e =>
+        {
+            await gate.WaitAsync();
+            try
+            {
+                var (result, dest) = await CutAsync(src, 10.0, e, probe, string.Create(CultureInfo.InvariantCulture, $"sweep-{e:0.000}.mp4"));
+                if (result.FellBack)
+                {
+                    return (e, (EndTrimOracle.Verdict?)null, result.FallbackReason);
+                }
+
+                return (e, await EndTrimOracle.CheckAsync(source, dest, 10.0, e, _dir), (string?)null);
+            }
+            finally
+            {
+                gate.Release();
+            }
+        }));
+
+        var failing = new List<string>();
+        foreach (var (e, verdict, fellBack) in verdicts)
+        {
+            var line = verdict is null ? $"E {e:0.000}: fell back ({fellBack})" : $"E {e:0.000}: {verdict.Frames} frames, {(verdict.Passes ? "meets" : "FAILS")} - {verdict.Describe()}";
+            _output.WriteLine(line);
+            if (verdict is null || !verdict.Passes)
+            {
+                failing.Add(line);
+            }
+        }
+
+        var histogram = verdicts.Where(v => v.Item2 is not null).GroupBy(v => v.Item2!.Frames).OrderBy(g => g.Key)
+            .Select(g => $"{g.Key} frames x{g.Count()}");
+        _output.WriteLine($"{ends.Count} ends: {failing.Count} fail the oracle; frame counts: {string.Join(", ", histogram)}");
+        failing.Should().BeEmpty($"every one of the {ends.Count} swept ends meets the oracle");
+    }
+
+    // serves-spec: SPEC-001#I75 / SPEC-002 - two such parts joined by the app's Join start picture and sound together and last the sum.
+    [Trait("serves-spec", "SPEC-001")]
+    [SkippableFact]
+    public async Task TwoBurstEndTrims_JoinedByTheApp_StartTogether_AndLastTheSum()
+    {
+        RequireBinaries();
+        var src = await _fx.GetAsync("burst300");
+        var source = await EndTrimOracle.ReadSourceAsync(src, _dir);
+        var (first, a) = await CutAsync(src, 10.0, 11.5, name: "part-a.mp4");
+        var (second, b) = await CutAsync(src, 10.0, 11.5, name: "part-b.mp4");
+        first.FellBack.Should().BeFalse(first.FallbackReason);
+        second.FellBack.Should().BeFalse(second.FallbackReason);
+        var joined = Path.Combine(_dir, "t280", "joined.mp4");
+
+        var join = await new JoinEngine(new FfmpegRunner(Locator()), Probe(), new ErrorLogWriter(Path.Combine(_dir, "logs")))
+            .JoinAsync(new JoinRequest(new[] { a, b }, joined));
+
+        join.Success.Should().BeTrue(join.FullStdErr);
+        var parts = (await EndTrimOracle.ReadOutputAsync(a, _dir)).FormatDuration + (await EndTrimOracle.ReadOutputAsync(b, _dir)).FormatDuration;
+        var o = await EndTrimOracle.ReadOutputAsync(joined, _dir);
+        _output.WriteLine(string.Create(CultureInfo.InvariantCulture,
+            $"joined: {o.Frames.Count} frames, picture from {o.Video?.Start:0.000} s, sound from {o.Audio?.Start:0.000} s, {o.FormatDuration:0.000} s for parts of {parts:0.000} s"));
+        o.Frames.Should().HaveCount(60);
+        o.Video!.Start.Should().BeApproximately(0, source.AudioFrame, "the picture starts at 0");
+        o.Audio!.Start.Should().BeApproximately(0, source.AudioFrame, "the sound starts with it");
+        o.FormatDuration.Should().BeApproximately(parts, 2 * source.AudioFrame, "the join lasts the sum of its parts, within an audio frame each");
+    }
+
+    // serves-spec: SPEC-001#I71 / I75 - a cut of more than 16,384 video packets: the probe reads K's first packet and one GOP from the last
+    // keyframe before E, whatever the cut's length, and the cut meets the oracle with the frames of today's concat less the GOP at E.
+    [Trait("serves-spec", "SPEC-001")]
+    [SkippableFact]
+    public async Task ALongEndTrim_ReadsOneGop_AndMeetsTheOracle_WithTheReferencesFrames()
+    {
+        RequireBinaries();
+        var src = await _fx.GetAsync("long600");
+        var source = await EndTrimOracle.ReadSourceAsync(src, _dir);
+        source.VideoPackets.Count.Should().BeGreaterThan(16_384, "precondition: more video packets than the probe's cap");
+        var ffprobe = new ArgsRecordingFfprobeRunner(new FfprobeRunner(Locator()));
+        var probe = new MediaProbe(ffprobe);
+        var dest = Path.Combine(_dir, "t280", "long.mp4");
+        var runner = new SmartCutJointTiming.RecordingRealRunner(new FfmpegRunner(Locator()), Path.Combine(_dir, "kept"));
+
+        var result = await new SmartCutEngine(runner, probe).CutAsync(src, S(1.0), S(590.5), dest);
+
+        result.FellBack.Should().BeFalse(result.FallbackReason);
+        runner.ConcatLists.Should().BeEmpty("the seek, not the concat: the probe answered");
+        var reads = ffprobe.Runs.Where(r => r.Contains("-read_intervals")).Select(r => r[r.ToList().IndexOf("-read_intervals") + 1]).ToList();
+        reads.ForEach(read => _output.WriteLine("ffprobe read: -read_intervals " + read));
+        reads.Should().Contain("1%+#1", "where a seek to the keyframe lands, and its decoding time");
+        var gopRead = reads.Should().ContainSingle(read => read.StartsWith("590%+#", StringComparison.Ordinal),
+            "one GOP from the last keyframe before the end (590 s), not 17,700 packets from 1 s").Subject;
+        int.Parse(gopRead[(gopRead.IndexOf('#') + 1)..], CultureInfo.InvariantCulture).Should().BeLessThan(100, "about one GOP of packets");
+        reads.Should().NotContain(read => read.StartsWith("1%+#", StringComparison.Ordinal) && read != "1%+#1", "no read from the cut's keyframe");
+
+        var verdict = await EndTrimOracle.CheckAsync(source, dest, 1.0, 590.5, _dir, _output.WriteLine);
+        verdict.Passes.Should().BeTrue(verdict.Describe());
+
+        var reference = Path.Combine(_dir, "t280", "long-reference.mp4");
+        await ConcatReferenceAsync(src, S(1.0), S(590.5), reference);
+        var referenceFrames = await LosslessBoundary.FramesAsync(reference, _dir);
+        (await LosslessBoundary.FramesAsync(dest, _dir)).Select(f => f.Hash).Should().Equal(
+            EndTrimOracle.LessGopsAtOrAfter(source, referenceFrames, 590.5), "the frames of today's concat, less any GOP that starts at or after E");
+    }
+
+    // serves-spec: SPEC-004 / SPEC-001#I75 - the bound on the real files: the burst cut's latch is 9.983 s (midway between the burst's last
+    // packet decoded at 10.900 s and the next burst's keyframe decoded at 10.933 s, counted from the keyframe's 0.933 s); the last GOP of the
+    // 10 s file, 9.0 -> 9.95 s, has no stop before the file ends.
+    [Trait("serves-spec", "SPEC-004")]
+    [SkippableFact]
+    public async Task TheBound_OnTheRealFiles_IsTheLatchOfTheBurstCut_AndNoneForTheLastGop()
+    {
+        RequireBinaries();
+        var probe = Probe();
+
+        var burst = await probe.GetEndTrimBoundAsync(await _fx.GetAsync("burst300"), S(10), S(10), S(11.5));
+        var lastGop = await probe.GetEndTrimBoundAsync(await _fx.GetAsync("bframes"), S(9), S(9), S(9.95));
+
+        _output.WriteLine($"burst DropFrom {burst?.DropFrom?.TotalSeconds:0.000000} s; last GOP {(lastGop is null ? "no answer" : lastGop.DropFrom?.ToString() ?? "no DropFrom")}");
+        burst.Should().NotBeNull();
+        burst!.DropFrom!.Value.TotalSeconds.Should().BeApproximately(9.983, 0.001);
+        lastGop.Should().Be(new EndTrimBound(null));
+    }
+
+    // serves-spec: SPEC-001#I75 - an open-GOP MP4 (x264 open-gop=1), the end in the last frames of the GOP from 4 s: the GOP that starts at
+    // 6 s is never held, not even its leading pictures shown before the end (they need its keyframe), so the cut ends at the frames of
+    // [4, E) in the GOPs before it; the keyframe at 4 s's own leading pictures (shown before 4 s, decoded after it) stay stored behind the
+    // edit list (read with -ignore_editlist 1), as many as in today's concat.
+    [Trait("serves-spec", "SPEC-001")]
+    [SkippableFact]
+    public async Task AnOpenGopEndTrim_HoldsNothingOfTheNextGop_AndKeepsItsKeyframesLeadingPicturesStoredAsToday()
+    {
+        RequireBinaries();
+        var src = await _fx.GetAsync("opengop");
+        var source = await EndTrimOracle.ReadSourceAsync(src, _dir);
+        var leading = source.Frames.Count(f => f.Seconds < 6.0 && source.GopOf(f.Seconds) >= 6.0 - 1e-6);
+        leading.Should().BeGreaterThan(0, "precondition: the keyframe at 6 s has leading pictures shown before it");
+
+        var (result, dest) = await CutAsync(src, 4.0, 5.95);
+        var reference = Path.Combine(_dir, "t280", "opengop-reference.mp4");
+        await ConcatReferenceAsync(src, S(4.0), S(5.95), reference);
+
+        result.FellBack.Should().BeFalse(result.FallbackReason);
+        var verdict = await EndTrimOracle.CheckAsync(source, dest, 4.0, 5.95, _dir, _output.WriteLine);
+        verdict.Passes.Should().BeTrue(verdict.Describe());
+        var referenceFrames = await LosslessBoundary.FramesAsync(reference, _dir);
+        (await LosslessBoundary.FramesAsync(dest, _dir)).Select(f => f.Hash).Should().Equal(
+            EndTrimOracle.LessGopsAtOrAfter(source, referenceFrames, 5.95), "today's frames less the GOP at 6 s, its leading pictures included");
+
+        async Task<int> StoredLeadingAsync(string path)
+        {
+            var packets = await SmartCutJointTiming.PacketsAsync(path, "v:0");
+            return packets.Skip(1).TakeWhile(p => p.Pts < packets[0].Pts).Count();
+        }
+
+        var mine = await StoredLeadingAsync(dest);
+        _output.WriteLine($"open GOP: {leading} leading pictures of the 6 s keyframe shown before it; the 4 s keyframe's own stored behind the edit list: {mine} (today {await StoredLeadingAsync(reference)})");
+        mine.Should().BeGreaterThan(0, "the keyframe's own leading pictures stay stored");
+        mine.Should().Be(await StoredLeadingAsync(reference), "as many as today's concat stores");
+    }
+
+    /// <summary>Today's end trim, built from the unchanged code: the list of <see cref="SmartCutArgsBuilder.RenderEndTrimList"/> read by <see cref="JoinArgsBuilder.ConcatCopy"/>.</summary>
+    private async Task ConcatReferenceAsync(string src, TimeSpan inpoint, TimeSpan end, string dest)
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(dest)!);
+        var list = dest + ".txt";
+        await File.WriteAllTextAsync(list, SmartCutArgsBuilder.RenderEndTrimList(src, inpoint, end));
+        var run = await new FfmpegRunner(Locator()).RunAsync(JoinArgsBuilder.ConcatCopy(list, dest));
+        run.ExitCode.Should().Be(0, run.StdErrText);
+    }
+
+    // serves-spec: SPEC-001#I71 - a burst source the encoder gate refuses (Matroska, MPEG-TS) never reaches the end trim: FellBack with
+    // the gate's reason, the end snapped, zero runs (unchanged by T-280).
+    [Trait("serves-spec", "SPEC-001")]
+    [SkippableTheory]
+    [InlineData("burst300mkv")]
+    [InlineData("burst300ts")]
+    public async Task ABurstSourceTheGateRefuses_FallsBack_WithNoRun(string shape)
+    {
+        RequireBinaries();
+        var src = await _fx.GetAsync(shape);
+        var keyframes = await Probe().GetKeyframesAsync(src);
+        var k = keyframes.First(t => t > S(9.9));
+        var runner = new SmartCutJointTiming.RecordingRealRunner(new FfmpegRunner(Locator()), Path.Combine(_dir, "kept"));
+
+        var result = await new SmartCutEngine(runner, Probe()).CutAsync(src, k, k + S(1.5), Path.Combine(_dir, "t280", "refused" + Path.GetExtension(src)));
+
+        result.FellBack.Should().BeTrue();
+        result.FallbackReason.Should().BeOneOf(SmartCutArgsBuilder.MatroskaUnsupportedReason, SmartCutArgsBuilder.NonZeroStartTimeReason);
+        result.EndSnapped.Should().BeTrue();
+        runner.Commands.Should().BeEmpty();
     }
 }
