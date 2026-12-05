@@ -90,6 +90,84 @@ public sealed class MainViewModelSpecGapTests
         splitPlayer.StopCount.Should().Be(splitBefore2, "the just-activated Split player is NOT stopped");
     }
 
+    private static JoinViewModel BuildJoin() => new(new MainViewModelBulkTabRoutingTests.NoOpJoinEngine(), new BulkFakeProbe());
+
+    // SPEC-015#I6 (T-279, owner 2026-12-04, R6 reading B) — an index outside 0..2 is the Split screen for every
+    // rule, so Split's player keeps playing and only Bulk's stops. -1 is what a TabControl passes through while
+    // its items change.
+    [Theory]
+    [InlineData(-1)]
+    [InlineData(3)]
+    [Trait("serves-spec", "SPEC-015")]
+    public void IndexOutsideZeroToTwo_RoutedToSplit_KeepsSplitPlayerPlaying_AndStopsBulk(int outside)
+    {
+        var splitPlayer = new RecordingPlayer();
+        var bulkPlayer = new RecordingPlayer();
+        var vm = new MainViewModel(BuildSplit(splitPlayer), BuildJoin(), settings: null, bulkCut: BuildBulk(bulkPlayer));
+
+        vm.SelectedTabIndex = 0; // already 0: no change, nothing stops
+        var splitBefore = splitPlayer.StopCount;
+        var bulkBefore = bulkPlayer.StopCount;
+
+        vm.SelectedTabIndex = outside;
+
+        splitPlayer.StopCount.Should().Be(splitBefore, "an index outside 0..2 routes to Split, so its player keeps playing");
+        bulkPlayer.StopCount.Should().BeGreaterThan(bulkBefore, "Bulk is not the routed screen, so its player stops");
+    }
+
+    // SPEC-015#I6 (unchanged) — switching to Join (1) or Bulk (2) stops Split's player; switching to Split stops Bulk's.
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    [Trait("serves-spec", "SPEC-015")]
+    public void SwitchingToJoinOrBulk_StopsSplitPlayer(int target)
+    {
+        var splitPlayer = new RecordingPlayer();
+        var bulkPlayer = new RecordingPlayer();
+        var vm = new MainViewModel(BuildSplit(splitPlayer), BuildJoin(), settings: null, bulkCut: BuildBulk(bulkPlayer));
+        var splitBefore = splitPlayer.StopCount;
+
+        vm.SelectedTabIndex = target;
+
+        splitPlayer.StopCount.Should().BeGreaterThan(splitBefore, "Join and Bulk are not Split, so Split's player stops");
+    }
+
+    // SPEC-015#I6 (unchanged) — leaving Bulk for Split stops Bulk's player (from a real non-Split start).
+    [Fact]
+    [Trait("serves-spec", "SPEC-015")]
+    public void SwitchingFromBulkToSplit_StopsBulkPlayer_NotSplitPlayer()
+    {
+        var splitPlayer = new RecordingPlayer();
+        var bulkPlayer = new RecordingPlayer();
+        var vm = new MainViewModel(BuildSplit(splitPlayer), BuildJoin(), settings: null, bulkCut: BuildBulk(bulkPlayer));
+        vm.SelectedTabIndex = 2;
+        var splitBefore = splitPlayer.StopCount;
+        var bulkBefore = bulkPlayer.StopCount;
+
+        vm.SelectedTabIndex = 0;
+
+        bulkPlayer.StopCount.Should().BeGreaterThan(bulkBefore);
+        splitPlayer.StopCount.Should().Be(splitBefore);
+    }
+
+    // SPEC-015#I5/I6 — with no Bulk screen (the legacy 3-argument constructor) index 2 routes to Split: its
+    // player is not stopped, and nothing throws. Index 1 with no Join routes to Split as well.
+    [Theory]
+    [InlineData(2)]
+    [InlineData(1)]
+    [Trait("serves-spec", "SPEC-015")]
+    public void WithNoBulkOrJoinScreen_TheIndexRoutesToSplit_SoItsPlayerKeepsPlaying(int index)
+    {
+        var splitPlayer = new RecordingPlayer();
+        var vm = new MainViewModel(BuildSplit(splitPlayer), joinViewModel: null, settings: null);
+        var splitBefore = splitPlayer.StopCount;
+
+        var act = () => vm.SelectedTabIndex = index;
+
+        act.Should().NotThrow();
+        splitPlayer.StopCount.Should().Be(splitBefore, "a missing screen is never the routed one (I5), so Split stays active");
+    }
+
     // SPEC-015#I6 (null-safe) — a legacy no-Bulk ctor over a NullMediaPlayer must not throw on tab switches.
     [Fact]
     [Trait("serves-spec", "SPEC-015")]

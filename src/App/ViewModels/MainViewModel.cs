@@ -417,14 +417,17 @@ public sealed class MainViewModel : ObservableObject
     /// <summary>
     /// Only the active tab decodes (T-100). The Split and Bulk screens each own an FFME preview element;
     /// leaving one visible-but-inactive would keep a second decoder alive. On every tab switch, stop the
-    /// player of each screen that is NOT the active tab (Split = tab 0, Bulk = tab 2; Join has no
-    /// player). Idempotent + null-safe: an inert <see cref="NullMediaPlayer"/> (tests) or an unattached
-    /// <see cref="FfmeMediaPlayer"/> (before its view is loaded) both no-op, and a legacy test ctor with
-    /// no <see cref="BulkCut"/> is guarded.
+    /// player of each screen that is NOT the routed (active) one — the same routing as
+    /// <see cref="CurrentOperation"/>: 2 = Bulk, 1 = Join, any other index (0, or -1 while a TabControl's
+    /// items change) = Split (T-279). Join has no player. Idempotent + null-safe: an inert
+    /// <see cref="NullMediaPlayer"/> (tests) or an unattached <see cref="FfmeMediaPlayer"/> (before its view
+    /// is loaded) both no-op, and a legacy test ctor with no <see cref="BulkCut"/> is guarded.
     /// </summary>
     private void StopInactiveScreenPlayers()
     {
-        if (SelectedTabIndex != 0)
+        // Split is the routed screen for every index but 1 and 2 (I1), so its player stops only while
+        // Bulk or Join is the routed screen.
+        if (IsBulkActive || IsJoinActive)
         {
             Split.Player.Stop();
         }
