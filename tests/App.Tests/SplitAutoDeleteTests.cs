@@ -340,15 +340,51 @@ public sealed class SplitAutoDeleteTests : IDisposable
 
     // ---- T-276: the bin flag reads off while auto-delete is off (SPEC-010 I62, R62 reading B) -----
 
-    private (SplitViewModel Vm, FakeSettings Settings, List<string?> Raised, Func<int> Asked) Inconsistent(
+    /// <summary>
+    /// The names a view-model raised, and the value each one READ at the moment it was raised: a screen reads a
+    /// property when told it changed, so a raise made before the write (or a missing one) shows as a wrong value.
+    /// </summary>
+    private sealed class Raises : List<string?>
+    {
+        private readonly Func<string, object?> _read;
+
+        public Raises(Func<string, object?> read) => _read = read;
+
+        public List<(string Name, object? Value)> Reads { get; } = new();
+
+        public void Record(string? name)
+        {
+            Add(name);
+            if (name is not null)
+            {
+                Reads.Add((name, _read(name)));
+            }
+        }
+
+        public new void Clear()
+        {
+            base.Clear();
+            Reads.Clear();
+        }
+
+        public object? LastRead(string name) => Reads.Last(r => r.Name == name).Value;
+    }
+
+    private (SplitViewModel Vm, FakeSettings Settings, Raises Raised, Func<int> Asked) Inconsistent(
         bool autoDelete, bool bin)
     {
         var settings = new FakeSettings { SplitAutoDeleteSource = autoDelete, SplitAutoEmptyRecycleBin = bin };
         var vm = new SplitViewModel(
             new BulkFakeProbe(), new ScriptedSplitEngine(Array.Empty<string>()), player: null, settings,
             originalDisposer: new RecordingDisposer());
-        var raised = new List<string?>();
-        vm.PropertyChanged += (_, e) => raised.Add(e.PropertyName);
+        var raised = new Raises(name => name switch
+        {
+            nameof(SplitViewModel.CanAutoEmptyRecycleBin) => vm.CanAutoEmptyRecycleBin,
+            nameof(SplitViewModel.AutoEmptyRecycleBin) => vm.AutoEmptyRecycleBin,
+            nameof(SplitViewModel.DestructiveOutputNote) => vm.DestructiveOutputNote,
+            _ => null,
+        });
+        vm.PropertyChanged += (_, e) => raised.Record(e.PropertyName);
         var asked = 0;
         vm.ConfirmPermanentDeletion = () => { asked++; return true; };
         return (vm, settings, raised, () => asked);
@@ -386,15 +422,22 @@ public sealed class SplitAutoDeleteTests : IDisposable
         raised.Should().Contain(nameof(SplitViewModel.CanAutoEmptyRecycleBin));
         raised.Should().Contain(nameof(SplitViewModel.AutoEmptyRecycleBin));
         raised.Should().Contain(nameof(SplitViewModel.DestructiveOutputNote));
+        raised.LastRead(nameof(SplitViewModel.CanAutoEmptyRecycleBin)).Should().Be(true, "the screen reads the enabled state when told, and it is on");
+        raised.LastRead(nameof(SplitViewModel.AutoEmptyRecycleBin)).Should().Be(false, "a stale true must not read armed when the box is told to refresh");
+        ((string?)raised.LastRead(nameof(SplitViewModel.DestructiveOutputNote))).Should().Contain("Recycle Bin").And.NotContain("PERMANENT");
         vm.AutoEmptyRecycleBin.Should().BeFalse("a stale true must not arm permanent deletion");
         settings.SplitAutoEmptyRecycleBin.Should().BeFalse("the stale true is written false first");
         vm.DestructiveOutputNote.Should().Contain("Recycle Bin").And.NotContain("PERMANENT");
         asked().Should().Be(0, "nothing asked yet");
 
+        raised.Clear();
         vm.AutoEmptyRecycleBin = true;   // arming goes through I63's one question
         asked().Should().Be(1);
         vm.AutoEmptyRecycleBin.Should().BeTrue();
         vm.DestructiveOutputNote.Should().Contain("PERMANENT");
+        raised.Should().Contain(nameof(SplitViewModel.DestructiveOutputNote), "the footer must be told that permanent deletion is now armed");
+        ((string?)raised.LastRead(nameof(SplitViewModel.DestructiveOutputNote))).Should().Contain("PERMANENT", "and what it reads at that moment says so");
+        raised.LastRead(nameof(SplitViewModel.AutoEmptyRecycleBin)).Should().Be(true);
     }
 
     [Trait("serves-spec", "SPEC-010")]
@@ -422,6 +465,9 @@ public sealed class SplitAutoDeleteTests : IDisposable
         raised.Should().Contain(nameof(SplitViewModel.CanAutoEmptyRecycleBin));
         raised.Should().Contain(nameof(SplitViewModel.AutoEmptyRecycleBin));
         raised.Should().Contain(nameof(SplitViewModel.DestructiveOutputNote));
+        raised.LastRead(nameof(SplitViewModel.CanAutoEmptyRecycleBin)).Should().Be(false, "read when told, the box is already disabled");
+        raised.LastRead(nameof(SplitViewModel.AutoEmptyRecycleBin)).Should().Be(false, "and already disarmed");
+        raised.LastRead(nameof(SplitViewModel.DestructiveOutputNote)).Should().BeNull("and the note already says nothing");
         settings.SplitAutoEmptyRecycleBin.Should().BeFalse(
             "the disarm writes the setting itself; it must not go through the gated getter");
         vm.DestructiveOutputNote.Should().BeNull();
@@ -451,6 +497,8 @@ public sealed class SplitAutoDeleteTests : IDisposable
 
         raised.Should().Contain(nameof(SplitViewModel.AutoEmptyRecycleBin));
         raised.Should().Contain(nameof(SplitViewModel.DestructiveOutputNote));
+        raised.LastRead(nameof(SplitViewModel.AutoEmptyRecycleBin)).Should().Be(false, "read when told, the box is already clear");
+        ((string?)raised.LastRead(nameof(SplitViewModel.DestructiveOutputNote))).Should().Contain("Recycle Bin").And.NotContain("PERMANENT");
         vm.DestructiveOutputNote.Should().Contain("Recycle Bin").And.NotContain("PERMANENT");
         settings.SplitAutoEmptyRecycleBin.Should().BeFalse();
         vm.AutoDeleteSource.Should().BeTrue("only the bin box was cleared");

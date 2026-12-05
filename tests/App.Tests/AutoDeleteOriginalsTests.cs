@@ -339,7 +339,37 @@ public sealed class AutoDeleteOriginalsTests
 
     // ---- T-282: the bin flag reads off while auto-delete is off (SPEC-011 I135, the Split rule of T-276) --------
 
-    private static (BulkCutViewModel Vm, FakeSettings Settings, List<string?> Raised, Func<int> Asked) Inconsistent(
+    /// <summary>
+    /// The names a view-model raised, and the value each one READ at the moment it was raised: a screen reads a
+    /// property when told it changed, so a raise made before the write (or a missing one) shows as a wrong value.
+    /// </summary>
+    private sealed class Raises : List<string?>
+    {
+        private readonly Func<string, object?> _read;
+
+        public Raises(Func<string, object?> read) => _read = read;
+
+        public List<(string Name, object? Value)> Reads { get; } = new();
+
+        public void Record(string? name)
+        {
+            Add(name);
+            if (name is not null)
+            {
+                Reads.Add((name, _read(name)));
+            }
+        }
+
+        public new void Clear()
+        {
+            base.Clear();
+            Reads.Clear();
+        }
+
+        public object? LastRead(string name) => Reads.Last(r => r.Name == name).Value;
+    }
+
+    private static (BulkCutViewModel Vm, FakeSettings Settings, Raises Raised, Func<int> Asked) Inconsistent(
         bool autoDelete, bool bin)
     {
         var settings = new FakeSettings { BulkAutoDeleteOriginals = autoDelete, BulkAutoEmptyRecycleBin = bin };
@@ -347,8 +377,14 @@ public sealed class AutoDeleteOriginalsTests
             new BulkFakeProbe(), new ThrowingFakeSplitEngine(), new FakeThumbnailService(),
             settings, new FakeBulkTrimEngine());
         settings.DestructiveWrites.Clear();   // what the test built is the starting file, not a write of the VM
-        var raised = new List<string?>();
-        vm.PropertyChanged += (_, e) => raised.Add(e.PropertyName);
+        var raised = new Raises(name => name switch
+        {
+            nameof(BulkCutViewModel.CanAutoEmptyRecycleBin) => vm.CanAutoEmptyRecycleBin,
+            nameof(BulkCutViewModel.AutoEmptyRecycleBin) => vm.AutoEmptyRecycleBin,
+            nameof(BulkCutViewModel.DestructiveOutputNote) => vm.DestructiveOutputNote,
+            _ => null,
+        });
+        vm.PropertyChanged += (_, e) => raised.Record(e.PropertyName);
         var asked = 0;
         vm.ConfirmPermanentDeletion = () => { asked++; return true; };
         return (vm, settings, raised, () => asked);
@@ -387,15 +423,22 @@ public sealed class AutoDeleteOriginalsTests
         raised.Should().Contain(nameof(BulkCutViewModel.CanAutoEmptyRecycleBin));
         raised.Should().Contain(nameof(BulkCutViewModel.AutoEmptyRecycleBin));
         raised.Should().Contain(nameof(BulkCutViewModel.DestructiveOutputNote));
+        raised.LastRead(nameof(BulkCutViewModel.CanAutoEmptyRecycleBin)).Should().Be(true, "the screen reads the enabled state when told, and it is on");
+        raised.LastRead(nameof(BulkCutViewModel.AutoEmptyRecycleBin)).Should().Be(false, "a stale true must not read armed when the box is told to refresh");
+        ((string?)raised.LastRead(nameof(BulkCutViewModel.DestructiveOutputNote))).Should().Contain("Recycle Bin").And.NotContain("PERMANENT");
         vm.AutoEmptyRecycleBin.Should().BeFalse("a stale true must not arm permanent deletion");
         settings.BulkAutoEmptyRecycleBin.Should().BeFalse("the stale true is written false first");
         vm.DestructiveOutputNote.Should().Contain("Recycle Bin").And.NotContain("PERMANENT");
         asked().Should().Be(0, "nothing asked yet");
 
+        raised.Clear();
         vm.AutoEmptyRecycleBin = true;   // arming goes through I135's one question
         asked().Should().Be(1);
         vm.AutoEmptyRecycleBin.Should().BeTrue();
         vm.DestructiveOutputNote.Should().Contain("PERMANENT");
+        raised.Should().Contain(nameof(BulkCutViewModel.DestructiveOutputNote), "the footer must be told that permanent deletion is now armed");
+        ((string?)raised.LastRead(nameof(BulkCutViewModel.DestructiveOutputNote))).Should().Contain("PERMANENT", "and what it reads at that moment says so");
+        raised.LastRead(nameof(BulkCutViewModel.AutoEmptyRecycleBin)).Should().Be(true);
     }
 
     [Trait("serves-spec", "SPEC-011")]
@@ -423,6 +466,9 @@ public sealed class AutoDeleteOriginalsTests
         raised.Should().Contain(nameof(BulkCutViewModel.CanAutoEmptyRecycleBin));
         raised.Should().Contain(nameof(BulkCutViewModel.AutoEmptyRecycleBin));
         raised.Should().Contain(nameof(BulkCutViewModel.DestructiveOutputNote));
+        raised.LastRead(nameof(BulkCutViewModel.CanAutoEmptyRecycleBin)).Should().Be(false, "read when told, the box is already disabled");
+        raised.LastRead(nameof(BulkCutViewModel.AutoEmptyRecycleBin)).Should().Be(false, "and already disarmed");
+        raised.LastRead(nameof(BulkCutViewModel.DestructiveOutputNote)).Should().BeNull("and the note already says nothing");
         settings.BulkAutoEmptyRecycleBin.Should().BeFalse();
         settings.DestructiveWrites.Should().Equal(
             new[] { "Bin=False", "AutoDelete=False" },
@@ -465,6 +511,8 @@ public sealed class AutoDeleteOriginalsTests
 
         raised.Should().Contain(nameof(BulkCutViewModel.AutoEmptyRecycleBin));
         raised.Should().Contain(nameof(BulkCutViewModel.DestructiveOutputNote));
+        raised.LastRead(nameof(BulkCutViewModel.AutoEmptyRecycleBin)).Should().Be(false, "read when told, the box is already clear");
+        ((string?)raised.LastRead(nameof(BulkCutViewModel.DestructiveOutputNote))).Should().Contain("Recycle Bin").And.NotContain("PERMANENT");
         vm.DestructiveOutputNote.Should().Contain("Recycle Bin").And.NotContain("PERMANENT");
         settings.BulkAutoEmptyRecycleBin.Should().BeFalse();
         vm.AutoDeleteOriginals.Should().BeTrue("only the bin box was cleared");
