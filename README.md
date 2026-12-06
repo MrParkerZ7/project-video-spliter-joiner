@@ -84,8 +84,10 @@ never a silent window.
   keeps everything already finished. A batch that clearly will not fit on the output drive is stopped
   before the first file is written.
 - **One shared preview for the whole batch** — click a row and it opens in the Bulk Cut screen's own
-  player (the same transport, scrubbing, skips and hover-thumbnails as Split); **"Set intro-end here"**
-  and **"Set outro-start here"** then write that row's cut from the playhead. Each row shows the time
+  player (the same transport, scrubbing, skips and hover-thumbnails as Split); four buttons then write a cut
+  from the playhead — **"Set intro-end → this video"** and **"Set outro-start → this video"** change the previewed row
+  only, and **"Set intro-end → all ticked"** and **"Set outro-start → all ticked"** write that one part on every
+  ticked row too (the outro measured from the end of each file) and leave the other part of each row as it was. Each row shows the time
   you asked for plus a small `→ 00:04.0 (−1.0s)` note saying where the cut actually landed on the
   keyframe grid — your typed time is never rewritten to the snapped one — and reads `→ snapping…`
   while that file's keyframe scan is still running. Rows also carry a frame preview at each cut point,

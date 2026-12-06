@@ -1211,6 +1211,97 @@ public sealed class BulkCutViewLayoutTests
             + string.Join(Environment.NewLine, failures) + Environment.NewLine + string.Join(Environment.NewLine, measured));
     }
 
+    /// <summary>
+    /// T-288 — the preview pane's four set-at-playhead buttons need a DataContext with a selection and four commands, and
+    /// nothing else: a stub, as <see cref="NoteHolder"/> is for the footer note (an unbound property only fails a binding
+    /// quietly, which is the same thing the app does while a row is being replaced).
+    /// </summary>
+    private sealed record FourButtonHolder(
+        string PrecisionNote,
+        bool HasSelection,
+        RelayCommand SetIntroAtPlayheadCommand,
+        RelayCommand SetIntroAtPlayheadForAllCommand,
+        RelayCommand SetOutroAtPlayheadCommand,
+        RelayCommand SetOutroAtPlayheadForAllCommand);
+
+    private static FourButtonHolder FourButtons()
+    {
+        var command = new RelayCommand(_ => { }, _ => true);
+        return new FourButtonHolder(
+            BulkCutViewModel.ExactPrecisionNote, HasSelection: true, command, command, command, command);
+    }
+
+    private static readonly string[] FourButtonNames =
+    {
+        "SetIntroThisButton", "SetIntroAllButton", "SetOutroThisButton", "SetOutroAllButton",
+    };
+
+    /// <summary>
+    /// T-288 (SPEC-011 I33/I34/I103) — four buttons in two lines, one line per cut part: intro-end (this video, all ticked) above
+    /// outro-start (this video, all ticked); the two "all ticked" buttons are the pane's HeroButtons, the two "this video"
+    /// ones the theme's default Button; each is named for a screen reader; and the checkbox that used to decide the scope
+    /// is gone. A Grid, so a narrow pane cannot reflow the four into a misleading order — checked at every window size
+    /// and in both layouts (the stacked layout is switched on the panel itself, as <c>OrientedSplitPanelTests</c> does,
+    /// since the harness has no Window to bind <c>IsVertical</c> from).
+    /// </summary>
+    [Trait("serves-spec", "SPEC-011")]
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void TheFourSetAtPlayheadButtons_LieOutTwoByTwo_InBothLayouts_AndTheCheckboxIsGone(bool stacked)
+    {
+        var failures = new List<string>();
+
+        OnSta(() =>
+        {
+            foreach (var (w, h) in Sizes)
+            {
+                var view = new BulkCutView { DataContext = FourButtons() };
+                LayOut(view, w, h);   // the visual tree exists only once the view has been measured
+                if (stacked)
+                {
+                    Find<OrientedSplitPanel>(view, "BulkContentArea")!.IsVertical = true;
+                    LayOut(view, w, h);
+                }
+
+                var buttons = FourButtonNames.Select(n => Find<Button>(view, n)).ToArray();
+                if (buttons.Any(b => b is null))
+                {
+                    failures.Add($"{w}x{h}{(stacked ? " stacked" : string.Empty)}: a set-at-playhead button is missing");
+                    continue;
+                }
+
+                var at = buttons.Select(b => b!.TranslatePoint(new Point(0, 0), view)).ToArray();
+                var tag = $"{w}x{h}{(stacked ? " stacked" : string.Empty)}";
+                var (introThis, introAll, outroThis, outroAll) = (at[0], at[1], at[2], at[3]);
+
+                if (Math.Abs(introThis.Y - introAll.Y) > 1) failures.Add($"{tag}: the intro-end pair is not on one line ({introThis.Y:0} vs {introAll.Y:0})");
+                if (Math.Abs(outroThis.Y - outroAll.Y) > 1) failures.Add($"{tag}: the outro-start pair is not on one line ({outroThis.Y:0} vs {outroAll.Y:0})");
+                if (outroThis.Y <= introThis.Y + 1) failures.Add($"{tag}: the outro-start line is not below the intro-end line");
+                if (introAll.X <= introThis.X + 1) failures.Add($"{tag}: 'all ticked' is not to the right of 'this video' on the intro-end line");
+                if (outroAll.X <= outroThis.X + 1) failures.Add($"{tag}: 'all ticked' is not to the right of 'this video' on the outro-start line");
+                if (Math.Abs(introThis.X - outroThis.X) > 1 || Math.Abs(introAll.X - outroAll.X) > 1) failures.Add($"{tag}: the two columns do not line up");
+
+                var hero = Application.Current.FindResource("HeroButton");
+                if (!ReferenceEquals(buttons[1]!.Style, hero) || !ReferenceEquals(buttons[3]!.Style, hero)) failures.Add($"{tag}: an 'all ticked' button is not a HeroButton");
+                if (ReferenceEquals(buttons[0]!.Style, hero) || ReferenceEquals(buttons[2]!.Style, hero)) failures.Add($"{tag}: a 'this video' button is a HeroButton");
+
+                foreach (var b in buttons.Select(x => x!))
+                {
+                    var name = System.Windows.Automation.AutomationProperties.GetName(b);
+                    if (name.Length == 0 || name != b.Content as string) failures.Add($"{tag}: {b.Name} has Automation name '{name}', content '{b.Content}'");
+                    if (b.ActualWidth < 40 || b.ActualHeight < 16) failures.Add($"{tag}: {b.Name} laid out at {b.ActualWidth:0}x{b.ActualHeight:0}");
+                    if (b.TranslatePoint(new Point(0, 0), view).X + b.ActualWidth > w + 1) failures.Add($"{tag}: {b.Name} runs past the window");
+                }
+
+                if (Descendants<CheckBox>(view).Any(c => c.Content as string == "Apply to all ticked videos")) failures.Add($"{tag}: the scope checkbox is still there");
+                if (Descendants<TextBlock>(view).Any(t => t.Text.Contains("applies to every ticked video", StringComparison.Ordinal) || t.Text.Contains("applies to the previewed video only", StringComparison.Ordinal))) failures.Add($"{tag}: the scope note is still there");
+            }
+        });
+
+        failures.Should().BeEmpty(string.Join(Environment.NewLine, failures));
+    }
+
     private sealed record NoteHolder(string PrecisionNote);
 
     private static void OnSta(Action body) => StaViewHarness.OnSta(body);

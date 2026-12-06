@@ -471,7 +471,6 @@ internal sealed class FakeSettings : IAppSettings
     public AppTab? LastTab { get; set; }
 
 
-    public bool? BulkApplyCutToAllRows { get; set; }
     // T-282: the two destructive flags log each write in order, so a test can pin that a stored bin-on is
     // cleared BEFORE the auto-delete flag is written (a crash between the two writes must not leave
     // auto-delete-off beside bin-on).  Writes made while a test builds its starting file are cleared by the test.

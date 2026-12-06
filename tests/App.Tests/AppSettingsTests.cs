@@ -653,4 +653,37 @@ public sealed class AppSettingsTests : IDisposable
         settings.BulkHorizontalSplitRatio.Should().BeLessThanOrEqualTo(0.95, "a corrupt/out-of-range Bulk ratio is clamped so no pane wedges to zero");
         settings.BulkVerticalSplitRatio.Should().BeGreaterThanOrEqualTo(0.05);
     }
+
+    /// <summary>
+    /// T-288 — the "Apply to all ticked videos" setting is retired (the scope is now the button). A settings file
+    /// that still holds <c>bulkApplyCutToAllRows</c> (true, false, null) or not at all loads with no error and no other
+    /// value lost, and the next save no longer writes the key.
+    /// </summary>
+    [Trait("serves-spec", "SPEC-009")]
+    [Theory]
+    [InlineData("\"bulkApplyCutToAllRows\": true,")]
+    [InlineData("\"bulkApplyCutToAllRows\": false,")]
+    [InlineData("\"bulkApplyCutToAllRows\": null,")]
+    [InlineData("")]
+    public void TheRetiredApplyToAllKey_IsIgnoredOnLoad_LosesNothing_AndIsNotWrittenBack(string retiredKey)
+    {
+        Directory.CreateDirectory(_dir);
+        File.WriteAllText(
+            _file,
+            "{ " + retiredKey + " \"bulkHorizontalSplitRatio\": 0.4, \"BulkAutoDeleteOriginals\": true }");
+
+        var settings = new AppSettings(_file);
+
+        settings.BulkHorizontalSplitRatio.Should().Be(0.4, "every other value survives the retired key");
+        settings.BulkAutoDeleteOriginals.Should().BeTrue();
+
+        settings.BulkAutoClearAfterRun = true;   // any change saves the file
+
+        var written = File.ReadAllText(_file);
+        written.Should().NotContain("bulkApplyCutToAllRows", "the next save no longer writes the retired key");
+        var reloaded = new AppSettings(_file);
+        reloaded.BulkHorizontalSplitRatio.Should().Be(0.4);
+        reloaded.BulkAutoDeleteOriginals.Should().BeTrue();
+        reloaded.BulkAutoClearAfterRun.Should().BeTrue();
+    }
 }

@@ -47,7 +47,6 @@ public sealed class AppSettings : IAppSettings
     private LayoutMode _layoutMode = LayoutMode.Horizontal;
     private double? _horizontalSplitRatio;
     private double? _verticalSplitRatio;
-    private bool? _bulkApplyCutToAllRows;
     private bool? _bulkAutoDeleteOriginals;
     private bool? _bulkAutoEmptyRecycleBin;
     private bool? _bulkAutoClearAfterRun;
@@ -168,20 +167,6 @@ public sealed class AppSettings : IAppSettings
             if (!Nullable.Equals(_lastTab, value))
             {
                 _lastTab = value;
-                Save();
-            }
-        }
-    }
-
-    /// <inheritdoc />
-    public bool? BulkApplyCutToAllRows
-    {
-        get => _bulkApplyCutToAllRows;
-        set
-        {
-            if (!Nullable.Equals(_bulkApplyCutToAllRows, value))
-            {
-                _bulkApplyCutToAllRows = value;
                 Save();
             }
         }
@@ -457,7 +442,6 @@ public sealed class AppSettings : IAppSettings
                 // T-143: an unrecognised stored value (a hand-edited file, a build with fewer tabs)
                 // falls back to Split rather than throwing or opening on nothing.
                 _lastTab = Enum.IsDefined(typeof(AppTab), dto.LastTab ?? -1) ? (AppTab)dto.LastTab!.Value : null;
-                _bulkApplyCutToAllRows = dto.BulkApplyCutToAllRows;
                 _bulkAutoDeleteOriginals = dto.BulkAutoDeleteOriginals;   // absent -> null -> OFF
                 _bulkAutoEmptyRecycleBin = dto.BulkAutoEmptyRecycleBin;
                 _bulkAutoClearAfterRun = dto.BulkAutoClearAfterRun;       // absent -> null -> OFF
@@ -618,7 +602,6 @@ public sealed class AppSettings : IAppSettings
                 HorizontalSplitRatio = _horizontalSplitRatio,
                 VerticalSplitRatio = _verticalSplitRatio,
                 LastTab = (int?)_lastTab,
-                BulkApplyCutToAllRows = _bulkApplyCutToAllRows,
                 BulkAutoDeleteOriginals = _bulkAutoDeleteOriginals,
                 SplitAutoDeleteSource = _splitAutoDeleteSource,
                 SplitAutoEmptyRecycleBin = _splitAutoEmptyRecycleBin,
@@ -715,16 +698,9 @@ public sealed class AppSettings : IAppSettings
         [JsonPropertyName("bulkHorizontalSplitRatio")]
         public double? BulkHorizontalSplitRatio { get; set; }
 
-        /// <summary>
-        /// T-133 — whether set-at-playhead fans out to every ticked row. Absent in older files →
-        /// <c>null</c> → the default, ON.
-        /// </summary>
         /// <summary>T-143 - the last-used screen. Absent in older files => null => Split.</summary>
         [JsonPropertyName("lastTab")]
         public int? LastTab { get; set; }
-
-        [JsonPropertyName("bulkApplyCutToAllRows")]
-        public bool? BulkApplyCutToAllRows { get; set; }
 
         public bool? BulkAutoDeleteOriginals { get; set; }
 

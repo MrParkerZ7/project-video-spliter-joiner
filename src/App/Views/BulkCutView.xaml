@@ -932,31 +932,84 @@
                                    FontSize="{StaticResource FontSizeSmall}"
                                    Foreground="{StaticResource TextMutedBrush}"
                                    TextWrapping="Wrap" />
-                        <WrapPanel>
-                            <Button Style="{StaticResource HeroButton}"
-                                    Margin="0,0,8,0"
-                                    Content="Set intro-end here"
-                                    ToolTip="{Binding PrecisionNote}"
-                                    Command="{Binding SetIntroAtPlayheadCommand}" />
-                            <Button Style="{StaticResource HeroButton}"
-                                    Content="Set outro-start here"
-                                    ToolTip="{Binding PrecisionNote}"
-                                    Command="{Binding SetOutroAtPlayheadCommand}" />
-                        </WrapPanel>
-
-                        <!-- T-133: the scope of the two buttons above, stated where they are pressed.
-                             ON by default - the tab is called Bulk Cut, and setting one row then pressing
-                             Run is what produced "why did it cut only one file?". The outro fans out
-                             measured from the END of each file, so one gesture fits uneven lengths. -->
-                        <CheckBox Margin="2,8,0,0"
-                                  Content="Apply to all ticked videos"
-                                  IsChecked="{Binding ApplyCutToAllRows, Mode=TwoWay}"
-                                  ToolTip="Set the cut on every ticked video at once. The outro is measured from the end of each file, so videos of different lengths keep the right tail. Turn this off to set only the video you are previewing." />
-                        <TextBlock Text="{Binding SetAtPlayheadScopeNote}"
-                                   Margin="22,2,2,0"
-                                   FontSize="{StaticResource FontSizeSmall}"
-                                   Foreground="{StaticResource TextMutedBrush}"
-                                   TextWrapping="Wrap" />
+                        <!-- T-288: the scope is the button. One line per cut part; "this video" writes the
+                             previewed row only, "all ticked" writes that ONE part on the previewed row and
+                             every other ticked row (the outro measured from the END of each file, so videos of
+                             different lengths keep the same tail) and leaves the other part of every row as it
+                             was. The two "all ticked" buttons keep HeroButton (the pane's bulk gesture); the
+                             two "this video" buttons take the theme's default Button, so the pane shows two
+                             hero buttons, as before. A Grid (not a WrapPanel) so a narrow pane in either
+                             layout cannot reflow the four into a misleading order. -->
+                        <Grid x:Name="SetAtPlayheadGrid">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="*" />
+                            </Grid.ColumnDefinitions>
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="Auto" />
+                                <RowDefinition Height="Auto" />
+                            </Grid.RowDefinitions>
+                            <Button x:Name="SetIntroThisButton"
+                                    Grid.Row="0" Grid.Column="0"
+                                    Margin="0,0,4,0"
+                                    Padding="8,6"
+                                    Content="Set intro-end → this video"
+                                    AutomationProperties.Name="Set intro-end → this video"
+                                    Command="{Binding SetIntroAtPlayheadCommand}">
+                                <Button.ToolTip>
+                                    <TextBlock>
+                                        <Run Text="Set the cut on the video you are previewing only." />
+                                        <LineBreak />
+                                        <Run Text="{Binding PrecisionNote, Mode=OneWay}" />
+                                    </TextBlock>
+                                </Button.ToolTip>
+                            </Button>
+                            <Button x:Name="SetIntroAllButton"
+                                    Style="{StaticResource HeroButton}"
+                                    Grid.Row="0" Grid.Column="1"
+                                    Margin="4,0,0,0"
+                                    Content="Set intro-end → all ticked"
+                                    AutomationProperties.Name="Set intro-end → all ticked"
+                                    Command="{Binding SetIntroAtPlayheadForAllCommand}">
+                                <Button.ToolTip>
+                                    <TextBlock>
+                                        <Run Text="Set the intro-end on the video you are previewing and on every ticked video. Their outros are left as they are." />
+                                        <LineBreak />
+                                        <Run Text="{Binding PrecisionNote, Mode=OneWay}" />
+                                    </TextBlock>
+                                </Button.ToolTip>
+                            </Button>
+                            <Button x:Name="SetOutroThisButton"
+                                    Grid.Row="1" Grid.Column="0"
+                                    Margin="0,6,4,0"
+                                    Padding="8,6"
+                                    Content="Set outro-start → this video"
+                                    AutomationProperties.Name="Set outro-start → this video"
+                                    Command="{Binding SetOutroAtPlayheadCommand}">
+                                <Button.ToolTip>
+                                    <TextBlock>
+                                        <Run Text="Set the cut on the video you are previewing only." />
+                                        <LineBreak />
+                                        <Run Text="{Binding PrecisionNote, Mode=OneWay}" />
+                                    </TextBlock>
+                                </Button.ToolTip>
+                            </Button>
+                            <Button x:Name="SetOutroAllButton"
+                                    Style="{StaticResource HeroButton}"
+                                    Grid.Row="1" Grid.Column="1"
+                                    Margin="4,6,0,0"
+                                    Content="Set outro-start → all ticked"
+                                    AutomationProperties.Name="Set outro-start → all ticked"
+                                    Command="{Binding SetOutroAtPlayheadForAllCommand}">
+                                <Button.ToolTip>
+                                    <TextBlock>
+                                        <Run Text="Set the outro on the video you are previewing and on every ticked video, measured from the end of each file, so videos of different lengths keep the same tail. Their intro-ends are left as they are." />
+                                        <LineBreak />
+                                        <Run Text="{Binding PrecisionNote, Mode=OneWay}" />
+                                    </TextBlock>
+                                </Button.ToolTip>
+                            </Button>
+                        </Grid>
                     </StackPanel>
                 </Grid>
 

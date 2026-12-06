@@ -86,6 +86,26 @@ public sealed record ApplyToAllReport(
     int SkippedNotLoadedCount);
 
 /// <summary>
+/// T-288 — which part of a row's cut an apply writes onto the other ticked rows. The two "→ all ticked" gestures
+/// write only the part they name; the per-row ⧉ "all" button and the profile apply copy <see cref="Both"/>.
+/// </summary>
+[Flags]
+internal enum CutParts
+{
+    /// <summary>Nothing (never passed; makes the flag set total).</summary>
+    None = 0,
+
+    /// <summary>The intro-end, absolute from the start of each file.</summary>
+    Intro = 1,
+
+    /// <summary>The outro-start, measured from the END of each file (the source's tail length).</summary>
+    Outro = 2,
+
+    /// <summary>Both parts — the whole cut.</summary>
+    Both = Intro | Outro,
+}
+
+/// <summary>
 /// Why a profile-thumbnail attach attempt ended the way it did (T-107 store-and-attach, T-129 reporting).
 /// <see cref="Attached"/> is success; every other member is a distinct, user-explainable failure. The
 /// DELIBERATE gesture (<see cref="BulkCutViewModel.UploadThumbnail"/>) turns a failure into a message on
@@ -231,8 +251,6 @@ public sealed class BulkCutViewModel : ObservableObject
     private bool _overwrite;
     private bool _replaceOriginal;
 
-    // T-133: null in settings (older file / never set) reads as the default, ON.
-    private bool _applyCutToAllRows = true;
     private bool _exactCut;
     private ApplyToAllReport? _applyToAllReport;
 
@@ -311,9 +329,7 @@ public sealed class BulkCutViewModel : ObservableObject
         _thumbnailDelay = thumbnailDelay;
 
         // T-115 preview-open debounce seams (null ⇒ production defaults; tests inject immediate/gated).
-        // T-133: null (older settings file / never set) reads as the default, ON.
         _originalDisposer = originalDisposer;
-        _applyCutToAllRows = _settings.BulkApplyCutToAllRows ?? true;
 
         // T-186: the footer options are remembered. Seeded straight into the fields the run reads - not through the
         // setters - so a restore writes nothing back; absent = off, today's default.
@@ -347,6 +363,8 @@ public sealed class BulkCutViewModel : ObservableObject
         RunBatchCommand = new RelayCommand(_ => _ = RunBatchAsync(), _ => CanRunBatch);
         SetIntroAtPlayheadCommand = new RelayCommand(_ => SetIntroAtPlayhead(), _ => CanSetCutAtPlayhead);
         SetOutroAtPlayheadCommand = new RelayCommand(_ => SetOutroAtPlayhead(), _ => CanSetCutAtPlayhead);
+        SetIntroAtPlayheadForAllCommand = new RelayCommand(_ => SetIntroAtPlayheadForAll(), _ => CanSetCutAtPlayhead);
+        SetOutroAtPlayheadForAllCommand = new RelayCommand(_ => SetOutroAtPlayheadForAll(), _ => CanSetCutAtPlayhead);
         CancelCommand = Operation.CancelCommand;
 
         // T-103: cut-profile commands — thin glue over the T-102 applier/persistence (no new model/persistence).
@@ -581,33 +599,6 @@ public sealed class BulkCutViewModel : ObservableObject
             }
         }
     }
-
-    /// <summary>
-    /// T-133 — whether the two "set at playhead" gestures fan the cut out to every CHECKED row instead of
-    /// only the previewed one. Defaults to ON: this tab is called Bulk Cut, and the single-row behaviour is
-    /// exactly what made a user set one cut, press Run, and get one file out of twelve.
-    ///
-    /// <para>The fan-out reuses <see cref="ApplyToAll"/> wholesale rather than re-deriving it — including
-    /// the clause that is easy to get wrong, that the outro is measured from the END of each file so one
-    /// gesture fits episodes of different lengths.</para>
-    /// </summary>
-    public bool ApplyCutToAllRows
-    {
-        get => _applyCutToAllRows;
-        set
-        {
-            if (SetProperty(ref _applyCutToAllRows, value))
-            {
-                _settings.BulkApplyCutToAllRows = value;
-                OnPropertyChanged(nameof(SetAtPlayheadScopeNote));
-            }
-        }
-    }
-
-    /// <summary>One line stating which rows the next set-at-playhead gesture will touch.</summary>
-    public string SetAtPlayheadScopeNote => _applyCutToAllRows
-        ? "applies to every ticked video"
-        : "applies to the previewed video only";
 
     /// <summary>True when the collision controls have no effect (replace-original owns the destination).</summary>
     public bool CollisionIsInert => _replaceOriginal;
@@ -1450,11 +1441,17 @@ public sealed class BulkCutViewModel : ObservableObject
     /// <summary>Run the batch through the engine (guarded by <see cref="CanRunBatch"/>).</summary>
     public RelayCommand RunBatchCommand { get; }
 
-    /// <summary>Set the selected row's intro-end to the preview playhead, snapped (guarded by <see cref="CanSetCutAtPlayhead"/>).</summary>
+    /// <summary>"Set intro-end → this video": set the previewed row's intro-end to the preview playhead, snapped, and nothing else (T-288; guarded by <see cref="CanSetCutAtPlayhead"/>).</summary>
     public RelayCommand SetIntroAtPlayheadCommand { get; }
 
-    /// <summary>Set the selected row's outro-start to the preview playhead — adds one if none, else moves it; snapped (guarded by <see cref="CanSetCutAtPlayhead"/>).</summary>
+    /// <summary>"Set outro-start → this video": set the previewed row's outro-start to the preview playhead — adds one if none, else moves it; snapped, and nothing else (T-288; guarded by <see cref="CanSetCutAtPlayhead"/>).</summary>
     public RelayCommand SetOutroAtPlayheadCommand { get; }
+
+    /// <summary>"Set intro-end → all ticked": the previewed row's intro-end, then the same intro-end on every other ticked row; outros untouched (T-288; guarded by <see cref="CanSetCutAtPlayhead"/>).</summary>
+    public RelayCommand SetIntroAtPlayheadForAllCommand { get; }
+
+    /// <summary>"Set outro-start → all ticked": the previewed row's outro-start, then the same tail length on every other ticked row, measured from each file's end; intro-ends untouched (T-288; guarded by <see cref="CanSetCutAtPlayhead"/>).</summary>
+    public RelayCommand SetOutroAtPlayheadForAllCommand { get; }
 
     /// <summary>Cancel the in-flight batch — delegates to the aggregate op's cancel.</summary>
     public RelayCommand CancelCommand { get; }
@@ -1978,7 +1975,23 @@ public sealed class BulkCutViewModel : ObservableObject
         }
 
         _selectedItem!.IntroEnd.Requested = Player.Position;
-        FanOutToCheckedRows();
+    }
+
+    /// <summary>
+    /// T-288 — "Set intro-end → all ticked": <see cref="SetIntroAtPlayhead"/>, then the same intro-end on every
+    /// other ticked row through <see cref="ApplyCutToTicked"/>. Only the intro is written: every row's outro
+    /// (present or absent) stays as it was.
+    /// </summary>
+    public void SetIntroAtPlayheadForAll()
+    {
+        if (!CanSetCutAtPlayhead)
+        {
+            return;
+        }
+
+        var row = _selectedItem!;
+        row.IntroEnd.Requested = Player.Position;
+        ApplyCutToTicked(row, CutParts.Intro);
     }
 
     /// <summary>
@@ -1994,7 +2007,29 @@ public sealed class BulkCutViewModel : ObservableObject
             return;
         }
 
+        SetOutroOnRow(_selectedItem!);
+    }
+
+    /// <summary>
+    /// T-288 — "Set outro-start → all ticked": <see cref="SetOutroAtPlayhead"/>, then the same tail length (measured
+    /// from the END of each file, so videos of different lengths keep the same tail) on every other ticked row
+    /// through <see cref="ApplyCutToTicked"/>. Only the outro is written: every row's intro-end stays as it was.
+    /// </summary>
+    public void SetOutroAtPlayheadForAll()
+    {
+        if (!CanSetCutAtPlayhead)
+        {
+            return;
+        }
+
         var row = _selectedItem!;
+        SetOutroOnRow(row);
+        ApplyCutToTicked(row, CutParts.Outro);
+    }
+
+    /// <summary>Move the row's outro-start to the playhead, or add the outro when it has none (re-snaps either way).</summary>
+    private void SetOutroOnRow(BulkItemViewModel row)
+    {
         if (row.HasOutro)
         {
             row.OutroStart!.Requested = Player.Position;
@@ -2003,25 +2038,6 @@ public sealed class BulkCutViewModel : ObservableObject
         {
             row.AddOutro(Player.Position);
         }
-
-        FanOutToCheckedRows();
-    }
-
-    /// <summary>
-    /// T-133 — when <see cref="ApplyCutToAllRows"/> is on, copy the row just set onto every other CHECKED
-    /// row. Delegates to <see cref="ApplyToAll"/> so there is exactly one implementation of the copy: it
-    /// re-snaps against each target's own keyframes, measures the outro from the END of each file so
-    /// uneven lengths align, mirrors a cleared outro, and reports rows the copy invalidated instead of
-    /// dropping them silently. No-op when the toggle is off.
-    /// </summary>
-    private void FanOutToCheckedRows()
-    {
-        if (!_applyCutToAllRows)
-        {
-            return;
-        }
-
-        ApplyToAll(_selectedItem);
     }
 
     /// <summary>
@@ -2042,6 +2058,8 @@ public sealed class BulkCutViewModel : ObservableObject
         OnPropertyChanged(nameof(CanSetCutAtPlayhead));
         SetIntroAtPlayheadCommand.RaiseCanExecuteChanged();
         SetOutroAtPlayheadCommand.RaiseCanExecuteChanged();
+        SetIntroAtPlayheadForAllCommand.RaiseCanExecuteChanged();
+        SetOutroAtPlayheadForAllCommand.RaiseCanExecuteChanged();
 
         // T-135 depends on the same selection + player-readiness signals.
         OnPropertyChanged(nameof(CanSnapshotProfileThumbnail));
@@ -2091,13 +2109,27 @@ public sealed class BulkCutViewModel : ObservableObject
     /// checked rows with no duration are counted as skipped. No-op (null, no report) if the source itself has no
     /// duration yet.
     /// </summary>
-    public ApplyToAllReport? ApplyToAll(BulkItemViewModel? source)
+    public ApplyToAllReport? ApplyToAll(BulkItemViewModel? source) => ApplyCutToTicked(source, CutParts.Both);
+
+    /// <summary>
+    /// T-288 — the one copy implementation behind the whole-cut gestures (<see cref="ApplyToAll"/>, the per-row ⧉
+    /// button, the profile apply) and the two "→ all ticked" set-at-playhead gestures: write <paramref name="parts"/>
+    /// of <paramref name="source"/>'s cut onto every other ticked row. The re-snap against each target's own
+    /// keyframes, the from-END outro, the <see cref="BulkItemViewModel.CanTakeCut"/> / still-scanning handling and
+    /// the <see cref="ApplyOutcome"/> classification are shared, so a part-only apply cannot drift from the whole-cut
+    /// one. A part not in <paramref name="parts"/> is never touched on any target — a row's outro (present or absent)
+    /// survives an intro-only apply, and its intro-end survives an outro-only one. No-op (null, no report) if the
+    /// source itself has no duration yet.
+    /// </summary>
+    private ApplyToAllReport? ApplyCutToTicked(BulkItemViewModel? source, CutParts parts)
     {
         if (source is null || !source.CanTakeCut)
         {
             return null;
         }
 
+        var writeIntro = parts.HasFlag(CutParts.Intro);
+        var writeOutro = parts.HasFlag(CutParts.Outro);
         var sourceDuration = source.Duration.GetValueOrDefault(); // CanTakeCut guarantees a value
         var introReq = source.IntroEnd.Requested;
         TimeSpan? tail = source.HasOutro ? sourceDuration - source.OutroStart!.Requested : (TimeSpan?)null;
@@ -2119,23 +2151,29 @@ public sealed class BulkCutViewModel : ObservableObject
 
             var targetDuration = target.Duration.GetValueOrDefault();
 
-            target.IntroEnd.Requested = introReq; // re-snaps against the target's own keyframes
-
-            if (tail is { } t)
+            if (writeIntro)
             {
-                var outroReq = targetDuration - t; // FROM END, so uneven lengths align
-                if (target.HasOutro)
+                target.IntroEnd.Requested = introReq; // re-snaps against the target's own keyframes
+            }
+
+            if (writeOutro)
+            {
+                if (tail is { } t)
                 {
-                    target.OutroStart!.Requested = outroReq;
+                    var outroReq = targetDuration - t; // FROM END, so uneven lengths align
+                    if (target.HasOutro)
+                    {
+                        target.OutroStart!.Requested = outroReq;
+                    }
+                    else
+                    {
+                        target.AddOutro(outroReq);
+                    }
                 }
                 else
                 {
-                    target.AddOutro(outroReq);
+                    target.ClearOutro(); // mirror the source's no-outro shape
                 }
-            }
-            else
-            {
-                target.ClearOutro(); // mirror the source's no-outro shape
             }
 
             outcome.Applied(target);

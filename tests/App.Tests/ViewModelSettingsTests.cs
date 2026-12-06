@@ -54,7 +54,6 @@ public sealed class ViewModelSettingsTests : IDisposable
         public double? VerticalSplitRatio { get; set; }
         public AppTab? LastTab { get; set; }
 
-        public bool? BulkApplyCutToAllRows { get; set; }
         public bool? BulkAutoDeleteOriginals { get; set; }
         public bool? BulkAutoEmptyRecycleBin { get; set; }
         public bool? BulkAutoClearAfterRun { get; set; }

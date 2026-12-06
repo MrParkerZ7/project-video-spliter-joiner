@@ -82,13 +82,6 @@ public interface IAppSettings
     /// Setting it persists immediately.
     /// </summary>
     /// <summary>
-    /// T-133 — whether "Set intro-end / outro-start here" fans the cut out to every checked row instead of
-    /// only the previewed one. <c>null</c> = the default, which is ON: the tab is called Bulk Cut, and the
-    /// single-row behaviour is what made a user set one cut, press Run, and get one file.
-    /// </summary>
-    bool? BulkApplyCutToAllRows { get; set; }
-
-    /// <summary>
     /// T-156 — delete each original automatically once a batch finishes with no failed rows.
     ///
     /// <para>Reclaiming space is otherwise two manual steps after every batch, which matters when the
