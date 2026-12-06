@@ -2,6 +2,7 @@ using System;
 using System.Diagnostics;
 using System.Linq;
 using System.Runtime.CompilerServices;
+using System.Threading;
 using System.Threading.Tasks;
 using Unosquare.FFME;
 using Unosquare.FFME.Common;
@@ -57,11 +58,23 @@ public sealed class FfmeMediaPlayer : IMediaPlayer, IReopenTarget
     // raises MediaReady). WPF-free and unit-tested as MediaOpenGate; this class feeds it the element's events.
     private readonly MediaOpenGate _openGate;
 
+    // T-289: how many MediaFailed events the element has raised, read around an open to tell a refusal from a reported failure.
+    private int _failureCount;
+
+    // T-289: sends each open and sends a refused one again. WPF-free and unit-tested as MediaOpenSender.
+    private readonly MediaOpenSender _openSender;
+
     /// <summary>Create an unattached player; call <see cref="Attach"/> once the element exists.</summary>
     public FfmeMediaPlayer()
     {
         _reopenGuard = new MediaReopenGuard(this);
         _openGate = new MediaOpenGate(_reopenGuard);
+        _openSender = new MediaOpenSender(
+            _openGate,
+            _reopenGuard,
+            delay: Task.Delay,
+            failureCount: () => Volatile.Read(ref _failureCount),
+            fail: RaiseFailed);
     }
 
     /// <summary>Create a player already bound to <paramref name="element"/>.</summary>
@@ -222,7 +235,7 @@ public sealed class FfmeMediaPlayer : IMediaPlayer, IReopenTarget
 
                 case ReopenDecision.Timeout:
                     // The prior close never settled → opening is unsafe. Surface a recoverable failure.
-                    RaiseFailed("The previous video is still closing — please try loading again.");
+                    RaiseFailed(MediaOpenSender.StillClosingMessage);
                     return;
 
                 case ReopenDecision.Open:
@@ -256,7 +269,7 @@ public sealed class FfmeMediaPlayer : IMediaPlayer, IReopenTarget
                     // the MediaOpened event then supplies the duration. T-288: tell the gate which open this is
                     // first, so the late MediaOpened of a superseded one is never mistaken for it.
                     _openGate.Sent(gen, source);
-                    Run(() => _element!.Open(source));
+                    SendOpen(gen, () => _element!.Open(source));
                     return;
             }
         }
@@ -265,6 +278,13 @@ public sealed class FfmeMediaPlayer : IMediaPlayer, IReopenTarget
             RaiseFailed(ex.Message);
         }
     }
+
+    /// <summary>
+    /// Send one open to the element and see to its result (T-289): <see cref="MediaOpenSender"/> sends a refused open again, a bounded
+    /// number of times, and reports the failure when the attempts are spent. The first send happens before this returns.
+    /// </summary>
+    private void SendOpen(long gen, Func<ConfiguredTaskAwaitable<bool>> open) =>
+        _ = _openSender.SendAsync(gen, async () => await open(), () => _element is not null);
 
     /// <summary>
     /// Open <paramref name="path"/> through <see cref="FileMediaInputStream"/> (T-132) for files whose
@@ -294,7 +314,7 @@ public sealed class FfmeMediaPlayer : IMediaPlayer, IReopenTarget
         _inputStream?.Dispose();
         _inputStream = stream;
         _openGate.Sent(gen, stream.StreamUri);   // T-288: a stream open is told apart by its own StreamUri
-        Run(() => _element!.Open(stream));
+        SendOpen(gen, () => _element!.Open(stream));
         return true;
     }
 
@@ -531,6 +551,11 @@ public sealed class FfmeMediaPlayer : IMediaPlayer, IReopenTarget
     /// </summary>
     private void OnMediaOpening(object? sender, MediaOpeningEventArgs e)
     {
+        // T-289: FFME raises this once per real open, from its worker thread, before any MediaOpened of that open, and passes the
+        // same MediaInfo instance to that open's MediaOpened. The gate keeps it so that when a newer open is sent while this one's
+        // MediaOpened is still to be delivered (A, B, A of one file), that late event is told from the newer open's.
+        _openGate.OnOpening(e.Info, ParseSource(e.Info?.MediaSource));
+
         var video = FindVideoStream(e);
 
         // --- (1) Hardware decoding -----------------------------------------------------------
@@ -584,8 +609,9 @@ public sealed class FfmeMediaPlayer : IMediaPlayer, IReopenTarget
     {
         // T-288: FFME posts its events on the UI thread, so the MediaOpened of an open a newer one (or an unload) has
         // since replaced can arrive after the newer open was sent. Reporting it would make the player ready with the
-        // old file's duration; the gate drops it by generation and by source.
-        if (!_openGate.ShouldReportOpened(ParseSource(e.Info?.MediaSource)))
+        // old file's duration; the gate drops it by generation and by source, and (T-289) by the open's own MediaInfo, which
+        // is what tells two opens of the same file apart.
+        if (!_openGate.ShouldReportOpened(ParseSource(e.Info?.MediaSource), e.Info))
         {
             return;
         }
@@ -618,6 +644,9 @@ public sealed class FfmeMediaPlayer : IMediaPlayer, IReopenTarget
         Ended?.Invoke(this, EventArgs.Empty);
     }
 
-    private void OnMediaFailed(object? sender, MediaFailedEventArgs e) =>
+    private void OnMediaFailed(object? sender, MediaFailedEventArgs e)
+    {
+        Interlocked.Increment(ref _failureCount);
         RaiseFailed(e.ErrorException?.Message ?? "The video could not be played.");
+    }
 }

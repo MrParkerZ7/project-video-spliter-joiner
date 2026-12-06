@@ -25,6 +25,11 @@ goal; `0.1.0` is the first end-to-end, shippable cut.
   between videos could let the first video's late "ready" signal stand in for the second's, and a seek sent before the player could
   take one was dropped without a word. The player now reports ready only for the newest open and holds a seek until it can take it.
   This is the player Split, Join and Bulk Cut share.
+- **The preview opens the video you asked for when you switch away from one and back while it is still loading.** Choosing a
+  video, another one, and the first again quickly could make the preview treat the first video's loading signal as the new one's,
+  so a seek to the row's intro-end was sent too early and the playhead jumped back to 0:00. Separately, the preview could stay
+  empty when a video was chosen in the few milliseconds after the previous one finished loading: it now asks again, and says so if
+  it still cannot open the video.
 
 ## [1.3.0] - 2026-12-04
 
