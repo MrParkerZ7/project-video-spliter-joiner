@@ -7,6 +7,25 @@ goal; `0.1.0` is the first end-to-end, shippable cut.
 
 ## [Unreleased]
 
+### Changed
+- **Bulk Cut: the scope of "set at playhead" is the button, not a tick box.** The two buttons under the preview and the
+  remembered **Apply to all ticked videos** box are replaced by four buttons: **Set intro-end → this video**, **Set intro-end →
+  all ticked**, **Set outro-start → this video** and **Set outro-start → all ticked**. A "this video" button changes the video you
+  are previewing only. An "all ticked" button writes just the part it names on that video and on every other ticked one (the
+  outro is measured from the end of each file, so videos of different lengths keep the same tail) and leaves the other part of every
+  row as it was — setting the intro-ends of a batch no longer wipes outros you set one by one. The ⧉ **all** button on a row and
+  **Apply to all** on a profile still copy the whole cut. The old setting is gone; a settings file that still holds it loads as
+  before.
+- **Bulk Cut: selecting a video opens it at its intro-end.** The preview shows the frame you chose with the playhead already on
+  the time in the row's IN field (not the keyframe it snapped to), paused, so you can see and fine-tune the cut you set instead of
+  starting from 0:00 each time. A video with no intro-end still opens at the start.
+
+### Fixed
+- **The preview player no longer takes a video that was replaced while it was still opening for the new one.** Switching quickly
+  between videos could let the first video's late "ready" signal stand in for the second's, and a seek sent before the player could
+  take one was dropped without a word. The player now reports ready only for the newest open and holds a seek until it can take it.
+  This is the player Split, Join and Bulk Cut share.
+
 ## [1.3.0] - 2026-12-04
 
 The first release since 1.1.0. It also carries everything listed under 1.2.0 below, which was prepared on 2026-09-02 but never published.

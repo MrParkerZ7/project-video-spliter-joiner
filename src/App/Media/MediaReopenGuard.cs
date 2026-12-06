@@ -69,6 +69,13 @@ public sealed class MediaReopenGuard
     public long RequestOpen() => Interlocked.Increment(ref _generation);
 
     /// <summary>
+    /// True when <paramref name="generation"/> is still the newest lifecycle generation — no newer
+    /// <see cref="RequestOpen"/> and no <see cref="NotifySuperseded"/> since it was issued (T-288). Lets the
+    /// player drop the late <c>MediaOpened</c> of an open that a newer open or an unload has since replaced.
+    /// </summary>
+    public bool IsCurrent(long generation) => Interlocked.Read(ref _generation) == generation;
+
+    /// <summary>
     /// Register a teardown (Unload/Close) — bumps the generation so any pending open is superseded and
     /// drops without opening against a closing element.
     /// </summary>

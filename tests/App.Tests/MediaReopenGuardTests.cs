@@ -262,4 +262,43 @@ public sealed class MediaReopenGuardTests
 
         guard.Generation.Should().BeGreaterThan(0, "each cycle advanced the lifecycle generation");
     }
+
+    // ---- T-288: is this generation still the newest? -----------------------------------------
+
+    // SPEC-013#I-open-newest — the guard says whether an open's generation is still current.
+    [Trait("serves-spec", "SPEC-013")]
+    [Fact]
+    public void IsCurrent_IsTrue_RightAfterRequestOpen_WithNothingNewer()
+    {
+        var guard = Build(new FakeReopenTarget(), new FakeTiming());
+
+        var gen = guard.RequestOpen();
+
+        guard.IsCurrent(gen).Should().BeTrue();
+    }
+
+    [Trait("serves-spec", "SPEC-013")]
+    [Fact]
+    public void IsCurrent_IsFalse_ForAnOlderGeneration_AfterANewerRequestOpen()
+    {
+        var guard = Build(new FakeReopenTarget(), new FakeTiming());
+        var older = guard.RequestOpen();
+
+        var newer = guard.RequestOpen();
+
+        guard.IsCurrent(older).Should().BeFalse("a newer open superseded it");
+        guard.IsCurrent(newer).Should().BeTrue();
+    }
+
+    [Trait("serves-spec", "SPEC-013")]
+    [Fact]
+    public void IsCurrent_IsFalse_AfterAnUnloadSupersedesIt()
+    {
+        var guard = Build(new FakeReopenTarget(), new FakeTiming());
+        var gen = guard.RequestOpen();
+
+        guard.NotifySuperseded();
+
+        guard.IsCurrent(gen).Should().BeFalse("a teardown bumps the generation, so the open it interrupted is no longer the newest");
+    }
 }

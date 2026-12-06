@@ -45,7 +45,11 @@ public interface IMediaPlayer
     /// <summary>Stop playback and reset the position to the start.</summary>
     void Stop();
 
-    /// <summary>Seek to <paramref name="t"/> (clamped to 0..Duration by the implementation).</summary>
+    /// <summary>
+    /// Seek to <paramref name="t"/> (clamped to 0..Duration by the implementation). A seek asked for before the media can
+    /// take one — after <see cref="DurationAvailable"/> but before the player is ready to receive commands — is sent when
+    /// it can be (the latest such seek wins), never dropped and never reported as <see cref="Seeked"/> before it ran (T-288).
+    /// </summary>
     void Seek(TimeSpan t);
 
     /// <summary>
@@ -72,7 +76,10 @@ public interface IMediaPlayer
     /// </summary>
     event EventHandler Seeked;
 
-    /// <summary>Raised once the source's <see cref="Duration"/> becomes known.</summary>
+    /// <summary>
+    /// Raised once the source's <see cref="Duration"/> becomes known — only for the newest <see cref="Open"/>: the late
+    /// signal of an open that a newer open or an <see cref="Unload"/> has since replaced is never raised (T-288).
+    /// </summary>
     event EventHandler DurationAvailable;
 
     /// <summary>Raised when playback reaches the end of the source.</summary>

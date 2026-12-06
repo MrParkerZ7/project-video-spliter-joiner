@@ -234,6 +234,11 @@ public sealed class BulkCutViewModel : ObservableObject
     // starts, so a stale open can never land after an Unload / after the run's Stop.
     private CancellationTokenSource? _openCts;
 
+    // T-288: the row the NEXT ready of the shared player is for — set just before the debounced open is sent, cleared by a
+    // selection change, a cancelled open, an unload or the seek it was waiting for. Seeking from it (and only on the
+    // IsReady notification) puts the playhead on the row's requested intro-end once, and never again for that open.
+    private BulkItemViewModel? _seekOnReadyRow;
+
     // T-128 / review finding #3: set while a bulk selection write is in flight so the per-row
     // PropertyChanged fan-out does not trigger one O(N) batch refresh per row.
     // T-144: how a deleted original is disposed of. NULL means deletion is UNAVAILABLE rather than
@@ -1889,7 +1894,7 @@ public sealed class BulkCutViewModel : ObservableObject
 
         var cts = new CancellationTokenSource();
         _openCts = cts;
-        _ = OpenAfterDebounceAsync(item.Path, cts);
+        _ = OpenAfterDebounceAsync(item, cts);
     }
 
     /// <summary>
@@ -1899,6 +1904,9 @@ public sealed class BulkCutViewModel : ObservableObject
     /// </summary>
     private void CancelPendingOpen()
     {
+        // T-288: whatever opens next is for a different request (or none), so a ready still to come seeks nowhere.
+        _seekOnReadyRow = null;
+
         var cts = _openCts;
         _openCts = null;
         if (cts is null)
@@ -1929,7 +1937,7 @@ public sealed class BulkCutViewModel : ObservableObject
     /// open is observable synchronously. WPF-free: pure <see cref="Task"/> / <see cref="CancellationToken"/>
     /// / delay-func, no PresentationFramework types.</para>
     /// </summary>
-    private async Task OpenAfterDebounceAsync(string path, CancellationTokenSource cts)
+    private async Task OpenAfterDebounceAsync(BulkItemViewModel row, CancellationTokenSource cts)
     {
         try
         {
@@ -1941,7 +1949,10 @@ public sealed class BulkCutViewModel : ObservableObject
                 return; // superseded after the wait resolved but before we opened
             }
 
-            Player.Open(path);
+            // T-288: record whose ready this is BEFORE the open is sent, so a player that raises ready synchronously
+            // (a fake, or a source that opens at once) still finds it.
+            _seekOnReadyRow = row;
+            Player.Open(row.Path);
         }
         catch (OperationCanceledException)
         {
@@ -2051,6 +2062,46 @@ public sealed class BulkCutViewModel : ObservableObject
         {
             RaisePlayheadCommandStates();
         }
+
+        // T-288: on the IsReady notification ONLY. The Duration setter raises Duration before IsReady, and a seek at that
+        // moment would run while the scrub slider's Maximum binding (DurationSeconds) still reads 0, where WPF could clamp
+        // it back; a later Duration change (T-284 may correct it after open) must never seek again either.
+        if (e.PropertyName == nameof(PlayerViewModel.IsReady))
+        {
+            SeekToRequestedIntroEndOnReady();
+        }
+    }
+
+    /// <summary>
+    /// T-288 — a selected row opens with the playhead already on its intro-end: the time in its IN field
+    /// (<see cref="CutMarkerViewModel.Requested"/>, the time the user placed, not the keyframe it snapped to, so
+    /// re-selecting a row returns to exactly the frame the user chose), clamped to the opened file's duration. Goes
+    /// through <see cref="PlayerViewModel.Scrub"/>, the pause-first seek that arms the seek-target hold (the
+    /// <c>Position</c> setter would do nothing when the value is unchanged), so selecting never starts playback. A row
+    /// with no intro-end (0) opens at 0:00 as before. Runs once per open: the record is cleared first.
+    /// </summary>
+    private void SeekToRequestedIntroEndOnReady()
+    {
+        var row = _seekOnReadyRow;
+        if (row is null || !Player.IsReady)
+        {
+            return;
+        }
+
+        _seekOnReadyRow = null;
+        if (!ReferenceEquals(row, _selectedItem))
+        {
+            return;
+        }
+
+        var requested = row.IntroEnd.Requested;
+        if (requested <= TimeSpan.Zero)
+        {
+            return;
+        }
+
+        var duration = Player.Duration;
+        Player.Scrub(duration is { } d && requested > d ? d : requested);
     }
 
     private void RaisePlayheadCommandStates()

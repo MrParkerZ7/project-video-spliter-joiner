@@ -53,10 +53,15 @@ public sealed class FfmeMediaPlayer : IMediaPlayer, IReopenTarget
     // pending open. This class feeds the element's state; the guard owns the decision.
     private readonly MediaReopenGuard _reopenGuard;
 
+    // T-288: the two decisions taken around an open (report only the newest open's MediaOpened; hold a seek until FFME
+    // raises MediaReady). WPF-free and unit-tested as MediaOpenGate; this class feeds it the element's events.
+    private readonly MediaOpenGate _openGate;
+
     /// <summary>Create an unattached player; call <see cref="Attach"/> once the element exists.</summary>
     public FfmeMediaPlayer()
     {
         _reopenGuard = new MediaReopenGuard(this);
+        _openGate = new MediaOpenGate(_reopenGuard);
     }
 
     /// <summary>Create a player already bound to <paramref name="element"/>.</summary>
@@ -88,6 +93,7 @@ public sealed class FfmeMediaPlayer : IMediaPlayer, IReopenTarget
         // probed MediaInfo with per-stream pixel dimensions).
         _element.MediaOpening += OnMediaOpening;
         _element.MediaOpened += OnMediaOpened;
+        _element.MediaReady += OnMediaReady;
         _element.MediaEnded += OnMediaEnded;
         _element.MediaFailed += OnMediaFailed;
         _element.PositionChanged += OnPositionChanged;
@@ -100,9 +106,11 @@ public sealed class FfmeMediaPlayer : IMediaPlayer, IReopenTarget
             // T-080: supersede any pending open bound to the outgoing element so a stale settle-then-
             // open can never fire against a swapped/detached element.
             _reopenGuard.NotifySuperseded();
+            _openGate.Reset();
 
             _element.MediaOpening -= OnMediaOpening;
             _element.MediaOpened -= OnMediaOpened;
+            _element.MediaReady -= OnMediaReady;
             _element.MediaEnded -= OnMediaEnded;
             _element.MediaFailed -= OnMediaFailed;
             _element.PositionChanged -= OnPositionChanged;
@@ -232,7 +240,7 @@ public sealed class FfmeMediaPlayer : IMediaPlayer, IReopenTarget
                         // T-132: the path cannot be a Uri (a share whose server name holds a space), so
                         // address the file directly through FFME's stream entry point instead. Only this
                         // branch is new behaviour -- every path that already opened still takes Open(Uri).
-                        if (TryOpenAsStream(path))
+                        if (TryOpenAsStream(path, gen))
                         {
                             return;
                         }
@@ -245,7 +253,9 @@ public sealed class FfmeMediaPlayer : IMediaPlayer, IReopenTarget
                     }
 
                     // LoadedBehavior=Manual means Open loads + shows the first frame without playing;
-                    // the MediaOpened event then supplies the duration.
+                    // the MediaOpened event then supplies the duration. T-288: tell the gate which open this is
+                    // first, so the late MediaOpened of a superseded one is never mistaken for it.
+                    _openGate.Sent(gen, source);
                     Run(() => _element!.Open(source));
                     return;
             }
@@ -261,7 +271,7 @@ public sealed class FfmeMediaPlayer : IMediaPlayer, IReopenTarget
     /// path cannot be expressed as a <see cref="Uri"/>. Returns false if the file cannot even be opened,
     /// leaving the caller to report the ordinary refusal.
     /// </summary>
-    private bool TryOpenAsStream(string? path)
+    private bool TryOpenAsStream(string? path, long gen)
     {
         if (string.IsNullOrWhiteSpace(path) || _element is null)
         {
@@ -283,6 +293,7 @@ public sealed class FfmeMediaPlayer : IMediaPlayer, IReopenTarget
         // (a held handle on the source would also block a later cut over the same file).
         _inputStream?.Dispose();
         _inputStream = stream;
+        _openGate.Sent(gen, stream.StreamUri);   // T-288: a stream open is told apart by its own StreamUri
         Run(() => _element!.Open(stream));
         return true;
     }
@@ -374,6 +385,25 @@ public sealed class FfmeMediaPlayer : IMediaPlayer, IReopenTarget
         }
 
         var clamped = Clamp(t);
+
+        // T-288: between a reported MediaOpened and FFME's MediaReady the element cannot take a seek (it can refuse
+        // it, and Run would still raise Seeked, snapping the preview back to 0:00 with no error). Hold the latest one;
+        // OnMediaReady sends it. After ready a seek goes straight through, as it always did.
+        if (_openGate.TryHoldSeek(clamped))
+        {
+            return;
+        }
+
+        SendSeek(clamped);
+    }
+
+    private void SendSeek(TimeSpan clamped)
+    {
+        if (_element is null)
+        {
+            return;
+        }
+
         // On completion of the async seek, surface the new position AND signal seek-completion so the
         // VM can release its seek-target hold deterministically (T-033).
         Run(
@@ -400,6 +430,7 @@ public sealed class FfmeMediaPlayer : IMediaPlayer, IReopenTarget
         // against the now-closing element (the crash window works the other way too: Open then a fast
         // Clear). The next real Open will register a fresh generation and wait for THIS close to settle.
         _reopenGuard.NotifySuperseded();
+        _openGate.Reset();   // T-288: nothing is left to seek once the element is closing
 
         // Close the media (async, like the other transport calls) so the decode stops and the
         // preview surface goes blank. FFME's Source DP is read-only (driven by Open/Close), so Close
@@ -551,9 +582,35 @@ public sealed class FfmeMediaPlayer : IMediaPlayer, IReopenTarget
 
     private void OnMediaOpened(object? sender, MediaOpenedEventArgs e)
     {
+        // T-288: FFME posts its events on the UI thread, so the MediaOpened of an open a newer one (or an unload) has
+        // since replaced can arrive after the newer open was sent. Reporting it would make the player ready with the
+        // old file's duration; the gate drops it by generation and by source.
+        if (!_openGate.ShouldReportOpened(ParseSource(e.Info?.MediaSource)))
+        {
+            return;
+        }
+
         _duration = _element?.NaturalDuration;
         DurationAvailable?.Invoke(this, EventArgs.Empty);
     }
+
+    /// <summary>
+    /// FFME raises MediaReady after MediaOpened, once the element can take commands such as Seek (T-288). The ready of
+    /// a superseded open finds the gate not opened for it and sends nothing; the ready of the newest open sends the
+    /// seek held since its MediaOpened, if any. No source is passed: FIFO event posting puts a superseded open's ready
+    /// ahead of the newer open's MediaOpened, which is what the gate keys on.
+    /// </summary>
+    private void OnMediaReady(object? sender, EventArgs e)
+    {
+        if (_openGate.OnReady(null) is { } held)
+        {
+            SendSeek(held);
+        }
+    }
+
+    /// <summary>The address FFME reports for an open (the path or URI string it opened), or null when it names none.</summary>
+    private static Uri? ParseSource(string? mediaSource) =>
+        !string.IsNullOrWhiteSpace(mediaSource) && Uri.TryCreate(mediaSource, UriKind.Absolute, out var uri) ? uri : null;
 
     private void OnMediaEnded(object? sender, EventArgs e)
     {
