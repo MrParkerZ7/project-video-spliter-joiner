@@ -10,6 +10,9 @@ namespace VideoSplitJoiner.App.Tests;
 /// <c>MediaOpened</c> only for the newest open, and hold a seek between a reported open and FFME's <c>MediaReady</c>.
 /// Driven over a real <see cref="MediaReopenGuard"/> (the generation source) and plain <see cref="Uri"/>s, as the player
 /// drives it; <see cref="FfmeMediaPlayer"/>'s own wiring has no unit test (it is verified on the running app).
+/// The <c>OnReady</c> cases that pass a source pin the gate's API: <c>FfmeMediaPlayer.OnMediaReady</c> passes <c>null</c> (FFME's
+/// <c>MediaReady</c> carries no source), so in the player a ready is told from a superseded open's by the order of FFME's events,
+/// which the live probe exercises. The gate is blind to two opens of the SAME file (see its class remarks).
 /// </summary>
 public sealed class MediaOpenGateTests
 {

@@ -1263,6 +1263,12 @@ public sealed class BulkCutViewLayoutTests
                     Find<OrientedSplitPanel>(view, "BulkContentArea")!.IsVertical = true;
                     LayOut(view, w, h);
                 }
+                else
+                {
+                    // the Bulk default the app starts at (the harness has no Window to bind the ratio from): the preview pane gets 40 %
+                    Find<OrientedSplitPanel>(view, "BulkContentArea")!.HorizontalRatio = 0.4;
+                    LayOut(view, w, h);
+                }
 
                 var buttons = FourButtonNames.Select(n => Find<Button>(view, n)).ToArray();
                 if (buttons.Any(b => b is null))
@@ -1291,6 +1297,18 @@ public sealed class BulkCutViewLayoutTests
                     var name = System.Windows.Automation.AutomationProperties.GetName(b);
                     if (name.Length == 0 || name != b.Content as string) failures.Add($"{tag}: {b.Name} has Automation name '{name}', content '{b.Content}'");
                     if (b.ActualWidth < 40 || b.ActualHeight < 16) failures.Add($"{tag}: {b.Name} laid out at {b.ActualWidth:0}x{b.ActualHeight:0}");
+
+                    // The labels are long and the font is a wide mono face: a label must WRAP at a narrow column, never be clipped
+                    // (the end of it says "this video" or "all ticked"). The text must lie wholly inside its button.
+                    var label = Descendants<TextBlock>(b).FirstOrDefault();
+                    if (label is null) { failures.Add($"{tag}: {b.Name} has no label text"); }
+                    else
+                    {
+                        if (label.TextWrapping != TextWrapping.Wrap) failures.Add($"{tag}: {b.Name}'s label does not wrap");
+                        var labelBox = label.TranslatePoint(new Point(0, 0), b);
+                        if (labelBox.X < -0.5 || labelBox.X + label.ActualWidth > b.ActualWidth + 0.5) failures.Add($"{tag}: {b.Name}'s label ({label.ActualWidth:0} px) runs outside its {b.ActualWidth:0} px button");
+                        if (labelBox.Y < -0.5 || labelBox.Y + label.ActualHeight > b.ActualHeight + 0.5) failures.Add($"{tag}: {b.Name}'s label ({label.ActualHeight:0} px high) is clipped by its {b.ActualHeight:0} px button");
+                    }
                     if (b.TranslatePoint(new Point(0, 0), view).X + b.ActualWidth > w + 1) failures.Add($"{tag}: {b.Name} runs past the window");
                 }
 

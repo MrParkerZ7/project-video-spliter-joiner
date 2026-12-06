@@ -2088,11 +2088,7 @@ public sealed class BulkCutViewModel : ObservableObject
             return;
         }
 
-        _seekOnReadyRow = null;
-        if (!ReferenceEquals(row, _selectedItem))
-        {
-            return;
-        }
+        _seekOnReadyRow = null;   // every selection change clears it first (CancelPendingOpen), so it names the selected row
 
         var requested = row.IntroEnd.Requested;
         if (requested <= TimeSpan.Zero)

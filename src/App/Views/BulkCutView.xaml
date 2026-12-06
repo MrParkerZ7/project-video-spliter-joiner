@@ -940,7 +940,15 @@
                              two "this video" buttons take the theme's default Button, so the pane shows two
                              hero buttons, as before. A Grid (not a WrapPanel) so a narrow pane in either
                              layout cannot reflow the four into a misleading order. -->
+                        <!-- The labels are long and the font is a wide mono face, so at the default split and the narrower
+                             windows a half-width button cannot hold one on a line: they WRAP (the end of a label is the part
+                             that says "this video" or "all ticked") instead of being clipped. -->
                         <Grid x:Name="SetAtPlayheadGrid">
+                            <Grid.Resources>
+                                <DataTemplate x:Key="SetAtPlayheadLabel">
+                                    <TextBlock Text="{Binding}" TextWrapping="Wrap" TextAlignment="Center" />
+                                </DataTemplate>
+                            </Grid.Resources>
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="*" />
                                 <ColumnDefinition Width="*" />
@@ -954,6 +962,7 @@
                                     Margin="0,0,4,0"
                                     Padding="8,6"
                                     Content="Set intro-end → this video"
+                                    ContentTemplate="{StaticResource SetAtPlayheadLabel}"
                                     AutomationProperties.Name="Set intro-end → this video"
                                     Command="{Binding SetIntroAtPlayheadCommand}">
                                 <Button.ToolTip>
@@ -969,6 +978,7 @@
                                     Grid.Row="0" Grid.Column="1"
                                     Margin="4,0,0,0"
                                     Content="Set intro-end → all ticked"
+                                    ContentTemplate="{StaticResource SetAtPlayheadLabel}"
                                     AutomationProperties.Name="Set intro-end → all ticked"
                                     Command="{Binding SetIntroAtPlayheadForAllCommand}">
                                 <Button.ToolTip>
@@ -984,6 +994,7 @@
                                     Margin="0,6,4,0"
                                     Padding="8,6"
                                     Content="Set outro-start → this video"
+                                    ContentTemplate="{StaticResource SetAtPlayheadLabel}"
                                     AutomationProperties.Name="Set outro-start → this video"
                                     Command="{Binding SetOutroAtPlayheadCommand}">
                                 <Button.ToolTip>
@@ -999,6 +1010,7 @@
                                     Grid.Row="1" Grid.Column="1"
                                     Margin="4,6,0,0"
                                     Content="Set outro-start → all ticked"
+                                    ContentTemplate="{StaticResource SetAtPlayheadLabel}"
                                     AutomationProperties.Name="Set outro-start → all ticked"
                                     Command="{Binding SetOutroAtPlayheadForAllCommand}">
                                 <Button.ToolTip>

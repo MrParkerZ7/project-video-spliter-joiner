@@ -20,6 +20,13 @@ namespace VideoSplitJoiner.App.Media;
 /// preview back to 0:00 with no error. Between a reported open and its ready the gate holds a seek (the latest wins) and
 /// hands it back on ready; after ready a seek goes straight through, as it always did.</para>
 ///
+/// <para><b>Known limit (T-288 review, not reproduced live).</b> Two opens of the <i>same</i> file cannot be told apart by their
+/// source: when open A1 is still opening, B is chosen and then A again (a third open, A3), and the guard's continuation sends A3
+/// before A1's late <c>MediaOpened</c> is delivered, A1's event carries A3's source and generation and is reported as A3's; the
+/// held-seek rule then releases a seek at A1's <c>MediaReady</c> while A3 is still opening. It needs a quick A, B, A switch inside
+/// one open, which FFME's <c>MediaOpening</c> (raised once per real open) could close; that was left out because an open path that
+/// never raised it would leave the preview unready for good.</para>
+///
 /// <para>Not thread-safe: every member is called on the UI thread, as the element's events are.</para>
 /// </summary>
 public sealed class MediaOpenGate
@@ -87,7 +94,9 @@ public sealed class MediaOpenGate
     }
 
     /// <summary>
-    /// The element raised <c>MediaReady</c> for <paramref name="readySource"/>. Returns the held seek to send now (the
+    /// The element raised <c>MediaReady</c> for <paramref name="readySource"/> (<c>null</c> when the event names none, which is what
+    /// <c>FfmeMediaPlayer</c> passes: FFME's <c>MediaReady</c> carries no source, and a ready that follows its own open is told from
+    /// a superseded open's by its place in the event order). Returns the held seek to send now (the
     /// open is current, its <c>MediaOpened</c> was reported and this is its ready), or <c>null</c>: nothing held, or a
     /// ready of a superseded open, which is ignored and leaves a newer open's seek held.
     /// </summary>

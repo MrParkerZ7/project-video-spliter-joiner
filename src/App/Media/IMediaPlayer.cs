@@ -48,7 +48,8 @@ public interface IMediaPlayer
     /// <summary>
     /// Seek to <paramref name="t"/> (clamped to 0..Duration by the implementation). A seek asked for before the media can
     /// take one — after <see cref="DurationAvailable"/> but before the player is ready to receive commands — is sent when
-    /// it can be (the latest such seek wins), never dropped and never reported as <see cref="Seeked"/> before it ran (T-288).
+    /// it can be (the latest such seek wins) and is never reported as <see cref="Seeked"/> before it ran; an <see cref="Unload"/>
+    /// or a newer <see cref="Open"/> in between drops it, since nothing is left to seek (T-288).
     /// </summary>
     void Seek(TimeSpan t);
 
