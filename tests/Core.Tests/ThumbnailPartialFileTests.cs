@@ -345,7 +345,10 @@ public class ThumbnailPartialFileTests : IDisposable
         string? during;
         try
         {
+            var clock = System.Diagnostics.Stopwatch.StartNew();
             during = await svc.GetThumbnailAsync(input, TimeSpan.FromSeconds(2), 160, CancellationToken.None);
+            clock.Elapsed.Should().BeGreaterThan(
+                TimeSpan.FromMilliseconds(900), "with the shipped delay the publish really waits its second out (T-287)");
             File.Exists(final).Should().BeFalse("nothing was published");
         }
         finally
@@ -362,27 +365,122 @@ public class ThumbnailPartialFileTests : IDisposable
 
     // SPEC-005#I35 — a scanner or indexer can hold a freshly written file for a moment; the rename that is refused then is tried again,
     // and the picture is published once the hold is gone (the old code had no rename, so it could not miss a picture this way).
+    // T-287: the hold is let go from inside the wait that follows a refusal, so no clock and no thread decides the outcome.
+    // The eighth wait is the last one the one-second window allows: the try after it still happens.
     [Trait("serves-spec", "SPEC-005")]
-    [Fact]
-    public async Task APublishRefusedForAMoment_IsRetried_AndThePictureIsPublished()
+    [Theory]
+    [InlineData(1)]
+    [InlineData(8)]
+    public async Task APublishRefusedForAMoment_IsRetried_AndThePictureIsPublished(int releasedAtWait)
     {
         var input = MakeInput();
+        FileStream? held = null;
         var runner = new ScriptedRunner((output, token) =>
         {
-            var held = new FileStream(output, FileMode.Create, FileAccess.Write, FileShare.None);
+            held = new FileStream(output, FileMode.Create, FileAccess.Write, FileShare.None);
             held.Write(System.Text.Encoding.ASCII.GetBytes(Whole));
             held.Flush();
-            _ = Task.Delay(60).ContinueWith(done => held.Dispose(), TaskScheduler.Default);
             return Ok();
         });
         var svc = NewService(runner);
+        var waits = 0;
+        svc.PublishDelay = _ =>
+        {
+            if (++waits == releasedAtWait)
+            {
+                held!.Dispose();
+            }
+
+            return Task.CompletedTask;
+        };
 
         var path = await svc.GetThumbnailAsync(input, TimeSpan.FromSeconds(2), 160, CancellationToken.None);
 
         path.Should().NotBeNull("the rename was refused only for a moment");
+        waits.Should().Be(releasedAtWait, "it was refused, waited, and stopped as soon as the rename went through");
         runner.CallCount.Should().Be(1, "the picture was published, not asked for again");
         File.ReadAllText(path!).Should().Be(Whole);
         FilesUnderCache().Should().ContainSingle();
+    }
+
+    // SPEC-005#I35 (T-287) — the window's upper bound: a hold that never ends is waited for one second in all, 20 ms first and
+    // twice as long each time up to 200 ms, then the request resolves to null and nothing is remembered.
+    [Trait("serves-spec", "SPEC-005")]
+    [Fact]
+    public async Task APublishThatStaysRefused_GivesUpAfterOneSecondOfWaits()
+    {
+        var input = MakeInput();
+        FileStream? held = null;
+        var runner = new ScriptedRunner((output, token) =>
+        {
+            held = new FileStream(output, FileMode.Create, FileAccess.Write, FileShare.None);
+            held.Write(System.Text.Encoding.ASCII.GetBytes(Whole));
+            held.Flush();
+            return Ok();
+        });
+        var svc = NewService(runner);
+        var waits = new List<double>();
+        svc.PublishDelay = wait =>
+        {
+            waits.Add(wait.TotalMilliseconds);
+            return waits.Count > 100 ? throw new InvalidOperationException("the publish never gives up") : Task.CompletedTask;
+        };
+
+        try
+        {
+            var during = await svc.GetThumbnailAsync(input, TimeSpan.FromSeconds(2), 160, CancellationToken.None);
+
+            during.Should().BeNull();
+            waits.Should().Equal(20, 40, 80, 160, 200, 200, 200, 100);
+            waits.Sum().Should().Be(FfmpegThumbnailService.PublishWindow.TotalMilliseconds).And.Be(1000);
+        }
+        finally
+        {
+            held?.Dispose();
+        }
+
+        var after = await svc.GetThumbnailAsync(input, TimeSpan.FromSeconds(2), 160, CancellationToken.None);
+
+        runner.CallCount.Should().Be(2, "the refused grab was not cached");
+        File.ReadAllText(after!).Should().Be(Whole);
+    }
+
+    // SPEC-005#I35 (T-287) — a request cancelled while its publish is refused stops at the next refusal: it holds one of the
+    // caller's thumbnail slots while it waits.
+    [Trait("serves-spec", "SPEC-005")]
+    [Fact]
+    public async Task AGrabCancelledWhileItsPublishIsRefused_StopsTrying()
+    {
+        var input = MakeInput();
+        FileStream? held = null;
+        var runner = new ScriptedRunner((output, token) =>
+        {
+            held = new FileStream(output, FileMode.Create, FileAccess.Write, FileShare.None);
+            held.Write(System.Text.Encoding.ASCII.GetBytes(Whole));
+            held.Flush();
+            return Ok();
+        });
+        var svc = NewService(runner);
+        using var cts = new CancellationTokenSource();
+        var waits = 0;
+        svc.PublishDelay = _ =>
+        {
+            waits++;
+            cts.Cancel();
+            return Task.CompletedTask;
+        };
+
+        try
+        {
+            var result = await svc.GetThumbnailAsync(input, TimeSpan.FromSeconds(2), 160, cts.Token);
+
+            result.Should().BeNull();
+            waits.Should().Be(1, "cancelled during the first wait: one more try, then it gives up");
+        }
+        finally
+        {
+            held?.Dispose();
+        }
     }
 
     // Boundaries — Clear during a grab removes the folder, work file included: the grab resolves to no thumbnail (never throws), is

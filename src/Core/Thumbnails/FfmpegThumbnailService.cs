@@ -325,7 +325,7 @@ public sealed class FfmpegThumbnailService : IThumbnailService
                 }
 
                 // ffmpeg failed, or produced nothing (or an empty file) → best-effort null (do NOT cache a missing file).
-                if (!result.Success || !HasPicture(workPath) || !await TryPublishAsync(workPath, tempPath).ConfigureAwait(false))
+                if (!result.Success || !HasPicture(workPath) || !await TryPublishAsync(workPath, tempPath, ct).ConfigureAwait(false))
                 {
                     return null;
                 }
@@ -507,19 +507,33 @@ public sealed class FfmpegThumbnailService : IThumbnailService
     internal static string WorkPathFor(string finalPath) =>
         Path.ChangeExtension(finalPath, null) + "." + Guid.NewGuid().ToString("N") + ".tmp.jpg";
 
-    /// <summary>How many times a refused publish is tried in all (the first at once, the rest 20 ms apart).</summary>
-    private const int PublishAttempts = 6;
+    /// <summary>
+    /// How long a refused publish is tried again for, counted in the waits between tries (T-287). A scanner or indexer can hold a
+    /// new file for a few hundred milliseconds; the earlier window, six tries 20 ms apart, was about a tenth of a second.
+    /// </summary>
+    internal static readonly TimeSpan PublishWindow = TimeSpan.FromSeconds(1);
+
+    /// <summary>The first wait between two tries of a publish; each next one doubles, up to <see cref="PublishLongestWait"/>.</summary>
+    private static readonly TimeSpan PublishFirstWait = TimeSpan.FromMilliseconds(20);
+
+    private static readonly TimeSpan PublishLongestWait = TimeSpan.FromMilliseconds(200);
+
+    /// <summary>How a refused publish waits between tries; a test replaces it to release its hold, with no clock involved.</summary>
+    internal Func<TimeSpan, Task> PublishDelay { get; set; } = Task.Delay;
 
     /// <summary>
     /// Move a whole picture onto its final name (T-228). The first grab to finish wins: a picture already there came from a grab of the same
     /// key and may be open in the app, so it is kept and never renamed over, and this one is dropped (the caller deletes the work file); an empty
     /// file there (an older build wrote in place) is removed first. A refused move (a scanner or indexer holding the new file for a moment, or a
-    /// racing grab publishing between the check and the move) is looked at again a few times, 20 ms apart. False when the picture could not be
-    /// put in place and none is there.
+    /// racing grab publishing between the check and the move) is looked at again, after 20 ms and then twice as long each time up to 200 ms,
+    /// until the waits add up to <see cref="PublishWindow"/>. A cancelled request stops at its next refusal, since it holds one of the
+    /// caller's thumbnail slots while it waits. False when the picture could not be put in place and none is there.
     /// </summary>
-    private static async Task<bool> TryPublishAsync(string workPath, string finalPath)
+    private async Task<bool> TryPublishAsync(string workPath, string finalPath, CancellationToken ct)
     {
-        for (var attempt = 0; attempt < PublishAttempts; attempt++)
+        var waited = TimeSpan.Zero;
+        var wait = PublishFirstWait;
+        while (true)
         {
             if (HasPicture(finalPath))
             {
@@ -546,18 +560,24 @@ public sealed class FfmpegThumbnailService : IThumbnailService
                 // Refused: look again after a moment.
             }
 
-            if (attempt < PublishAttempts - 1)
+            var left = PublishWindow - waited;
+            if (left <= TimeSpan.Zero || ct.IsCancellationRequested)
             {
-                await Task.Delay(20).ConfigureAwait(false);
+                break;
             }
+
+            var next = wait < left ? wait : left;
+            await PublishDelay(next).ConfigureAwait(false);
+            waited += next;
+            wait = wait * 2 < PublishLongestWait ? wait * 2 : PublishLongestWait;
         }
 
         return HasPicture(finalPath);
     }
 
     /// <summary>
-    /// Remove a grab's work file, whatever the outcome. A killed ffmpeg may still hold the file for a moment after the cancel (the runner kills
-    /// the process tree without waiting for it), so a refused delete is tried again a few times, 20 ms apart; the first try is immediate.
+    /// Remove a grab's work file, whatever the outcome. A killed ffmpeg that is slow to exit (the runner waits for it only up to a limit, T-285)
+    /// or a scanner may still hold the file for a moment, so a refused delete is tried again a few times, 20 ms apart; the first try is immediate.
     /// Best-effort: a file that stays is only an unused name in the per-input folder, which <see cref="Clear"/> removes.
     /// </summary>
     private static async Task DeleteWorkFileAsync(string path)

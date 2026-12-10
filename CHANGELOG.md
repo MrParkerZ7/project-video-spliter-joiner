@@ -21,6 +21,8 @@ goal; `0.1.0` is the first end-to-end, shippable cut.
   starting from 0:00 each time. A video with no intro-end still opens at the start.
 
 ### Fixed
+- **A thumbnail is no longer lost when a virus scan or the search indexer holds the new picture for a moment.** The app gave
+  up after about a tenth of a second; it now keeps trying for a second.
 - **A cancelled Exact cut no longer leaves a `.vsj-smartcut-…` folder beside your video.** The cancelled ffmpeg, or a virus
   scan, could still hold a file at the moment the folder was removed, and the removal was tried only once. The app now waits
   for ffmpeg to exit and keeps trying for a little over a second.
