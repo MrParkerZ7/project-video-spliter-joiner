@@ -331,6 +331,165 @@ public sealed class SmartCutTests
         }
     }
 
+    /// <summary>
+    /// A cancel whose ffmpeg has not let go of its half-written head yet (T-285): it writes the head, keeps it open with
+    /// no sharing, and cancels. The test releases <see cref="Held"/> when it chooses to.
+    /// </summary>
+    private sealed class StillHoldingTheHeadRunner : IFfmpegRunner
+    {
+        private readonly CancellationTokenSource _cts;
+
+        public StillHoldingTheHeadRunner(CancellationTokenSource cts) => _cts = cts;
+
+        public FileStream? Held { get; private set; }
+
+        public Task<FfmpegResult> RunAsync(
+            FfmpegArgs args,
+            TimeSpan? totalDuration = null,
+            IProgress<double>? progress = null,
+            CancellationToken ct = default)
+        {
+            Held = new FileStream(args.ToList()[^1], FileMode.Create, FileAccess.Write, FileShare.None);
+            _cts.Cancel();
+            throw new OperationCanceledException(_cts.Token);
+        }
+    }
+
+    /// <summary>Writes every output it is asked for and succeeds; the first run also leaves a file open beside it.</summary>
+    private sealed class SucceedingRunnerThatKeepsAFileOpen : IFfmpegRunner, IDisposable
+    {
+        private FileStream? _held;
+
+        public Task<FfmpegResult> RunAsync(
+            FfmpegArgs args,
+            TimeSpan? totalDuration = null,
+            IProgress<double>? progress = null,
+            CancellationToken ct = default)
+        {
+            var output = args.ToList()[^1];
+            File.WriteAllText(output, "output");
+            _held ??= new FileStream(
+                Path.Combine(Path.GetDirectoryName(output)!, "held.bin"), FileMode.Create, FileAccess.Write, FileShare.None);
+            return Task.FromResult(new FfmpegResult(0, Array.Empty<string>()));
+        }
+
+        public void Dispose() => _held?.Dispose();
+    }
+
+    private static (string Dir, string Input, string Output) HeldCutFolder()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "vsj-smartheld-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        var input = Path.Combine(dir, "clip.mp4");
+        File.WriteAllText(input, "placeholder");
+        return (dir, input, Path.Combine(dir, "cut.mp4"));
+    }
+
+    // SPEC-001#I47 (T-285) - the sweep tries again, so a handle that closes a moment after the cancel leaves nothing.
+    [Trait("serves-spec", "SPEC-001")]
+    [Theory]
+    [InlineData(1)]   // released during the first wait
+    [InlineData(6)]   // released during the last one: the final try still happens
+    public async Task SmartCutEngine_Cancelled_WhileItsHeadIsStillHeld_SweepsTheTempDirOnceItIsReleased(int releasedAtWait)
+    {
+        var (dir, input, output) = HeldCutFolder();
+        try
+        {
+            using var cts = new CancellationTokenSource();
+            var runner = new StillHoldingTheHeadRunner(cts);
+            var waits = 0;
+            var engine = new SmartCutEngine(runner, new StreamedFakeProbe(H264Aac(), Grid4s()))
+            {
+                SweepDelay = _ =>
+                {
+                    if (++waits == releasedAtWait)
+                    {
+                        runner.Held!.Dispose();
+                    }
+
+                    return Task.CompletedTask;
+                },
+            };
+
+            Func<Task> act = () => engine.CutAsync(
+                input, TimeSpan.FromSeconds(5), null, output, progress: null, ct: cts.Token);
+            await act.Should().ThrowAsync<OperationCanceledException>();
+
+            waits.Should().Be(releasedAtWait, "it stops trying as soon as the delete goes through");
+            Directory.GetDirectories(dir, ".vsj-smartcut-*").Should().BeEmpty();
+        }
+        finally
+        {
+            try { Directory.Delete(dir, recursive: true); } catch { /* best-effort */ }
+        }
+    }
+
+    // SPEC-001#I47 (T-285) - with the real clock: the shipped sweep (one try) left this folder behind.
+    [Trait("serves-spec", "SPEC-001")]
+    [Fact]
+    public async Task SmartCutEngine_Cancelled_WhileItsHeadIsHeldFor150Ms_LeavesNoTempDir()
+    {
+        var (dir, input, output) = HeldCutFolder();
+        try
+        {
+            using var cts = new CancellationTokenSource();
+            var runner = new StillHoldingTheHeadRunner(cts);
+            var engine = new SmartCutEngine(runner, new StreamedFakeProbe(H264Aac(), Grid4s()));
+            var release = new Thread(() =>
+            {
+                SpinWait.SpinUntil(() => runner.Held is not null, TimeSpan.FromSeconds(30));
+                Thread.Sleep(150);
+                runner.Held?.Dispose();
+            });
+            release.Start();
+
+            Func<Task> act = () => engine.CutAsync(
+                input, TimeSpan.FromSeconds(5), null, output, progress: null, ct: cts.Token);
+            await act.Should().ThrowAsync<OperationCanceledException>();
+            release.Join();
+
+            Directory.GetDirectories(dir, ".vsj-smartcut-*").Should().BeEmpty();
+        }
+        finally
+        {
+            try { Directory.Delete(dir, recursive: true); } catch { /* best-effort */ }
+        }
+    }
+
+    // SPEC-001#I47 (T-285) - a hold that never ends: the sweep gives up after its waits, and the cut still succeeds.
+    [Trait("serves-spec", "SPEC-001")]
+    [Fact]
+    public async Task SmartCutEngine_ASweepThatNeverGoesThrough_GivesUpAfterItsWaits_AndTheCutStillSucceeds()
+    {
+        var (dir, input, output) = HeldCutFolder();
+        using var runner = new SucceedingRunnerThatKeepsAFileOpen();
+        try
+        {
+            var waits = new List<TimeSpan>();
+            var engine = new SmartCutEngine(runner, new StreamedFakeProbe(H264Aac(), Grid4s()))
+            {
+                SweepDelay = wait =>
+                {
+                    waits.Add(wait);
+                    return Task.CompletedTask;
+                },
+            };
+
+            var result = await engine.CutAsync(input, TimeSpan.FromSeconds(5), null, output);
+
+            result.OutputPath.Should().Be(output);
+            File.Exists(output).Should().BeTrue("a stray temp dir never fails a successful cut");
+            waits.Should().Equal(SmartCutEngine.SweepBackoff);
+            waits.Sum(w => w.TotalMilliseconds).Should().BeLessThan(1500, "a cancel or a finished cut is never held up for long");
+            Directory.GetDirectories(dir, ".vsj-smartcut-*").Should().HaveCount(1, "precondition: the delete really was refused");
+        }
+        finally
+        {
+            runner.Dispose();
+            try { Directory.Delete(dir, recursive: true); } catch { /* best-effort */ }
+        }
+    }
+
     // SPEC-001#I48 (T-190: two runs, was three) - a HeadReencode is EXACTLY two ffmpeg invocations (head encode, then the
     // concat that reads the SOURCE from the boundary keyframe), never one per GOP and never a tail copy. Each run is pinned
     // by identity so a re-ordering or an extra pass is caught, not just the count.

@@ -111,6 +111,7 @@ public sealed class FfmpegRunner : IFfmpegRunner
         catch (OperationCanceledException)
         {
             KillTree(process);
+            await WaitForKilledAsync(process).ConfigureAwait(false);
             throw;
         }
 
@@ -118,6 +119,26 @@ public sealed class FfmpegRunner : IFfmpegRunner
         await stdOutTask.ConfigureAwait(false);
 
         return new FfmpegResult(process.ExitCode, tail.Snapshot());
+    }
+
+    /// <summary>How long a cancelled run waits for the killed process to be gone before the cancel is passed on anyway.</summary>
+    private static readonly TimeSpan KilledExitLimit = TimeSpan.FromSeconds(5);
+
+    /// <summary>
+    /// The kill returns before the process is gone, and until then it holds its output open, so a caller that deletes its temp
+    /// folder as the cancel reaches it would be refused (T-285). Bounded, and it never replaces the cancel with an error of its own.
+    /// </summary>
+    private static async Task WaitForKilledAsync(Process process)
+    {
+        try
+        {
+            using var limit = new CancellationTokenSource(KilledExitLimit);
+            await process.WaitForExitAsync(limit.Token).ConfigureAwait(false);
+        }
+        catch
+        {
+            // Still running at the limit, or no longer readable: the caller's own cleanup has to cope.
+        }
     }
 
     private static void KillTree(Process process)

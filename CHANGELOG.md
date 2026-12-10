@@ -21,6 +21,9 @@ goal; `0.1.0` is the first end-to-end, shippable cut.
   starting from 0:00 each time. A video with no intro-end still opens at the start.
 
 ### Fixed
+- **A cancelled Exact cut no longer leaves a `.vsj-smartcut-…` folder beside your video.** The cancelled ffmpeg, or a virus
+  scan, could still hold a file at the moment the folder was removed, and the removal was tried only once. The app now waits
+  for ffmpeg to exit and keeps trying for a little over a second.
 - **Bulk Cut no longer empties the Recycle Bin when it put nothing in it.** With both delete options ticked, a finished batch
   emptied the whole Recycle Bin even when none of its originals went there (they were still in use, or there were none to
   remove), taking other programs' deleted files with it. The bin is now emptied only after at least one original actually went

@@ -340,7 +340,7 @@ public sealed class SmartCutEngine : ISmartCutEngine
         }
         finally
         {
-            TrySweep(tempDir);
+            await TrySweepAsync(tempDir).ConfigureAwait(false);
         }
     }
 
@@ -771,18 +771,38 @@ public sealed class SmartCutEngine : ISmartCutEngine
         File.Move(tempFile, dest);
     }
 
-    private static void TrySweep(string dir)
+    /// <summary>
+    /// The waits between the sweep's tries (T-285), about 1.3 s in all. A file in the temp dir can still be held for a moment
+    /// after the run that wrote it: by a killed ffmpeg that has not finished exiting, or a scanner reading what was just written.
+    /// </summary>
+    internal static readonly IReadOnlyList<TimeSpan> SweepBackoff =
+        new[] { 20, 40, 80, 160, 320, 640 }.Select(ms => TimeSpan.FromMilliseconds(ms)).ToArray();
+
+    /// <summary>How the sweep waits between tries; a test replaces it to release its hold, with no clock involved.</summary>
+    internal Func<TimeSpan, Task> SweepDelay { get; set; } = Task.Delay;
+
+    private async Task TrySweepAsync(string dir)
     {
-        try
+        for (var attempt = 0; ; attempt++)
         {
-            if (Directory.Exists(dir))
+            try
             {
-                Directory.Delete(dir, recursive: true);
+                if (Directory.Exists(dir))
+                {
+                    Directory.Delete(dir, recursive: true);
+                }
+
+                return;
             }
-        }
-        catch
-        {
-            // Best-effort: a stray temp dir must never fail an otherwise-successful cut.
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException && attempt < SweepBackoff.Count)
+            {
+                await SweepDelay(SweepBackoff[attempt]).ConfigureAwait(false);
+            }
+            catch
+            {
+                // Best-effort: a stray temp dir must never fail an otherwise-successful cut.
+                return;
+            }
         }
     }
 }
