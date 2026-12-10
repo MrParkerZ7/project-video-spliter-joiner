@@ -21,6 +21,10 @@ goal; `0.1.0` is the first end-to-end, shippable cut.
   starting from 0:00 each time. A video with no intro-end still opens at the start.
 
 ### Fixed
+- **Bulk Cut no longer empties the Recycle Bin when it put nothing in it.** With both delete options ticked, a finished batch
+  emptied the whole Recycle Bin even when none of its originals went there (they were still in use, or there were none to
+  remove), taking other programs' deleted files with it. The bin is now emptied only after at least one original actually went
+  into it, whether the delete step put it there or **Replace originals** did.
 - **The preview player no longer takes a video that was replaced while it was still opening for the new one.** Switching quickly
   between videos could let the first video's late "ready" signal stand in for the second's, and a seek sent before the player could
   take one was dropped without a word. The player now reports ready only for the newest open and holds a seek until it can take it.

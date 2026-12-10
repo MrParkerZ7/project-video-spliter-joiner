@@ -208,6 +208,357 @@ public sealed class AutoDeleteOriginalsTests
         emptied.Should().Be(0, "binning is recoverable; emptying is not, and it was never armed");
     }
 
+    // ---- T-283: the bin is emptied only after an original actually went into it -----------------------
+
+    /// <summary>Refuses every file the way a locked one is refused: best-effort, no throw, the file stays.</summary>
+    private sealed class RefusingDisposer : IOriginalDisposer
+    {
+        public List<string> Asked { get; } = new();
+
+        public void DisposeOriginalBackup(string backupPath) => Asked.Add(backupPath);
+    }
+
+    private sealed class ThrowingDisposer : IOriginalDisposer
+    {
+        public void DisposeOriginalBackup(string backupPath) => throw new IOException("in use");
+    }
+
+    /// <summary>Bins the named files and refuses every other one.</summary>
+    private sealed class PartlyRefusingDisposer : IOriginalDisposer
+    {
+        private readonly string _refusedName;
+
+        public PartlyRefusingDisposer(string refusedName) => _refusedName = refusedName;
+
+        public void DisposeOriginalBackup(string backupPath)
+        {
+            if (Path.GetFileName(backupPath) != _refusedName)
+            {
+                File.Delete(backupPath);
+            }
+        }
+    }
+
+    /// <summary>
+    /// A clean batch over <paramref name="names"/> with BOTH options armed, run to the end, counting how often the
+    /// bin was emptied. <paramref name="outputFor"/> names each row's output; null means a real, non-empty
+    /// <c>_trimmed</c> file beside it.
+    /// </summary>
+    private async Task<(BulkCutViewModel Vm, int Emptied)> RunArmedBatchAsync(
+        IOriginalDisposer? disposer, string[] names, Func<string, string?>? outputFor = null, bool replace = false)
+    {
+        var probe = new BulkFakeProbe();
+        var engine = new FakeBulkTrimEngine();
+        var vm = new BulkCutViewModel(
+            probe, new ThrowingFakeSplitEngine(), new FakeThumbnailService(), new FakeSettings(), engine,
+            originalDisposer: disposer);
+        vm.LookupFileHolders = _ => Array.Empty<string>();
+
+        var outputs = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
+        foreach (var name in names)
+        {
+            var row = await AddRowAsync(vm, probe, MakeVideo(name));
+            outputs[row.Path] = outputFor is null
+                ? MakeVideo(Path.GetFileNameWithoutExtension(name) + "_trimmed.mp4")
+                : outputFor(row.Path);
+        }
+
+        engine.ResultFactory = (items, _) => new BatchResult(
+            BatchOutcome.Completed,
+            items.Select(i => new BulkTrimItemResult(
+                i, ItemOutcome.Done, outputs[i.InputPath], null, Array.Empty<string>())).ToList());
+
+        var emptied = 0;
+        vm.EmptyRecycleBinAction = () => emptied++;
+        vm.ConfirmPermanentDeletion = () => true;
+        vm.AutoDeleteOriginals = true;
+        vm.AutoEmptyRecycleBin = true;
+        vm.AutoEmptyRecycleBin.Should().BeTrue("precondition: both are armed");
+        if (replace)
+        {
+            vm.ConfirmReplaceOriginals = _ => true;
+            vm.ReplaceOriginal = true;
+        }
+
+        await vm.RunBatchAsync();
+
+        vm.BatchState.Should().Be(BulkBatchState.Completed, "precondition: the batch was clean, so the sweep ran");
+        return (vm, emptied);
+    }
+
+    [Trait("serves-spec", "SPEC-011")]
+    [Fact]
+    public async Task NoDeletableRow_TheBinIsNotEmptied()
+    {
+        // Every output is missing from disk, so no original is eligible: the sweep has nothing to bin.
+        var (_, emptied) = await RunArmedBatchAsync(
+            new RecordingDisposer(), new[] { "a.mp4" }, path => path + ".never-written.mp4");
+
+        emptied.Should().Be(0, "nothing of ours went into the bin, so emptying it only destroys other files");
+    }
+
+    [Trait("serves-spec", "SPEC-011")]
+    [Fact]
+    public async Task EveryRowRefused_TheBinIsNotEmptied_AndTheSummaryStillNamesThem()
+    {
+        var disposer = new RefusingDisposer();
+
+        var (vm, emptied) = await RunArmedBatchAsync(disposer, new[] { "a.mp4", "b.mp4" });
+
+        disposer.Asked.Should().HaveCount(2, "precondition: both were eligible and both were tried");
+        emptied.Should().Be(0);
+        vm.Operation.ResultSummary.Should().Contain("Sent 0 to the Recycle Bin").And.Contain("a.mp4").And.Contain("b.mp4");
+    }
+
+    [Trait("serves-spec", "SPEC-011")]
+    [Fact]
+    public async Task EveryDisposeThrows_TheBinIsNotEmptied()
+    {
+        var (_, emptied) = await RunArmedBatchAsync(new ThrowingDisposer(), new[] { "a.mp4" });
+
+        emptied.Should().Be(0);
+    }
+
+    [Trait("serves-spec", "SPEC-011")]
+    [Fact]
+    public async Task NoDisposer_TheBinIsNotEmptied()
+    {
+        var (_, emptied) = await RunArmedBatchAsync(disposer: null, new[] { "a.mp4" });
+
+        emptied.Should().Be(0);
+    }
+
+    [Trait("serves-spec", "SPEC-011")]
+    [Fact]
+    public async Task OneOriginalBinned_TheBinIsEmptiedExactlyOnce()
+    {
+        var (vm, emptied) = await RunArmedBatchAsync(new RecordingDisposer(), new[] { "a.mp4" });
+
+        emptied.Should().Be(1);
+        vm.Operation.ResultSummary.Should().Contain("Sent 1 original(s) to the Recycle Bin");
+    }
+
+    [Trait("serves-spec", "SPEC-011")]
+    [Fact]
+    public async Task SeveralOriginalsBinned_TheBinIsStillEmptiedExactlyOnce()
+    {
+        var (_, emptied) = await RunArmedBatchAsync(new RecordingDisposer(), new[] { "a.mp4", "b.mp4", "c.mp4" });
+
+        emptied.Should().Be(1, "once per sweep, not once per file");
+    }
+
+    [Trait("serves-spec", "SPEC-011")]
+    [Theory]
+    [InlineData("a.mp4")]   // the refused row comes first
+    [InlineData("b.mp4")]   // and last: the count must not be just the last row's answer
+    public async Task SomeBinnedAndSomeRefused_TheBinIsEmptiedOnce(string refused)
+    {
+        var (vm, emptied) = await RunArmedBatchAsync(new PartlyRefusingDisposer(refused), new[] { "a.mp4", "b.mp4" });
+
+        emptied.Should().Be(1);
+        vm.Operation.ResultSummary.Should().Contain("Sent 1 to the Recycle Bin").And.Contain(refused);
+    }
+
+    /// <summary>Refuses the file it is asked for, and makes another one vanish meanwhile, as a moved or unplugged file does.</summary>
+    private sealed class VanishingDisposer : IOriginalDisposer
+    {
+        private readonly string _vanishingName;
+
+        public VanishingDisposer(string vanishingName) => _vanishingName = vanishingName;
+
+        public void DisposeOriginalBackup(string backupPath)
+        {
+            var other = Path.Combine(Path.GetDirectoryName(backupPath)!, _vanishingName);
+            if (File.Exists(other))
+            {
+                File.Delete(other);
+            }
+        }
+    }
+
+    [Trait("serves-spec", "SPEC-011")]
+    [Fact]
+    public async Task AnOriginalThatVanishedBeforeItsTurn_IsNotCountedAsBinned()
+    {
+        var (_, emptied) = await RunArmedBatchAsync(new VanishingDisposer("b.mp4"), new[] { "a.mp4", "b.mp4" });
+
+        emptied.Should().Be(0, "a was refused and b was never handed to the bin by this app");
+    }
+
+    // Under Replace originals the run bins each old file itself, as the .vsj-original backup of the swap, and the sweep
+    // finds nothing to do. A backup that is gone went into the bin; one still beside the video was refused.
+
+    /// <summary>The output of a replaced row is the row's own file; the named rows keep their backup, as after a refused delete.</summary>
+    private static Func<string, string?> Replaced(params string[] backupLeftFor) => path =>
+    {
+        if (backupLeftFor.Contains(Path.GetFileName(path)))
+        {
+            File.WriteAllText(path + OriginalReplacer.BackupSuffix, "the old file");
+        }
+
+        return path;
+    };
+
+    [Trait("serves-spec", "SPEC-011")]
+    [Fact]
+    public async Task UnderReplace_ARunThatBinnedItsOriginals_EmptiesTheBinOnce()
+    {
+        var (_, emptied) = await RunArmedBatchAsync(
+            new RecordingDisposer(), new[] { "a.mp4", "b.mp4" }, Replaced(), replace: true);
+
+        emptied.Should().Be(1, "the old files are in the bin, and freeing that space is what the box was ticked for");
+    }
+
+    [Trait("serves-spec", "SPEC-011")]
+    [Theory]
+    [InlineData("a.mp4")]
+    [InlineData("b.mp4")]
+    public async Task UnderReplace_OneBackupBinnedAndOneRefused_TheBinIsEmptiedOnce(string refused)
+    {
+        var (_, emptied) = await RunArmedBatchAsync(
+            new RecordingDisposer(), new[] { "a.mp4", "b.mp4" }, Replaced(refused), replace: true);
+
+        emptied.Should().Be(1);
+    }
+
+    [Trait("serves-spec", "SPEC-011")]
+    [Fact]
+    public async Task UnderReplace_EveryBackupRefused_TheBinIsNotEmptied()
+    {
+        var (_, emptied) = await RunArmedBatchAsync(
+            new RecordingDisposer(), new[] { "a.mp4", "b.mp4" }, Replaced("a.mp4", "b.mp4"), replace: true);
+
+        emptied.Should().Be(0);
+    }
+
+    [Trait("serves-spec", "SPEC-011")]
+    [Fact]
+    public async Task UnderReplace_NoDisposer_TheBinIsNotEmptied()
+    {
+        var (_, emptied) = await RunArmedBatchAsync(null, new[] { "a.mp4" }, Replaced(), replace: true);
+
+        emptied.Should().Be(0);
+    }
+
+    /// <summary>A Run pressed while a row still scans takes the other run path (T-253): it must hand over its rows too.</summary>
+    [Trait("serves-spec", "SPEC-011")]
+    [Fact]
+    public void UnderReplace_ARunThatWaitedForScans_StillEmptiesTheBinOnce()
+    {
+        using var pump = BulkPumpContext.Install();
+        var probe = new BulkFakeProbe();
+        var engine = new FakeBulkTrimEngine();
+        var vm = new BulkCutViewModel(
+            probe, new ThrowingFakeSplitEngine(), new FakeThumbnailService(), new FakeSettings(), engine,
+            originalDisposer: new RecordingDisposer());
+        var path = MakeVideo("waited.mp4");
+        probe.SetUniform(path, TimeSpan.FromSeconds(60), 6);
+        probe.GateOnly(path);
+        var add = vm.AddFilesAsync(new[] { path });
+        pump.RunUntil(() => add.IsCompleted, BulkPumpContext.Deadline);
+        vm.Items.Single().IntroEnd.Requested = TimeSpan.FromSeconds(13);
+        pump.DrainToEmpty();
+        engine.ResultFactory = (items, _) => new BatchResult(
+            BatchOutcome.Completed,
+            items.Select(i => new BulkTrimItemResult(i, ItemOutcome.Done, i.InputPath, null, Array.Empty<string>()))
+                .ToList());
+        var emptied = 0;
+        vm.EmptyRecycleBinAction = () => emptied++;
+        vm.ConfirmPermanentDeletion = () => true;
+        vm.ConfirmReplaceOriginals = _ => true;
+        vm.AutoDeleteOriginals = true;
+        vm.AutoEmptyRecycleBin = true;
+        vm.ReplaceOriginal = true;
+
+        var run = vm.RunBatchAsync();
+        pump.DrainToEmpty();
+        vm.BatchState.Should().Be(BulkBatchState.WaitingForScans, "precondition: the run waits for the scan");
+        probe.ReleaseScan(path);
+        pump.RunUntil(() => run.IsCompleted, BulkPumpContext.Deadline);
+        pump.DrainToEmpty();
+
+        vm.BatchState.Should().Be(BulkBatchState.Completed, "precondition: the batch ran and was clean");
+        emptied.Should().Be(1);
+    }
+
+    /// <summary>Only the rows of the run that just ended count: a row an earlier run replaced must not carry over.</summary>
+    [Trait("serves-spec", "SPEC-011")]
+    [Fact]
+    public async Task UnderReplace_ARowAnEarlierRunReplaced_DoesNotEmptyTheBinAgain()
+    {
+        var probe = new BulkFakeProbe();
+        var engine = new FakeBulkTrimEngine();
+        var vm = new BulkCutViewModel(
+            probe, new ThrowingFakeSplitEngine(), new FakeThumbnailService(), new FakeSettings(), engine,
+            originalDisposer: new RecordingDisposer());
+        var first = await AddRowAsync(vm, probe, MakeVideo("first.mp4"));
+        engine.ResultFactory = (items, _) => new BatchResult(
+            BatchOutcome.Completed,
+            items.Select(i => new BulkTrimItemResult(i, ItemOutcome.Done, i.InputPath, null, Array.Empty<string>()))
+                .ToList());
+        var emptied = 0;
+        vm.EmptyRecycleBinAction = () => emptied++;
+        vm.ConfirmPermanentDeletion = () => true;
+        vm.ConfirmReplaceOriginals = _ => true;
+        vm.AutoDeleteOriginals = true;
+        vm.AutoEmptyRecycleBin = true;
+        vm.ReplaceOriginal = true;
+
+        await vm.RunBatchAsync();
+        emptied.Should().Be(1, "precondition: the first run binned its original");
+
+        first.IsCheckedByUser = false;
+        var second = await AddRowAsync(vm, probe, MakeVideo("second.mp4"));
+        File.WriteAllText(second.Path + OriginalReplacer.BackupSuffix, "the old file");
+        await vm.RunBatchAsync();
+
+        vm.BatchState.Should().Be(BulkBatchState.Completed, "precondition: the second run was clean");
+        emptied.Should().Be(1, "the second run's only backup was refused");
+    }
+
+    /// <summary>The count is this sweep's own: an earlier sweep that binned something must not carry over.</summary>
+    [Trait("serves-spec", "SPEC-011")]
+    [Theory]
+    [InlineData(true)]    // the list was cleared between the runs
+    [InlineData(false)]   // and kept, the default: the first row is still there, marked as deleted
+    public async Task ASecondRunThatBinsNothing_DoesNotEmptyTheBinAgain(bool clearsTheList)
+    {
+        var probe = new BulkFakeProbe();
+        var engine = new FakeBulkTrimEngine();
+        var vm = new BulkCutViewModel(
+            probe, new ThrowingFakeSplitEngine(), new FakeThumbnailService(), new FakeSettings(), engine,
+            originalDisposer: new RecordingDisposer());
+        var first = await AddRowAsync(vm, probe, MakeVideo("first.mp4"));
+        var output = MakeVideo("first_trimmed.mp4");
+        engine.ResultFactory = (items, _) => new BatchResult(
+            BatchOutcome.Completed,
+            items.Select(i => new BulkTrimItemResult(
+                i, ItemOutcome.Done, i.InputPath == first.Path ? output : i.InputPath + ".never-written.mp4",
+                null, Array.Empty<string>())).ToList());
+        var emptied = 0;
+        vm.EmptyRecycleBinAction = () => emptied++;
+        vm.ConfirmPermanentDeletion = () => true;
+        vm.AutoDeleteOriginals = true;
+        vm.AutoEmptyRecycleBin = true;
+
+        await vm.RunBatchAsync();
+        emptied.Should().Be(1, "precondition: the first run binned its original");
+
+        if (clearsTheList)
+        {
+            vm.Clear();
+        }
+        else
+        {
+            first.IsCheckedByUser = false;
+        }
+
+        await AddRowAsync(vm, probe, MakeVideo("second.mp4"));
+        await vm.RunBatchAsync();
+
+        emptied.Should().Be(1, "the second sweep binned nothing");
+    }
+
     // ---- Defaults: destructive things are off until asked for ---------------------------------------
 
     [Trait("serves-spec", "SPEC-011")]

@@ -1058,17 +1058,18 @@ public sealed class BulkCutViewModel : ObservableObject
     /// the summary on screen, the line is added after it rather than replacing it (T-171 for the automatic sweep,
     /// T-185 for a manual one), and a later manual press replaces the earlier manual line.
     /// </summary>
-    public void DeleteOriginals()
+    /// <returns>How many originals THIS call put into the Recycle Bin (T-283); 0 when it did not run.</returns>
+    public int DeleteOriginals()
     {
         var rows = DeletableOriginals().ToList();
         if (rows.Count == 0 || _originalDisposer is null)
         {
-            return;
+            return 0;
         }
 
         if (!ConfirmDeleteOriginals(rows.Count, rows.Sum(r => r.SizeBefore)))
         {
-            return;
+            return 0;
         }
 
         // T-145: RELEASE OUR OWN HANDLE FIRST. The preview player holds the selected row's file open, so
@@ -1137,6 +1138,7 @@ public sealed class BulkCutViewModel : ObservableObject
         }
 
         RaiseRunState();
+        return binned;
     }
 
     /// <summary>Adds <paramref name="part"/> to the summary line with <c> · </c>, or makes it the line if there is none.</summary>
@@ -1360,8 +1362,13 @@ public sealed class BulkCutViewModel : ObservableObject
     ///
     /// <para>The confirmation is skipped: the checkbox IS the consent, given in advance. The result
     /// summary still says exactly what was binned and what was refused.</para>
+    ///
+    /// <para>The bin is emptied only when an original actually went into it (T-283): one this sweep binned,
+    /// or under Replace originals one the run itself binned. The bin is not this app's own: after a run that
+    /// put nothing in it, emptying it would only destroy other programs' files.</para>
     /// </summary>
-    private void RunAutoDeleteIfArmed()
+    /// <param name="runRows">The rows the batch that just ended was given.</param>
+    private void RunAutoDeleteIfArmed(IReadOnlyList<BulkItemViewModel> runRows)
     {
         if (!AutoDeleteOriginals || BatchState != BulkBatchState.Completed)
         {
@@ -1369,10 +1376,11 @@ public sealed class BulkCutViewModel : ObservableObject
         }
 
         var previousConfirm = ConfirmDeleteOriginals;
+        int binned;
         try
         {
             ConfirmDeleteOriginals = (_, _) => true;   // consent was given by ticking the box
-            DeleteOriginals();   // joins its line to the run's (T-171 I162) - BatchState is Completed here
+            binned = DeleteOriginals();   // joins its line to the run's (T-171 I162) - BatchState is Completed here
         }
         finally
         {
@@ -1381,11 +1389,22 @@ public sealed class BulkCutViewModel : ObservableObject
 
         _runReport = Operation.ResultSummary;   // the automatic sweep is part of what the run did
 
-        if (AutoEmptyRecycleBin)
+        if (AutoEmptyRecycleBin && (binned > 0 || runRows.Any(ReplacedItsOriginalIntoTheBin)))
         {
             EmptyRecycleBin();
         }
     }
+
+    /// <summary>
+    /// Under Replace originals the run itself bins each original, as the backup the swap leaves beside the new
+    /// file (T-122), so the sweep finds nothing to do. That original went into the bin when the backup is gone;
+    /// one the disposer could not remove is still there.
+    /// </summary>
+    private bool ReplacedItsOriginalIntoTheBin(BulkItemViewModel row) =>
+        _originalDisposer is not null
+        && row.RowState == RowState.Done
+        && FileFacts.Same(row.OutputPath, row.Path)
+        && !FileFacts.Exists(row.Path + OriginalReplacer.BackupSuffix);
 
     /// <summary>
     /// T-156 — empty the Recycle Bin so the space is actually freed. Injectable so the destructive step
@@ -3112,7 +3131,7 @@ public sealed class BulkCutViewModel : ObservableObject
         _runReport = BatchState == BulkBatchState.Completed ? Operation.ResultSummary : null;
         RaiseRunState();
 
-        RunAutoDeleteIfArmed();   // T-156 — no-op unless the user armed it, and only on a clean batch
+        RunAutoDeleteIfArmed(rows); // T-156 — no-op unless the user armed it, and only on a clean batch
         RunAutoClearIfArmed(rows); // T-171 — after the delete, never before: the delete acts on the rows
     }
 
@@ -3289,7 +3308,7 @@ public sealed class BulkCutViewModel : ObservableObject
         }
 
         RaiseRunState();
-        RunAutoDeleteIfArmed();    // T-156 — no-op unless armed, and only on a clean batch
+        RunAutoDeleteIfArmed(rows); // T-156 — no-op unless armed, and only on a clean batch
         RunAutoClearIfArmed(rows); // T-171 — the rows the batch cut; a scope row left out is "not in this run"
     }
 
