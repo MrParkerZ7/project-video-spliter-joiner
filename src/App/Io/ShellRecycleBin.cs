@@ -6,7 +6,8 @@ using System.Threading;
 namespace VideoSplitJoiner.App.Io;
 
 /// <summary>
-/// Sends a file to the Windows Recycle Bin <b>without ever showing a dialog</b> (T-155).
+/// Sends a file to the Windows Recycle Bin <b>without ever showing a dialog</b> (T-155), and <b>never deletes it
+/// for good</b> (T-292): where Windows could not keep the file, it stays where it is.
 ///
 /// <para><b>Why not the framework helper.</b> <c>Microsoft.VisualBasic.FileIO.FileSystem.DeleteFile</c>
 /// takes a <c>UIOption</c> with exactly two values — <c>AllDialogs</c> and <c>OnlyErrorDialogs</c>. There
@@ -14,45 +15,30 @@ namespace VideoSplitJoiner.App.Io;
 /// locked, which is what made "Delete originals" interrupt the user on <i>every</i> run. It cannot be
 /// configured away, so the API had to go.</para>
 ///
-/// <para><c>SHFileOperation</c> with <c>FOF_SILENT | FOF_NOCONFIRMATION | FOF_NOERRORUI</c> does the same
-/// job and returns a <b>result code</b> instead. That is strictly better here: the screen already reports
-/// "Sent N to the Recycle Bin. Still in use: …" in its own words, so it never needed Windows to tell the
-/// user anything — and a failure it can describe beats a modal it cannot control.</para>
+/// <para><b>Why not <c>SHFileOperation</c>.</b> It replaced the helper, and silently destroys what it cannot
+/// recycle: a file on a network share was gone for good while the screen said it was in the bin. The delete now
+/// goes through <see cref="ShellFileOperation"/>, which lets the shell say first, after
+/// <see cref="RecycleBinLimits"/> has weighed the file against the drive's bin.</para>
 /// </summary>
 internal static class ShellRecycleBin
 {
-    private const int FO_DELETE = 0x0003;
+    private const uint FOF_SILENT = 0x0004;            // no progress UI
+    private const uint FOF_NOCONFIRMATION = 0x0010;    // no "are you sure"
+    private const uint FOF_ALLOWUNDO = 0x0040;         // THIS is what makes it recycle rather than delete
+    private const uint FOF_NOERRORUI = 0x0400;         // no error dialog — the point of the exercise
+    private const uint FOF_NOCONFIRMMKDIR = 0x0200;
+    private const uint FOFX_RECYCLEONDELETE = 0x00080000;
+    private const uint FOFX_EARLYFAILURE = 0x00100000;
 
-    private const ushort FOF_SILENT = 0x0004;            // no progress UI
-    private const ushort FOF_NOCONFIRMATION = 0x0010;    // no "are you sure"
-    private const ushort FOF_ALLOWUNDO = 0x0040;         // THIS is what makes it recycle rather than delete
-    private const ushort FOF_NOERRORUI = 0x0400;         // no error dialog — the point of the exercise
-    private const ushort FOF_NOCONFIRMMKDIR = 0x0200;
-
-    // NOTE: no Pack. SHFILEOPSTRUCT must use the platform's NATURAL alignment — forcing Pack = 1 removes
-    // the 4 bytes of padding after wFunc on x64, so shell32 reads pFrom from the wrong offset and
-    // dereferences garbage. That is an AccessViolationException that takes the whole process with it, and
-    // it killed the test host on the first run of this file.
-    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
-    private struct SHFILEOPSTRUCT
-    {
-        public IntPtr hwnd;
-        public uint wFunc;
-        [MarshalAs(UnmanagedType.LPWStr)] public string pFrom;
-        [MarshalAs(UnmanagedType.LPWStr)] public string? pTo;
-        public ushort fFlags;
-        [MarshalAs(UnmanagedType.Bool)] public bool fAnyOperationsAborted;
-        public IntPtr hNameMappings;
-        [MarshalAs(UnmanagedType.LPWStr)] public string? lpszProgressTitle;
-    }
-
-    [DllImport("shell32.dll", CharSet = CharSet.Unicode, SetLastError = false)]
-    private static extern int SHFileOperationW(ref SHFILEOPSTRUCT lpFileOp);
+    private const uint RecycleFlags =
+        FOF_ALLOWUNDO | FOF_SILENT | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_NOCONFIRMMKDIR
+        | FOFX_RECYCLEONDELETE | FOFX_EARLYFAILURE;
 
     /// <summary>
-    /// Try to bin <paramref name="path"/>. Returns true when the file is genuinely gone afterwards.
+    /// Try to bin <paramref name="path"/>. Returns true when the file is genuinely gone afterwards, and false,
+    /// with the file untouched, when the bin cannot take it (<see cref="WhyNotRecyclable"/>).
     ///
-    /// <para>Verified rather than assumed: <c>SHFileOperation</c> can report success in cases where the
+    /// <para>Verified rather than assumed: the shell can report success in cases where the
     /// file survives, and the caller's summary claims a count to the user — so the check is "is it
     /// actually gone", the same discipline the delete-originals sweep already applies.</para>
     ///
@@ -76,9 +62,20 @@ internal static class ShellRecycleBin
                 return true;
             }
 
-            if (RecycleOnce(path) && !File.Exists(path))
+            if (RecycleBinLimits.WhyNot(path) is not null)
+            {
+                return false;   // Windows would destroy it, and no retry changes that
+            }
+
+            var answer = RecycleOnce(path);
+            if (!File.Exists(path))
             {
                 return true;
+            }
+
+            if (answer == ShellDeleteAnswer.WouldDestroy)
+            {
+                return false;
             }
 
             if (attempt < attempts - 1)
@@ -88,6 +85,33 @@ internal static class ShellRecycleBin
         }
 
         return !File.Exists(path);
+    }
+
+    /// <summary>
+    /// Why this file would be left where it is rather than binned, in words for the user, or null when the bin can
+    /// take it (T-292). Deletes nothing.
+    /// </summary>
+    public static string? WhyNotRecyclable(string path)
+    {
+        try
+        {
+            if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
+            {
+                return null;
+            }
+
+            if (RecycleBinLimits.WhyNot(path) is { } limit)
+            {
+                return limit;
+            }
+
+            var answer = ShellFileOperation.Delete(Path.GetFullPath(path), RecycleFlags, askOnly: true);
+            return answer == ShellDeleteAnswer.WouldDestroy ? RecycleBinLimits.NoBinThere : null;
+        }
+        catch (Exception)
+        {
+            return null;   // a diagnostic must never break the message it feeds
+        }
     }
 
     [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
@@ -122,31 +146,16 @@ internal static class ShellRecycleBin
         }
     }
 
-    private static bool RecycleOnce(string path)
+    private static ShellDeleteAnswer RecycleOnce(string path)
     {
         try
         {
-            var op = new SHFILEOPSTRUCT
-            {
-                hwnd = IntPtr.Zero,
-                wFunc = FO_DELETE,
-
-                // pFrom is a DOUBLE-null-terminated list. One trailing '\0' comes from the marshaller,
-                // so the string itself must supply the other; without it the call reads past the buffer.
-                pFrom = path + "\0",
-                pTo = null,
-                fFlags = FOF_ALLOWUNDO | FOF_SILENT | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_NOCONFIRMMKDIR,
-                fAnyOperationsAborted = false,
-                hNameMappings = IntPtr.Zero,
-                lpszProgressTitle = null,
-            };
-
-            return SHFileOperationW(ref op) == 0 && !op.fAnyOperationsAborted;
+            return ShellFileOperation.Delete(Path.GetFullPath(path), RecycleFlags, askOnly: false);
         }
         catch (Exception)
         {
-            // A P/Invoke failure must not fail the run — the caller reports the file as still in use.
-            return false;
+            // A shell failure must not fail the run — the caller reports the file as still in use.
+            return ShellDeleteAnswer.NotAsked;
         }
     }
 }

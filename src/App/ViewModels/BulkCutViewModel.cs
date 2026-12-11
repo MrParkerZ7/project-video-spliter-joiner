@@ -1116,11 +1116,36 @@ public sealed class BulkCutViewModel : ObservableObject
         // for which one; "still in use" without a culprit leaves them unable to do anything about it
         // (T-155). The holder is looked up only for files that actually failed, so the common path pays
         // nothing.
-        var line = refusedPaths.Count == 0
+        // T-292: a file can also be left behind because the bin cannot take it at all (a network share, one larger
+        // than the bin). That is not "in use", and the disposer is what knows it.
+        var unbinnable = new List<(string Kept, string Why)>();
+        var inUse = new List<string>();
+        foreach (var path in refusedPaths)
+        {
+            if (WhyTheBinCannotTake(path) is { } why)
+            {
+                unbinnable.Add((path, why));
+            }
+            else
+            {
+                inUse.Add(path);
+            }
+        }
+
+        var left = new List<string>();
+        if (unbinnable.Count > 0)
+        {
+            left.Add($"Not moved to the Recycle Bin, still on disk: {DescribeUnbinnable(unbinnable)}");
+        }
+
+        if (inUse.Count > 0)
+        {
+            left.Add($"Still in use: {DescribeRefusals(inUse)}");
+        }
+
+        var line = left.Count == 0
             ? string.Create(CultureInfo.InvariantCulture, $"Sent {binned} original(s) to the Recycle Bin")
-            : string.Create(
-                CultureInfo.InvariantCulture,
-                $"Sent {binned} to the Recycle Bin. Still in use: {DescribeRefusals(refusedPaths)}");
+            : string.Create(CultureInfo.InvariantCulture, $"Sent {binned} to the Recycle Bin. {string.Join(". ", left)}");
 
         // T-171 / T-185: while a clean run's report is still the summary on screen, the sweep's line JOINS it — the
         // automatic sweep and a manual one alike. The list may already be cleared, so replacing the summary would leave
@@ -1160,6 +1185,58 @@ public sealed class BulkCutViewModel : ObservableObject
     /// </summary>
     internal Func<string, IReadOnlyList<string>> LookupFileHolders { get; set; } =
         VideoSplitJoiner.App.Io.FileLockOwner.WhoIsHolding;
+
+    private string? WhyTheBinCannotTake(string path)
+    {
+        try
+        {
+            return _originalDisposer?.WhyItStays(path);
+        }
+        catch
+        {
+            return null;   // a diagnostic must never break the message it decorates
+        }
+    }
+
+    /// <summary>"a.mp4, b.mp4 (no Recycle Bin there, as on a network share)" — the names under each reason (T-292).</summary>
+    private static string DescribeUnbinnable(IEnumerable<(string Kept, string Why)> files)
+        => string.Join(
+            "; ",
+            files.GroupBy(f => f.Why, StringComparer.Ordinal)
+                .Select(g => $"{string.Join(", ", g.Select(f => System.IO.Path.GetFileName(f.Kept)))} ({g.Key})"));
+
+    /// <summary>
+    /// T-292 — under Replace originals the run bins each old file itself, as the swap's backup. One the bin cannot
+    /// take stays beside the video, and the run's report says so.
+    /// </summary>
+    private void ReportBackupsTheBinCouldNotTake(IReadOnlyList<BulkItemViewModel> ran)
+    {
+        var kept = new List<(string Kept, string Why)>();
+        foreach (var row in ran)
+        {
+            if (row.RowState != RowState.Done || !FileFacts.Same(row.OutputPath, row.Path))
+            {
+                continue;
+            }
+
+            var backup = row.Path + OriginalReplacer.BackupSuffix;
+            if (FileFacts.Exists(backup) && WhyTheBinCannotTake(backup) is { } why)
+            {
+                kept.Add((backup, why));
+            }
+        }
+
+        if (kept.Count == 0)
+        {
+            return;
+        }
+
+        AppendToRunSummary($"Not moved to the Recycle Bin, still beside the video: {DescribeUnbinnable(kept)}");
+        if (BatchState == BulkBatchState.Completed)
+        {
+            _runReport = Operation.ResultSummary;   // part of what the run did
+        }
+    }
 
     private string DescribeRefusals(IEnumerable<string> refusedPaths)
         => string.Join(
@@ -1858,9 +1935,16 @@ public sealed class BulkCutViewModel : ObservableObject
         _runReport = Operation.ResultSummary;   // what the clear took away is part of the report; what stays is not
 
         var kept = new List<string>();
-        if (refused.Count > 0)
+        var unbinnable = refused.Count(r => WhyTheBinCannotTake(r.Path) is not null);
+        var held = refused.Count - unbinnable;
+        if (held > 0)
         {
-            kept.Add(string.Create(CultureInfo.InvariantCulture, $"{refused.Count} original{Plural(refused.Count)} still in use"));
+            kept.Add(string.Create(CultureInfo.InvariantCulture, $"{held} original{Plural(held)} still in use"));
+        }
+
+        if (unbinnable > 0)
+        {
+            kept.Add(string.Create(CultureInfo.InvariantCulture, $"{unbinnable} original{Plural(unbinnable)} the Recycle Bin cannot take"));
         }
 
         if (notInRun > 0)
@@ -3131,6 +3215,7 @@ public sealed class BulkCutViewModel : ObservableObject
         _runReport = BatchState == BulkBatchState.Completed ? Operation.ResultSummary : null;
         RaiseRunState();
 
+        ReportBackupsTheBinCouldNotTake(rows); // T-292
         RunAutoDeleteIfArmed(rows); // T-156 — no-op unless the user armed it, and only on a clean batch
         RunAutoClearIfArmed(rows); // T-171 — after the delete, never before: the delete acts on the rows
     }
@@ -3308,6 +3393,7 @@ public sealed class BulkCutViewModel : ObservableObject
         }
 
         RaiseRunState();
+        ReportBackupsTheBinCouldNotTake(rows); // T-292
         RunAutoDeleteIfArmed(rows); // T-156 — no-op unless armed, and only on a clean batch
         RunAutoClearIfArmed(rows); // T-171 — the rows the batch cut; a scope row left out is "not in this run"
     }

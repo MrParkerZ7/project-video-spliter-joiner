@@ -385,7 +385,12 @@ public sealed class SplitViewModel : ObservableObject
 
         var name = System.IO.Path.GetFileName(source);
 
-        if (FileFacts.Exists(source))
+        if (FileFacts.Exists(source) && WhyTheBinCannotTake(source) is { } why)
+        {
+            // T-292: not "in use" - the bin cannot take this file at all, so it was left alone.
+            StatusText = $"{name} was not moved to the Recycle Bin and is still on disk: {why}.";
+        }
+        else if (FileFacts.Exists(source))
         {
             // T-155's lesson: name who is holding it. If the holder is ours that is a bug with an
             // address; if it is a scanner or the shell's thumbnail cache, no self-release would ever
@@ -410,6 +415,18 @@ public sealed class SplitViewModel : ObservableObject
     /// </summary>
     internal Func<string, IReadOnlyList<string>> LookupFileHolders { get; set; } =
         VideoSplitJoiner.App.Io.FileLockOwner.WhoIsHolding;
+
+    private string? WhyTheBinCannotTake(string path)
+    {
+        try
+        {
+            return _originalDisposer?.WhyItStays(path);
+        }
+        catch
+        {
+            return null;   // a diagnostic must never break the message it feeds
+        }
+    }
 
     private IReadOnlyList<string> SafeHolders(string path)
     {

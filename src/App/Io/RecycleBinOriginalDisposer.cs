@@ -17,9 +17,12 @@ namespace VideoSplitJoiner.App.Io;
 /// <c>UIOption</c> offers only <c>AllDialogs</c> or <c>OnlyErrorDialogs</c> — there is no silent option.
 /// Every locked file therefore raised a Windows dialog, on every run, which a user reported as
 /// interrupting a feature that otherwise worked. It now goes through <see cref="ShellRecycleBin"/>
-/// (<c>SHFileOperation</c> with <c>FOF_SILENT | FOF_NOERRORUI | FOF_NOCONFIRMATION</c>), which returns a
+/// (the shell, with <c>FOF_SILENT | FOF_NOERRORUI | FOF_NOCONFIRMATION</c>), which returns a
 /// result instead of showing anything. The Bulk Cut screen already names what it could not remove
 /// ("Still in use: …"), so the app was always the better place to say so.</para>
+///
+/// <para><b>T-292 — never for good.</b> A file the bin cannot take (on a network share, larger than the bin, or on a
+/// drive whose bin is off) is left where it is, and <see cref="WhyItStays"/> says which.</para>
 /// </summary>
 public sealed class RecycleBinOriginalDisposer : IOriginalDisposer
 {
@@ -38,4 +41,6 @@ public sealed class RecycleBinOriginalDisposer : IOriginalDisposer
             // to it can never turn a stray backup into a failed run.
         }
     }
+
+    public string? WhyItStays(string path) => ShellRecycleBin.WhyNotRecyclable(path);
 }

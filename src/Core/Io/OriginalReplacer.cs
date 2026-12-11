@@ -1,4 +1,5 @@
 using System;
+using System.Globalization;
 using System.IO;
 
 namespace VideoSplitJoiner.Core.Io;
@@ -39,18 +40,7 @@ public sealed class OriginalReplacer
     public void Replace(string producedFile, string originalPath)
     {
         var backup = originalPath + BackupSuffix;
-
-        try
-        {
-            if (File.Exists(backup))
-            {
-                File.Delete(backup); // A stale backup from an earlier interrupted run.
-            }
-        }
-        catch
-        {
-            // Non-fatal — File.Replace/the fallback will surface a real problem below.
-        }
+        SetAsideEarlierBackup(backup);
 
         try
         {
@@ -73,5 +63,30 @@ public sealed class OriginalReplacer
         }
 
         _disposer.DisposeOriginalBackup(backup);
+    }
+
+    /// <summary>
+    /// A backup already under the usual name is moved to the next free one (<c>.vsj-original-2</c>), never deleted
+    /// (T-292): where the Recycle Bin cannot take a backup it stays beside the video, and it may be the only copy
+    /// of that earlier file. If it cannot be moved this throws with nothing replaced, since
+    /// <see cref="File.Replace(string,string,string)"/> would write over it.
+    /// </summary>
+    private static void SetAsideEarlierBackup(string backup)
+    {
+        if (!File.Exists(backup))
+        {
+            return;
+        }
+
+        var number = 2;
+        string aside;
+        do
+        {
+            aside = backup + "-" + number.ToString(CultureInfo.InvariantCulture);
+            number++;
+        }
+        while (File.Exists(aside) || Directory.Exists(aside));
+
+        File.Move(backup, aside);
     }
 }

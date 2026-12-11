@@ -309,6 +309,31 @@ public sealed class SplitDeleteOriginalTests : IDisposable
         public void DisposeOriginalBackup(string backupPath) => throw new IOException("nope");
     }
 
+    [Trait("serves-spec", "SPEC-010")]
+    [Fact]
+    public async Task ASourceTheBinCannotTake_StaysAndSaysWhy()
+    {
+        var (_, _, source, _) = await SplitInto(2);
+        var vm = await RebuildWith(new NoBinDisposer(), source);
+
+        vm.ConfirmDeleteOriginal = (_, _) => true;
+        vm.DeleteOriginal();
+
+        File.Exists(source).Should().BeTrue();
+        vm.StatusText.Should().Be(
+            "source.mp4 was not moved to the Recycle Bin and is still on disk: larger than the drive's Recycle Bin.");
+    }
+
+    /// <summary>T-292: leaves the file and says why, as the real one does for a file larger than the bin.</summary>
+    private sealed class NoBinDisposer : IOriginalDisposer
+    {
+        public void DisposeOriginalBackup(string backupPath)
+        {
+        }
+
+        public string? WhyItStays(string path) => "larger than the drive's Recycle Bin";
+    }
+
     private async Task<SplitViewModel> RebuildWith(IOriginalDisposer disposer, string source)
     {
         var parts = new[] { Make("r1.mp4"), Make("r2.mp4") };

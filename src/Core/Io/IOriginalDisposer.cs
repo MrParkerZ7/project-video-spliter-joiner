@@ -17,6 +17,13 @@ public interface IOriginalDisposer
     /// fail the run (the user's trimmed output is already safely in place).
     /// </summary>
     void DisposeOriginalBackup(string backupPath);
+
+    /// <summary>
+    /// Why this disposer leaves the file at <paramref name="path"/> where it is, in a few words for the user
+    /// (T-292: "larger than the drive's Recycle Bin"). Null when it has no reason of its own: a file still there is
+    /// then taken to be in use. Asking changes nothing.
+    /// </summary>
+    string? WhyItStays(string path) => null;
 }
 
 /// <summary>

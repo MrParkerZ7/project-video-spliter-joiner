@@ -204,15 +204,68 @@ public sealed class OriginalReplacerTests
 
             Action act = () => new OriginalReplacer(disposer).Replace(produced, original);
             act.Should().NotThrow(
-                "a leftover .vsj-original from an earlier interrupted run is swept, never a reason to fail");
+                "a leftover .vsj-original from an earlier run is set aside, never a reason to fail");
 
             File.ReadAllText(original).Should().Be(
                 ProducedContent, "the trimmed output took the original's place");
             File.ReadAllText(Backup(original)).Should().Be(
                 OriginalContent,
                 "the backup holds THIS run's original, not the stale bytes of the interrupted one");
+            File.ReadAllText(Backup(original) + "-2").Should().Be(
+                "stale-from-a-crashed-run",
+                "T-292: it may be the only copy of that earlier file, so it is renamed, never deleted");
             disposer.Disposed.Should().ContainSingle(
-                "one swap, one backup — the stale file is swept, not handed over as a second one");
+                "one swap, one backup — the older file is not handed over as a second one");
+        }
+        finally { Cleanup(dir); }
+    }
+
+    /// <summary>T-292: where the bin cannot take a backup it stays, and the next replace must not destroy it.</summary>
+    [Trait("serves-spec", "SPEC-002")]
+    [Fact]
+    public void ReplacingTheSameFileAgain_KeepsEveryEarlierBackup()
+    {
+        var dir = NewDir();
+        try
+        {
+            var (original, produced) = Fixture(dir);
+            var replacer = new OriginalReplacer(new KeepOriginalBackupDisposer());
+
+            replacer.Replace(produced, original);
+            File.WriteAllText(produced, "second");
+            replacer.Replace(produced, original);
+            File.WriteAllText(produced, "third");
+            replacer.Replace(produced, original);
+
+            File.ReadAllText(original).Should().Be("third");
+            File.ReadAllText(Backup(original)).Should().Be("second", "the usual name holds the newest backup");
+            File.ReadAllText(Backup(original) + "-2").Should().Be(OriginalContent, "the first original survives");
+            File.ReadAllText(Backup(original) + "-3").Should().Be(ProducedContent);
+        }
+        finally { Cleanup(dir); }
+    }
+
+    [Trait("serves-spec", "SPEC-002")]
+    [Fact]
+    public void AnEarlierBackupThatCannotBeMoved_StopsTheReplace_WithNothingTouched()
+    {
+        var dir = NewDir();
+        try
+        {
+            var (original, produced) = Fixture(dir);
+            File.WriteAllText(Backup(original), "the earlier file");
+            var disposer = new RecordingDisposer();
+
+            using (new FileStream(Backup(original), FileMode.Open, FileAccess.Read, FileShare.None))
+            {
+                Action act = () => new OriginalReplacer(disposer).Replace(produced, original);
+                act.Should().Throw<IOException>("writing over the held backup would destroy it");
+            }
+
+            File.ReadAllText(original).Should().Be(OriginalContent);
+            File.ReadAllText(Backup(original)).Should().Be("the earlier file");
+            File.Exists(produced).Should().BeTrue("nothing was consumed");
+            disposer.Disposed.Should().BeEmpty();
         }
         finally { Cleanup(dir); }
     }

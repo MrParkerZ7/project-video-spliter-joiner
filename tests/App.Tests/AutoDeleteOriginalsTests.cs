@@ -223,6 +223,18 @@ public sealed class AutoDeleteOriginalsTests
         public void DisposeOriginalBackup(string backupPath) => throw new IOException("in use");
     }
 
+    /// <summary>T-292: leaves every file and says why, as the real one does on a network share.</summary>
+    private sealed class NoBinDisposer : IOriginalDisposer
+    {
+        public const string Why = "no Recycle Bin there, as on a network share";
+
+        public void DisposeOriginalBackup(string backupPath)
+        {
+        }
+
+        public string? WhyItStays(string path) => Why;
+    }
+
     /// <summary>Bins the named files and refuses every other one.</summary>
     private sealed class PartlyRefusingDisposer : IOriginalDisposer
     {
@@ -245,7 +257,8 @@ public sealed class AutoDeleteOriginalsTests
     /// <c>_trimmed</c> file beside it.
     /// </summary>
     private async Task<(BulkCutViewModel Vm, int Emptied)> RunArmedBatchAsync(
-        IOriginalDisposer? disposer, string[] names, Func<string, string?>? outputFor = null, bool replace = false)
+        IOriginalDisposer? disposer, string[] names, Func<string, string?>? outputFor = null, bool replace = false,
+        bool autoClear = false)
     {
         var probe = new BulkFakeProbe();
         var engine = new FakeBulkTrimEngine();
@@ -274,6 +287,7 @@ public sealed class AutoDeleteOriginalsTests
         vm.AutoDeleteOriginals = true;
         vm.AutoEmptyRecycleBin = true;
         vm.AutoEmptyRecycleBin.Should().BeTrue("precondition: both are armed");
+        vm.AutoClearAfterRun = autoClear;
         if (replace)
         {
             vm.ConfirmReplaceOriginals = _ => true;
@@ -284,6 +298,41 @@ public sealed class AutoDeleteOriginalsTests
 
         vm.BatchState.Should().Be(BulkBatchState.Completed, "precondition: the batch was clean, so the sweep ran");
         return (vm, emptied);
+    }
+
+    [Trait("serves-spec", "SPEC-011")]
+    [Fact]
+    public async Task AFileTheBinCannotTake_IsReportedWithTheReason_AndTheBinIsNotEmptied()
+    {
+        var (vm, emptied) = await RunArmedBatchAsync(new NoBinDisposer(), new[] { "a.mp4", "b.mp4" });
+
+        emptied.Should().Be(0, "neither went into the bin, so emptying it would only destroy other files");
+        vm.Operation.ResultSummary.Should().Contain(
+            $"Sent 0 to the Recycle Bin. Not moved to the Recycle Bin, still on disk: a.mp4, b.mp4 ({NoBinDisposer.Why})");
+        vm.Operation.ResultSummary.Should().NotContain("in use", "nothing is holding them");
+        File.Exists(Path.Combine(_dir, "a.mp4")).Should().BeTrue();
+    }
+
+    [Trait("serves-spec", "SPEC-011")]
+    [Fact]
+    public async Task AFileTheBinCannotTake_StaysInTheList_AndAutoClearSaysWhy()
+    {
+        var (vm, _) = await RunArmedBatchAsync(new NoBinDisposer(), new[] { "a.mp4" }, autoClear: true);
+
+        vm.Items.Should().ContainSingle("its original is still there to be dealt with");
+        vm.Operation.ResultSummary.Should().Contain("Kept in the list: 1 original the Recycle Bin cannot take");
+    }
+
+    [Trait("serves-spec", "SPEC-011")]
+    [Fact]
+    public async Task UnderReplace_ABackupTheBinCannotTake_IsReported_AndTheBinIsNotEmptied()
+    {
+        var (vm, emptied) = await RunArmedBatchAsync(
+            new NoBinDisposer(), new[] { "a.mp4" }, Replaced("a.mp4"), replace: true);
+
+        emptied.Should().Be(0);
+        vm.Operation.ResultSummary.Should().Contain(
+            $"Not moved to the Recycle Bin, still beside the video: a.mp4.vsj-original ({NoBinDisposer.Why})");
     }
 
     [Trait("serves-spec", "SPEC-011")]
@@ -479,6 +528,46 @@ public sealed class AutoDeleteOriginalsTests
 
         vm.BatchState.Should().Be(BulkBatchState.Completed, "precondition: the batch ran and was clean");
         emptied.Should().Be(1);
+    }
+
+    /// <summary>T-292: the same run path must report a backup the bin cannot take.</summary>
+    [Trait("serves-spec", "SPEC-011")]
+    [Fact]
+    public void UnderReplace_ARunThatWaitedForScans_ReportsABackupTheBinCannotTake()
+    {
+        using var pump = BulkPumpContext.Install();
+        var probe = new BulkFakeProbe();
+        var engine = new FakeBulkTrimEngine();
+        var vm = new BulkCutViewModel(
+            probe, new ThrowingFakeSplitEngine(), new FakeThumbnailService(), new FakeSettings(), engine,
+            originalDisposer: new NoBinDisposer());
+        var path = MakeVideo("kept.mp4");
+        probe.SetUniform(path, TimeSpan.FromSeconds(60), 6);
+        probe.GateOnly(path);
+        var add = vm.AddFilesAsync(new[] { path });
+        pump.RunUntil(() => add.IsCompleted, BulkPumpContext.Deadline);
+        vm.Items.Single().IntroEnd.Requested = TimeSpan.FromSeconds(13);
+        pump.DrainToEmpty();
+        engine.ResultFactory = (items, _) =>
+        {
+            File.WriteAllText(path + OriginalReplacer.BackupSuffix, "the old file");
+            return new BatchResult(
+                BatchOutcome.Completed,
+                items.Select(i => new BulkTrimItemResult(i, ItemOutcome.Done, i.InputPath, null, Array.Empty<string>()))
+                    .ToList());
+        };
+        vm.ConfirmReplaceOriginals = _ => true;
+        vm.ReplaceOriginal = true;
+
+        var run = vm.RunBatchAsync();
+        pump.DrainToEmpty();
+        vm.BatchState.Should().Be(BulkBatchState.WaitingForScans, "precondition: the run waits for the scan");
+        probe.ReleaseScan(path);
+        pump.RunUntil(() => run.IsCompleted, BulkPumpContext.Deadline);
+        pump.DrainToEmpty();
+
+        vm.Operation.ResultSummary.Should().Contain(
+            $"Not moved to the Recycle Bin, still beside the video: kept.mp4.vsj-original ({NoBinDisposer.Why})");
     }
 
     /// <summary>Only the rows of the run that just ended count: a row an earlier run replaced must not carry over.</summary>

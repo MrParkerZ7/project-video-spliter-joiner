@@ -265,7 +265,7 @@ public sealed class ReplaceOriginalSafetyTests
 
             Func<Task> act = () => engine.SplitAsync(ReplaceRequest(input));
             await act.Should().NotThrowAsync(
-                "a leftover .vsj-original from an earlier interrupted run is swept, never a reason to fail");
+                "a leftover .vsj-original from an earlier run is set aside, never a reason to fail");
 
             File.ReadAllText(input).Should().NotBe(OriginalContent, "the trimmed output took the original's place");
             File.Exists(backup).Should().BeTrue(
@@ -273,6 +273,7 @@ public sealed class ReplaceOriginalSafetyTests
             File.ReadAllText(backup).Should().Be(
                 OriginalContent,
                 "the backup holds THIS run's original, not the stale bytes of the interrupted one");
+            File.ReadAllText(backup + "-2").Should().Be("stale-from-a-crashed-run", "T-292: never deleted");
             disposer.Disposed.Should().ContainSingle("one replace produced exactly one backup")
                 .Which.Should().EndWith(".vsj-original");
         }

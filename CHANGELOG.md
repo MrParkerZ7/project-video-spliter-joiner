@@ -21,6 +21,11 @@ goal; `0.1.0` is the first end-to-end, shippable cut.
   starting from 0:00 each time. A video with no intro-end still opens at the start.
 
 ### Fixed
+- **A file the Recycle Bin cannot take is no longer deleted for good.** On a network share, on a drive whose Recycle Bin
+  is turned off, or with a video bigger than the Recycle Bin, Windows deleted the original outright while the app said it
+  was in the bin. It now stays where it is and the app says why. This covers Delete originals, Auto-delete, the Split
+  screen's Delete original and Replace originals, where the old file stays beside the new one as `.vsj-original`.
+  Replacing that video again keeps the older copy too (`.vsj-original-2`) instead of deleting it.
 - **A thumbnail is no longer lost when a virus scan or the search indexer holds the new picture for a moment.** The app gave
   up after about a tenth of a second; it now keeps trying for a second.
 - **A cancelled Exact cut no longer leaves a `.vsj-smartcut-…` folder beside your video.** The cancelled ffmpeg, or a virus
