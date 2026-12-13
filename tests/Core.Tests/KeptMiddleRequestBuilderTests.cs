@@ -49,7 +49,8 @@ public class KeptMiddleRequestBuilderTests
 
             req.CutPoints.Should().Equal(TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(8));
             req.OutputDir.Should().Be(Path.GetDirectoryName(Path.GetFullPath(effective)));
-            req.NamingPattern.Should().Be("clip_trimmed.mp4", "the literal file name (no {index}) lands the segment verbatim");
+            req.NamingPattern.Should().Be("clip_trimmed.mp4", "the literal file name lands the segment verbatim");
+            req.NamingPatternIsLiteral.Should().BeTrue("T-294: a resolved name is never expanded");
             req.SelectedSegmentIndices.Should().Equal(2);
             req.Overwrite.Should().BeFalse();
         }

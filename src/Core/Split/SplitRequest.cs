@@ -30,13 +30,19 @@ namespace VideoSplitJoiner.Core.Split;
 /// deduped and clamped to the planned range; any out-of-range index is ignored. An empty (non-null)
 /// list selects nothing and is rejected as an invalid request.
 /// </param>
+/// <param name="NamingPatternIsLiteral">
+/// When true, <paramref name="NamingPattern"/> is a finished file name and is used as it is: no token in it is
+/// expanded (T-294). A caller that already resolved the output path sets it, since a video's own name may hold
+/// <c>{index}</c>, <c>{ext}</c> or <c>{name}</c>.
+/// </param>
 public sealed record SplitRequest(
     string InputPath,
     IReadOnlyList<TimeSpan> CutPoints,
     string OutputDir,
     string NamingPattern = SplitRequest.DefaultNamingPattern,
     bool Overwrite = false,
-    IReadOnlyList<int>? SelectedSegmentIndices = null)
+    IReadOnlyList<int>? SelectedSegmentIndices = null,
+    bool NamingPatternIsLiteral = false)
 {
     /// <summary>Default segment filename template: <c>&lt;name&gt;_part01.mp4</c>, etc.</summary>
     public const string DefaultNamingPattern = "{name}_part{index:00}{ext}";

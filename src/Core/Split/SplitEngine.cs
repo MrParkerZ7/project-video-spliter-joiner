@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Text.RegularExpressions;
 using VideoSplitJoiner.Core.Errors;
 using VideoSplitJoiner.Core.Ffmpeg;
 using VideoSplitJoiner.Core.Io;
@@ -744,9 +745,13 @@ public sealed class SplitEngine : ISplitEngine
 
     private static string ResolveOutputPath(SplitRequest req, int oneBasedIndex)
     {
-        var name = Path.GetFileNameWithoutExtension(req.InputPath);
-        var ext = GetOutputExtension(req);
-        var fileName = ApplyNamingPattern(req.NamingPattern, name, ext, oneBasedIndex);
+        var fileName = req.NamingPatternIsLiteral
+            ? req.NamingPattern // T-294: a finished name, never expanded.
+            : ApplyNamingPattern(
+                req.NamingPattern,
+                Path.GetFileNameWithoutExtension(req.InputPath),
+                GetOutputExtension(req),
+                oneBasedIndex);
         return Path.GetFullPath(Path.Combine(req.OutputDir, fileName));
     }
 
@@ -759,36 +764,23 @@ public sealed class SplitEngine : ISplitEngine
     /// <summary>
     /// Render a segment filename from the pattern. Supports <c>{name}</c>, <c>{ext}</c>,
     /// <c>{index}</c> and a zero-padded form <c>{index:00}</c> / <c>{index:000}</c>.
+    /// The pattern is read once: what a token inserts is never expanded again (T-294).
     /// </summary>
     internal static string ApplyNamingPattern(string pattern, string name, string ext, int index)
     {
         var effective = string.IsNullOrWhiteSpace(pattern) ? SplitRequest.DefaultNamingPattern : pattern;
 
-        var result = effective
-            .Replace("{name}", name, StringComparison.Ordinal)
-            .Replace("{ext}", ext, StringComparison.Ordinal);
-
-        // Zero-padded index: {index:00} → pad count == number of zeros.
-        var open = result.IndexOf("{index:", StringComparison.Ordinal);
-        while (open >= 0)
+        return NamingTokens.Replace(effective, token => token.Value switch
         {
-            var close = result.IndexOf('}', open);
-            if (close < 0)
-            {
-                break;
-            }
-
-            var spec = result.Substring(open + "{index:".Length, close - (open + "{index:".Length));
-            var width = spec.Length; // e.g. "00" → width 2
-            var rendered = index.ToString(CultureInfo.InvariantCulture).PadLeft(width, '0');
-            result = result.Remove(open, close - open + 1).Insert(open, rendered);
-            open = result.IndexOf("{index:", StringComparison.Ordinal);
-        }
-
-        // Plain index.
-        result = result.Replace("{index}", index.ToString(CultureInfo.InvariantCulture), StringComparison.Ordinal);
-        return result;
+            "{name}" => name,
+            "{ext}" => ext,
+            // {index} pads to nothing; {index:00} pads to the number of characters after the colon.
+            _ => index.ToString(CultureInfo.InvariantCulture).PadLeft(token.Groups["pad"].Length, '0'),
+        });
     }
+
+    private static readonly Regex NamingTokens =
+        new(@"\{name\}|\{ext\}|\{index(?::(?<pad>[^{}]*))?\}", RegexOptions.CultureInvariant);
 
     /// <summary>
     /// A minimal SYNCHRONOUS <see cref="IProgress{T}"/> — invokes the handler inline on the reporting

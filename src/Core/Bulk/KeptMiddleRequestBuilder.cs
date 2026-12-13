@@ -74,9 +74,9 @@ public sealed class KeptMiddleRequestBuilder : IBulkTrimRequestBuilder
             ? new[] { item.IntroEnd, outro }
             : new[] { item.IntroEnd };
 
-        // Honor the runner's collision-resolved path: OutputDir = its folder, NamingPattern = the
-        // literal file name (no {index} token, so SplitEngine.ApplyNamingPattern returns it verbatim
-        // and the single selected segment lands exactly there).
+        // Honor the runner's collision-resolved path: OutputDir = its folder, NamingPattern = the file
+        // name, marked literal so the engine expands nothing in it (T-294: the video's own name may hold
+        // {index}) and the single selected segment lands exactly there.
         var fullOutput = Path.GetFullPath(effectiveOutputPath);
         var outputDir = Path.GetDirectoryName(fullOutput)
             ?? throw new SplitException($"Cannot resolve an output directory for '{effectiveOutputPath}'.");
@@ -88,6 +88,7 @@ public sealed class KeptMiddleRequestBuilder : IBulkTrimRequestBuilder
             OutputDir: outputDir,
             NamingPattern: namingPattern,
             Overwrite: overwrite,
-            SelectedSegmentIndices: new[] { keptIndex });
+            SelectedSegmentIndices: new[] { keptIndex },
+            NamingPatternIsLiteral: true);
     }
 }
