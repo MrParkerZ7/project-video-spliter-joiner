@@ -3092,6 +3092,16 @@ public sealed class BulkCutViewModel : ObservableObject
     // ---- Run batch (§4 — DELEGATES to T-095) ------------------------------------------------
 
     /// <summary>
+    /// T-296: the listed videos this run leaves out, which the engine would not otherwise know of, so a new output
+    /// never takes their place. Null when the run holds the whole list.
+    /// </summary>
+    private IReadOnlyList<string>? ListedOutside(IReadOnlyCollection<BulkItemViewModel> rows)
+    {
+        var outside = Items.Where(i => !rows.Contains(i)).Select(i => i.Path).ToList();
+        return outside.Count == 0 ? null : outside;
+    }
+
+    /// <summary>
     /// Build the runnable rows' batch inputs (input order) and <b>await</b>
     /// <see cref="IBulkTrimEngine.RunAsync"/> through the aggregate op, fanning per-item + weighted-monotonic
     /// overall progress and the returned ledger back onto the rows. Contains NO batch loop / collision /
@@ -3169,7 +3179,8 @@ public sealed class BulkCutViewModel : ObservableObject
         var options = new BulkTrimOptions(
             Overwrite ? CollisionPolicy.Overwrite : CollisionPolicy,
             _replaceOriginal ? OutputMode.ReplaceOriginal : OutputMode.NewFile,
-            _exactCut ? CutPrecision.Exact : CutPrecision.Lossless);
+            _exactCut ? CutPrecision.Exact : CutPrecision.Lossless,
+            ListedInputs: ListedOutside(rows));
         BatchResult? batch = null;
 
         await Operation.RunWithResultAsync(
@@ -3329,7 +3340,8 @@ public sealed class BulkCutViewModel : ObservableObject
                         var options = new BulkTrimOptions(
                             Overwrite ? CollisionPolicy.Overwrite : CollisionPolicy,
                             _replaceOriginal ? OutputMode.ReplaceOriginal : OutputMode.NewFile,
-                            _exactCut ? CutPrecision.Exact : CutPrecision.Lossless);
+                            _exactCut ? CutPrecision.Exact : CutPrecision.Lossless,
+                            ListedInputs: ListedOutside(rows));
 
                         BatchState = BulkBatchState.Running;
                         var engineProgress = new Progress<BulkTrimProgress>(p => OnBatchProgress(p, weights, rows, overallProgress));

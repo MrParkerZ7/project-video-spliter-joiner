@@ -351,6 +351,30 @@ public sealed class ExactCutReplaceOriginalSafetyTests
         finally { smart.Dispose(); Cleanup(dir); }
     }
 
+    /// <summary>T-296: a file that already has the temp's name is not the app's to write over or delete.</summary>
+    [Trait("serves-spec", "SPEC-002")]
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AFileAlreadyNamedLikeTheTemp_IsLeftAlone(bool fellBack)
+    {
+        var dir = NewDir();
+        var smart = new ProducingSmartCutEngine(fellBack);
+        try
+        {
+            var input = Path.Combine(dir, "a.mp4");
+            var items = Items(dir, "a.mp4");
+            File.WriteAllText(ExactTempFor(input), "THE-USERS-OWN-FILE");
+
+            await EngineWith(new FakeSplitEngine(), smart, new RecordingDisposer()).RunAsync(
+                items, new BulkTrimOptions(Precision: CutPrecision.Exact, Output: OutputMode.ReplaceOriginal));
+
+            File.ReadAllText(ExactTempFor(input)).Should().Be("THE-USERS-OWN-FILE");
+            smart.Outputs.Should().ContainSingle().Which.Should().NotBe(ExactTempFor(input));
+        }
+        finally { smart.Dispose(); Cleanup(dir); }
+    }
+
     /// <summary>
     /// The swap actually happened: the original path holds the PRODUCED bytes, and the pre-replacement
     /// copy was handed to the disposer exactly once — the recoverability seam the Recycle Bin hangs off.

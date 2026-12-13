@@ -1,5 +1,6 @@
 using VideoSplitJoiner.Core.Errors;
 using VideoSplitJoiner.Core.Ffmpeg;
+using VideoSplitJoiner.Core.Io;
 using VideoSplitJoiner.Core.Media;
 
 namespace VideoSplitJoiner.Core.Join;
@@ -129,6 +130,23 @@ public sealed class JoinEngine : IJoinEngine
             }));
         }
 
+        // --- T-296: the output never takes the place of a clip, whatever Overwrite says (the move below deletes it). ---
+        var outFull = Path.GetFullPath(req.OutputPath);
+        for (var i = 0; i < req.InputPaths.Count; i++)
+        {
+            var clip = req.InputPaths[i];
+            if (!string.IsNullOrWhiteSpace(clip) && FileIdentity.SameFile(Path.GetFullPath(clip), outFull))
+            {
+                return JoinResult.Refused(CompatReport.Incompatible(new[]
+                {
+                    new Mismatch(
+                        "output_is_clip",
+                        $"The output name belongs to clip {i + 1} ('{Path.GetFileName(clip)}'), and joining would delete " +
+                        "that clip. Choose another output name."),
+                }));
+            }
+        }
+
         // T-044: entering the compatibility pre-flight.
         status?.Report(new OperationStatus("Checking compatibility"));
 
@@ -142,8 +160,6 @@ public sealed class JoinEngine : IJoinEngine
         // Compatible: gather the summed duration for progress (best-effort). T-193: each ProbeAsync here re-reads
         // the pre-flight's result from MediaProbe's cache; a clip that changed since probes again and may fail.
         var totalDuration = await SumDurationsAsync(req.InputPaths, ct).ConfigureAwait(false);
-
-        var outFull = Path.GetFullPath(req.OutputPath);
 
         // --- Refuse to clobber an existing output unless Overwrite. ---
         if (!req.Overwrite && File.Exists(outFull))

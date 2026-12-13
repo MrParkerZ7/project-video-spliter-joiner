@@ -168,6 +168,22 @@ public sealed class BulkCutViewModelTests
         engine.ReceivedOptions!.Collision.Should().Be(CollisionPolicy.Overwrite, "the per-run Overwrite toggle maps to CollisionPolicy.Overwrite");
     }
 
+    // T-296: the engine must know the listed videos the run leaves out, or Overwrite can replace one.
+    [Trait("serves-spec", "SPEC-011")]
+    [Fact]
+    public async Task RunBatch_NamesTheListedVideosItLeavesOut()
+    {
+        var (vm, probe, _, engine) = Build();
+        await AddRowAsync(vm, probe, @"C:\v\a.mp4", 60, 2, introSeconds: 10);
+        var unticked = await AddRowAsync(vm, probe, @"C:\v\a_trimmed.mp4", 60, 2, introSeconds: 10);
+        unticked.IsCheckedByUser = false;
+
+        await vm.RunBatchAsync();
+
+        engine.ReceivedItems.Should().ContainSingle();
+        engine.ReceivedOptions!.ListedInputs.Should().Equal(@"C:\v\a_trimmed.mp4");
+    }
+
     // ---- Weighted / monotonic overall progress ----------------------------------------------
 
     [Fact]

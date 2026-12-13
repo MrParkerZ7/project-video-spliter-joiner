@@ -146,12 +146,13 @@ public sealed class BulkTrimEngine : IBulkTrimEngine
 
         // 2. Collision pre-resolve (per item, before any run). A resolution failure is isolated to
         //    its own row (Failed) — it never aborts the batch.
+        var listed = new ListedVideos(items, opts);
         for (var i = 0; i < n; i++)
         {
             var item = items[i];
             try
             {
-                var (eff, ow, skip) = ResolveCollision(item, opts);
+                var (eff, ow, skip) = ResolveCollision(item, opts, listed);
                 effective[i] = eff;
                 overwrite[i] = ow;
                 if (skip)
@@ -268,9 +269,7 @@ public sealed class BulkTrimEngine : IBulkTrimEngine
                 {
                     // Under ReplaceOriginal the resolved destination IS the input, so cut to a sibling
                     // temp first and swap afterwards.
-                    var exactTarget = replacingOriginal
-                        ? effective[i] + ".vsj-exact" + Path.GetExtension(effective[i])
-                        : effective[i];
+                    var exactTarget = replacingOriginal ? ExactTempFor(effective[i]) : effective[i];
 
                     var exact = await _smartCut
                         .CutAsync(item.InputPath, item.IntroEnd, item.OutroStart, exactTarget, rowProgress, ct)
@@ -392,12 +391,13 @@ public sealed class BulkTrimEngine : IBulkTrimEngine
 
     /// <summary>
     /// Resolve one item's effective output path + overwrite flag + skip decision per the options.
-    /// Under <see cref="OutputMode.NewFile"/> (the default) the SOURCE is never a write target: any
-    /// policy that would resolve to the input path is forced onto an AutoSuffix name instead. That
+    /// Under <see cref="OutputMode.NewFile"/> (the default) a listed video is never a write target, the row's own
+    /// source or another one (T-296): a policy that would resolve to one takes an AutoSuffix name instead. That
     /// guard is bypassed - deliberately, and only - for the explicitly opt-in
     /// <see cref="OutputMode.ReplaceOriginal"/>, where the source IS the destination by definition.
     /// </summary>
-    private static (string Effective, bool Overwrite, bool Skip) ResolveCollision(BulkTrimItem item, BulkTrimOptions opts)
+    private static (string Effective, bool Overwrite, bool Skip) ResolveCollision(
+        BulkTrimItem item, BulkTrimOptions opts, ListedVideos listed)
     {
         var inputFull = Path.GetFullPath(item.InputPath);
 
@@ -414,9 +414,9 @@ public sealed class BulkTrimEngine : IBulkTrimEngine
         switch (opts.Collision)
         {
             case CollisionPolicy.Overwrite:
-                if (PathsEqual(desiredFull, inputFull))
+                if (PathsEqual(desiredFull, inputFull) || listed.Contains(desiredFull))
                 {
-                    return (ResolveAutoSuffix(item.DesiredOutputPath, inputFull), false, false);
+                    return (ResolveAutoSuffix(item.DesiredOutputPath, listed), false, false);
                 }
 
                 return (desiredFull, true, false);
@@ -424,7 +424,7 @@ public sealed class BulkTrimEngine : IBulkTrimEngine
             case CollisionPolicy.Skip:
                 if (PathsEqual(desiredFull, inputFull))
                 {
-                    return (ResolveAutoSuffix(item.DesiredOutputPath, inputFull), false, false);
+                    return (ResolveAutoSuffix(item.DesiredOutputPath, listed), false, false);
                 }
 
                 return File.Exists(desiredFull)
@@ -433,18 +433,53 @@ public sealed class BulkTrimEngine : IBulkTrimEngine
 
             case CollisionPolicy.AutoSuffix:
             default:
-                return (ResolveAutoSuffix(item.DesiredOutputPath, inputFull), false, false);
+                return (ResolveAutoSuffix(item.DesiredOutputPath, listed), false, false);
         }
     }
 
     /// <summary>
-    /// Return the first free path at/after <paramref name="desiredPath"/>: the base itself when free,
-    /// else <c>&lt;stem&gt;_2&lt;ext&gt;</c>, <c>_3</c>, … Never returns the source path.
+    /// Every video the user listed: the run's inputs plus <see cref="BulkTrimOptions.ListedInputs"/>, known by full
+    /// path and, when the run may write over a file that exists (Overwrite), by the file each names, so another
+    /// spelling of one is still listed. The other policies only take names no file has.
     /// </summary>
-    private static string ResolveAutoSuffix(string desiredPath, string inputFull)
+    private sealed class ListedVideos
+    {
+        private readonly HashSet<string> _paths = new(StringComparer.OrdinalIgnoreCase);
+        private readonly HashSet<(uint, ulong, long, long)> _files = new();
+
+        public ListedVideos(IReadOnlyList<BulkTrimItem> items, BulkTrimOptions opts)
+        {
+            var replacesFiles = opts.Output == OutputMode.NewFile && opts.Collision == CollisionPolicy.Overwrite;
+            foreach (var path in items.Select(i => i.InputPath).Concat(opts.ListedInputs ?? Array.Empty<string>()))
+            {
+                try
+                {
+                    var full = Path.GetFullPath(path);
+                    _paths.Add(full);
+                    if (replacesFiles && FileIdentity.Of(full) is { } file)
+                    {
+                        _files.Add(file);
+                    }
+                }
+                catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+                {
+                    // Not a path Windows can name, so no output can land on it; its own row fails on its own.
+                }
+            }
+        }
+
+        public bool Contains(string fullPath) =>
+            _paths.Contains(fullPath) || (_files.Count > 0 && FileIdentity.Of(fullPath) is { } file && _files.Contains(file));
+    }
+
+    /// <summary>
+    /// Return the first free path at/after <paramref name="desiredPath"/>: the base itself when free,
+    /// else <c>&lt;stem&gt;_2&lt;ext&gt;</c>, <c>_3</c>, … Never returns a listed video's path.
+    /// </summary>
+    private static string ResolveAutoSuffix(string desiredPath, ListedVideos listed)
     {
         var full = Path.GetFullPath(desiredPath);
-        if (!File.Exists(full) && !PathsEqual(full, inputFull))
+        if (!File.Exists(full) && !listed.Contains(full))
         {
             return full;
         }
@@ -456,13 +491,25 @@ public sealed class BulkTrimEngine : IBulkTrimEngine
         for (var suffix = 2; suffix <= 10_000; suffix++)
         {
             var candidate = Path.GetFullPath(Path.Combine(dir, $"{stem}_{suffix}{ext}"));
-            if (!File.Exists(candidate) && !PathsEqual(candidate, inputFull))
+            if (!File.Exists(candidate) && !listed.Contains(candidate))
             {
                 return candidate;
             }
         }
 
         throw new SplitException($"Could not find a free output name near '{full}' after 10000 attempts.");
+    }
+
+    /// <summary>
+    /// The sibling temp an Exact cut writes before it is swapped onto <paramref name="original"/>:
+    /// <c>&lt;original&gt;.vsj-exact&lt;ext&gt;</c>, or a numbered one when a file already has that name. The temp is
+    /// written over and then deleted or moved, so it never takes a file that is there (T-296).
+    /// </summary>
+    private static string ExactTempFor(string original)
+    {
+        var ext = Path.GetExtension(original);
+        var temp = original + ".vsj-exact" + ext;
+        return File.Exists(temp) ? original + ".vsj-exact-" + Guid.NewGuid().ToString("N")[..8] + ext : temp;
     }
 
     private static bool PathsEqual(string a, string b) =>
