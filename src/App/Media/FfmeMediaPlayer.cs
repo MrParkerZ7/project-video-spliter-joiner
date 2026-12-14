@@ -42,9 +42,9 @@ public sealed class FfmeMediaPlayer : IMediaPlayer, IReopenTarget
     // T-284: the preview's time axis, which is longer than FFME's on a file whose sound outlasts its picture.
     private readonly PreviewTimeline _timeline = new();
 
-    // T-284: the pause last sent. FFME refuses a seek while one is pending (it returns false and nothing moves), so a
-    // seek waits for it. _source counts opens and unloads: a seek that waited is dropped when its file is gone.
-    private ConfiguredTaskAwaitable<bool>? _lastPause;
+    // T-284/T-300: FFME refuses or drops a command sent while another is pending, so each waits its turn. _source counts
+    // opens and unloads: a command that waited is dropped when its file is gone.
+    private readonly TransportOrder _order = new();
     private int _source;
 
     // T-284: where the element is to go. Seeks waiting on one pause are all released together and FFME may run them in any
@@ -388,7 +388,11 @@ public sealed class FfmeMediaPlayer : IMediaPlayer, IReopenTarget
 
         _isPlaying = true;
         _timeline.Release();   // T-284: playback runs on the picture's clock, so it takes the playhead back from past it
-        Run(() => _element.Play());
+
+        // T-300: after what is pending, and not at all if a pause, a step or a stop has been asked for meanwhile.
+        var source = _source;
+        Run(() => _order.Play(() => _isPlaying ? Send(source, () => _element!.Play()) : Task.FromResult(false))
+            .ConfigureAwait(true));
     }
 
     public void Pause()
@@ -402,12 +406,23 @@ public sealed class FfmeMediaPlayer : IMediaPlayer, IReopenTarget
         Run(SendPause);
     }
 
-    private ConfiguredTaskAwaitable<bool> SendPause() => (_lastPause = _element!.Pause()).Value;
+    private ConfiguredTaskAwaitable<bool> SendPause()
+    {
+        var source = _source;
+        return _order.Halt(() => Send(source, () => _element!.Pause())).ConfigureAwait(true);
+    }
+
+    /// <summary>
+    /// Send one command to the element, unless its file has been replaced or unloaded since it was asked for. FFME's
+    /// awaitables resume on the UI thread, so the element is only ever touched from it.
+    /// </summary>
+    private async Task<bool> Send(int source, Func<ConfiguredTaskAwaitable<bool>> command) =>
+        source == _source && _element is not null && await command();
 
     private void ForgetSource()
     {
         _timeline.Reset();
-        _lastPause = null;
+        _order.Forget();
         _source++;
     }
 
@@ -421,7 +436,10 @@ public sealed class FfmeMediaPlayer : IMediaPlayer, IReopenTarget
         _isPlaying = false;
         _timeline.Release();
         // FFME Stop resets the position to the start; surface the position change to listeners.
-        Run(() => _element.Stop(), () => PositionChanged?.Invoke(this, EventArgs.Empty));
+        var source = _source;
+        Run(
+            () => _order.Halt(() => Send(source, () => _element!.Stop())).ConfigureAwait(true),
+            () => PositionChanged?.Invoke(this, EventArgs.Empty));
     }
 
     public void Seek(TimeSpan t)
@@ -458,26 +476,12 @@ public sealed class FfmeMediaPlayer : IMediaPlayer, IReopenTarget
         // VM can release its seek-target hold deterministically (T-033).
         var source = _source;
         Run(
-            () => SeekAfterPauseAsync(source).ConfigureAwait(true),
+            () => _order.Seek(() => Send(source, () => _element!.Seek(_latestTarget))).ConfigureAwait(true),
             () =>
             {
                 PositionChanged?.Invoke(this, EventArgs.Empty);
                 Seeked?.Invoke(this, EventArgs.Empty);
             });
-    }
-
-    /// <summary>
-    /// Seek to the newest target once the pause sent before it has run. With no pause pending the seek is sent at once,
-    /// on this call. FFME's awaitables resume on the UI thread, so the element is only ever touched from it.
-    /// </summary>
-    private async Task<bool> SeekAfterPauseAsync(int source)
-    {
-        if (_lastPause is { } pause)
-        {
-            await pause;
-        }
-
-        return source == _source && _element is not null && await _element.Seek(_latestTarget);
     }
 
     public void Unload()
@@ -536,11 +540,12 @@ public sealed class FfmeMediaPlayer : IMediaPlayer, IReopenTarget
             return;
         }
 
-        // StepForward()/StepBackward() are FFME's single-frame seeks; both return the same
-        // ConfiguredTaskAwaitable<bool> as Play()/Seek()/Pause(), so they adapt through the same
-        // fire-and-forget Run() (faults routed to Failed). Surface the position change to listeners.
+        // StepForward()/StepBackward() are FFME's single-frame seeks, so a step waits for the pause as a seek does
+        // (T-300: sent with it, the step was refused and the press only paused). Surface the position change after it.
+        var source = _source;
         Run(
-            () => direction > 0 ? _element.StepForward() : _element.StepBackward(),
+            () => _order.Seek(() => Send(source, () => direction > 0 ? _element!.StepForward() : _element!.StepBackward()))
+                .ConfigureAwait(true),
             () => PositionChanged?.Invoke(this, EventArgs.Empty));
     }
 

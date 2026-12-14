@@ -634,6 +634,7 @@ public sealed class PlayerViewModel : ObservableObject
     /// <summary>
     /// Step the underlying player exactly one frame in <paramref name="direction"/> (+1 / −1).
     /// No-op until <see cref="IsReady"/>. FFME reports the resulting position via PositionChanged.
+    /// A step is a paused operation, so the button reads "Play" afterwards (T-300).
     /// </summary>
     public void StepFrame(int direction)
     {
@@ -643,6 +644,12 @@ public sealed class PlayerViewModel : ObservableObject
         }
 
         _player.StepFrame(direction);
+
+        // A step of 0 is the player's no-op, which pauses nothing.
+        if (direction != 0)
+        {
+            IsPlaying = false;
+        }
     }
 
     // ---- Player events ----------------------------------------------------------------------

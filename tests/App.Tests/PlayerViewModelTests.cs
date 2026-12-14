@@ -208,6 +208,22 @@ public sealed class PlayerViewModelTests
         player.Calls.Should().ContainInOrder("Play", "Pause");
     }
 
+    [Theory]
+    [InlineData(1)]
+    [InlineData(-1)]
+    public void A_frame_step_during_playback_leaves_the_button_on_Play(int direction)
+    {
+        var (vm, player) = BuildReady();
+        vm.PlayPause();
+
+        vm.StepFrame(direction);
+
+        // T-300: the step pauses the player, so the button must offer "Play"; one press then plays again.
+        vm.IsPlaying.Should().BeFalse();
+        vm.PlayPauseLabel.Should().Be("Play");
+        player.Steps.Should().Equal(direction);
+    }
+
     // ---- PositionChanged (no feedback re-seek) ----------------------------------------------
 
     [Fact]
