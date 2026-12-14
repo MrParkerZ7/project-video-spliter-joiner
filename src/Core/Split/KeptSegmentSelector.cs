@@ -40,6 +40,7 @@ public static class KeptSegmentSelector
     /// <param name="averageGop">Mean GOP from the probe (planner uses it only for coarse-snap warnings).</param>
     /// <param name="introEnd">Requested intro-end (the start of the kept middle).</param>
     /// <param name="outroStart">Optional requested outro-start; <c>null</c> ⇒ keep runs to EOF.</param>
+    /// <param name="timelineStart">T-302: <see cref="Media.MediaInfo.TimelineStart"/>, as <see cref="SplitPlanner.Plan"/> takes it.</param>
     /// <returns>The 1-based index of the kept middle segment in the planned contiguous set.</returns>
     /// <exception cref="SplitException">
     /// Propagated from <see cref="SplitPlanner.Plan"/> when BOTH boundaries collapse (e.g. intro
@@ -52,7 +53,8 @@ public static class KeptSegmentSelector
         Func<IReadOnlyList<TimeSpan>, TimeSpan, KeyframeSnap> snap,
         TimeSpan averageGop,
         TimeSpan introEnd,
-        TimeSpan? outroStart)
+        TimeSpan? outroStart,
+        TimeSpan timelineStart = default)
     {
         ArgumentNullException.ThrowIfNull(keyframes);
         ArgumentNullException.ThrowIfNull(snap);
@@ -71,7 +73,8 @@ public static class KeptSegmentSelector
             keyframes,
             snap,
             averageGop,
-            static _ => "unused");
+            static _ => "unused",
+            timelineStart);
 
         // The kept middle begins at the SNAPPED intro-end. Mirror the planner's own drop rule: an
         // intro cut that snaps to ~0 (or out of bounds), or onto the FIRST keyframe (the start of the
@@ -79,7 +82,7 @@ public static class KeptSegmentSelector
         // part begins at file start (0). Guard the empty-keyframes case where snapping is a no-op
         // (SnapToNearestKeyframe throws on an empty list, so use the raw time).
         var introSnap = keyframes.Count == 0 ? introEnd : snap(keyframes, introEnd).Snapped;
-        if (SplitPlanner.SnapsToFileStart(introSnap, keyframes) || introSnap >= duration)
+        if (introSnap <= timelineStart || SplitPlanner.SnapsToFileStart(introSnap, keyframes) || introSnap >= timelineStart + duration)
         {
             introSnap = TimeSpan.Zero;
         }

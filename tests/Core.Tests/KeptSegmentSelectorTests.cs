@@ -44,6 +44,42 @@ public class KeptSegmentSelectorTests
     }
 
     [Fact]
+    public void ResolveKeptIndex_OnAStreamThatStartsLate_KeepsAnIntroPastTheLength()
+    {
+        // T-302: a .ts from 1.443 s - an intro at source time 10.467 s is 9.024 s into a 10 s file.
+        var keyframes = Enumerable.Range(0, 10).Select(i => TimeSpan.FromSeconds(1.467 + i)).ToList();
+        var probe = new FakeProbe(Duration, keyframes);
+
+        KeptSegmentSelector.ResolveKeptIndex(
+                Duration,
+                keyframes,
+                probe.SnapToNearestKeyframe,
+                probe.AverageGop(keyframes),
+                TimeSpan.FromSeconds(10.467),
+                outroStart: null,
+                timelineStart: TimeSpan.FromSeconds(1.443))
+            .Should().Be(2);
+    }
+
+    [Fact]
+    public void ResolveKeptIndex_IntroAtTheStartOfAStreamThatStartsLate_KeepsTheFirstPart_WithNoKeyframes()
+    {
+        // T-302: the intro is at the file's start (source 1.443 s) and the outro 1 s later - the kept part is the first one,
+        // although the outro's time is nearer 1.443 s than zero is.
+        var probe = new FakeProbe(Duration, Array.Empty<TimeSpan>());
+
+        KeptSegmentSelector.ResolveKeptIndex(
+                Duration,
+                Array.Empty<TimeSpan>(),
+                probe.SnapToNearestKeyframe,
+                TimeSpan.Zero,
+                TimeSpan.FromSeconds(1.443),
+                TimeSpan.FromSeconds(2.443),
+                timelineStart: TimeSpan.FromSeconds(1.443))
+            .Should().Be(1);
+    }
+
+    [Fact]
     public void ResolveKeptIndex_NoOutro_ReturnsFinalIndex2()
     {
         // Intro 2s, no outro → parts [0..2],[2..10]; kept [introEnd..EOF] is the final part, index 2.

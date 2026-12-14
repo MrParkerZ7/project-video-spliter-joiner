@@ -21,6 +21,11 @@ goal; `0.1.0` is the first end-to-end, shippable cut.
   starting from 0:00 each time. A video with no intro-end still opens at the start.
 
 ### Fixed
+- **Times on a `.ts` video now count from the start of the video.** The preview opened at 00:01.4 and showed a length
+  shorter or longer than its timeline; a click on the timeline could cut a second early, the part list named the wrong
+  times, and a cut placed in the last 1.4 s was silently dropped. The preview, markers, parts and profiles now all start
+  at 00:00.0 (also `.m2ts`, `.mts` and `.mpg`). A cut profile saved from a `.ts` with "set at playhead" before this
+  version holds times about 1.4 s off: save it again.
 - **Join no longer writes over a video you add while a join is running.** With **Overwrite** ticked, adding a video that
   had the output's name let the finished join replace it. The join now takes a numbered name (`_2`), says so on the
   result line, and your video stays as it was. With Overwrite off, a file that appears at the output name during a join

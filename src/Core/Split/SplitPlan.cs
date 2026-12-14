@@ -79,13 +79,19 @@ public static class SplitPlanner
     /// <param name="snap">Nearest-keyframe snap function (keyframes, requested) → snap.</param>
     /// <param name="averageGop">Optional mean GOP, used only to warn on coarse snapping.</param>
     /// <param name="pathFor">Maps a 1-based segment index to its output path.</param>
+    /// <param name="timelineStart">
+    /// T-302: the source timestamp the file's time is counted from (<see cref="Media.MediaInfo.TimelineStart"/>), zero for every
+    /// file but a transport or program stream. Cuts and keyframes are source timestamps, so the file ends at
+    /// <c>timelineStart + duration</c>; warnings name times from the start of the file, as the screens do.
+    /// </param>
     public static SplitPlan Plan(
         TimeSpan duration,
         IReadOnlyList<TimeSpan> requestedCuts,
         IReadOnlyList<TimeSpan> keyframes,
         Func<IReadOnlyList<TimeSpan>, TimeSpan, KeyframeSnap> snap,
         TimeSpan averageGop,
-        Func<int, string> pathFor)
+        Func<int, string> pathFor,
+        TimeSpan timelineStart = default)
     {
         ArgumentNullException.ThrowIfNull(requestedCuts);
         ArgumentNullException.ThrowIfNull(keyframes);
@@ -99,24 +105,30 @@ public static class SplitPlanner
         }
 
         var warnings = new List<string>();
+        var end = timelineStart + duration;   // the source timestamp the file ends at
+        string At(TimeSpan source) => Fmt(source - timelineStart);
 
         // 1. Sort ascending. 2. Drop cuts at/outside (0, duration). 3. Dedupe within epsilon.
         var sorted = requestedCuts.OrderBy(c => c).ToList();
         var kept = new List<TimeSpan>();
 
+        // T-302: with keyframes, a cut at the file's start time snaps to the first one and is dropped there; with none known,
+        // nothing is snapped, so the start time is tested here.
+        var fileStart = keyframes.Count == 0 ? timelineStart : TimeSpan.Zero;
+
         foreach (var cut in sorted)
         {
-            if (cut <= TimeSpan.Zero || cut >= duration)
+            if (cut <= fileStart || cut >= end)
             {
                 warnings.Add(
-                    $"Cut at {Fmt(cut)} is outside the file bounds (0 .. {Fmt(duration)}) and was ignored.");
+                    $"Cut at {At(cut)} is outside the file bounds (0 .. {Fmt(duration)}) and was ignored.");
                 continue;
             }
 
             if (kept.Count > 0 && (cut - kept[^1]) < Epsilon)
             {
                 warnings.Add(
-                    $"Cut at {Fmt(cut)} is within {Epsilon.TotalMilliseconds.ToString("0", CultureInfo.InvariantCulture)}ms of an earlier cut and was merged.");
+                    $"Cut at {At(cut)} is within {Epsilon.TotalMilliseconds.ToString("0", CultureInfo.InvariantCulture)}ms of an earlier cut and was merged.");
                 continue;
             }
 
@@ -153,15 +165,15 @@ public static class SplitPlanner
             if (snappedCuts.Count > 0 && (snapped - snappedCuts[^1]) < Epsilon)
             {
                 warnings.Add(
-                    $"Cut at {Fmt(cut)} snapped to {Fmt(snapped)}, colliding with an earlier snapped cut — dropped.");
+                    $"Cut at {At(cut)} snapped to {At(snapped)}, colliding with an earlier snapped cut — dropped.");
                 continue;
             }
 
             // A snapped cut can land at/after the duration if the last keyframe ≈ end; drop it.
-            if (snapped <= TimeSpan.Zero || snapped >= duration)
+            if (snapped <= TimeSpan.Zero || snapped >= end)
             {
                 warnings.Add(
-                    $"Cut at {Fmt(cut)} snapped to {Fmt(snapped)}, which is outside the file bounds — dropped.");
+                    $"Cut at {At(cut)} snapped to {At(snapped)}, which is outside the file bounds — dropped.");
                 continue;
             }
 
@@ -172,7 +184,7 @@ public static class SplitPlanner
             if (SnapsToFileStart(snapped, keyframes))
             {
                 warnings.Add(
-                    $"Cut at {Fmt(cut)} snapped to {Fmt(snapped)}, the first keyframe — the start of the file — dropped.");
+                    $"Cut at {At(cut)} snapped to {At(snapped)}, the first keyframe — the start of the file — dropped.");
                 continue;
             }
 
@@ -182,7 +194,7 @@ public static class SplitPlanner
             if (coarse && (s.Delta.Duration() > TimeSpan.FromSeconds(0.5)))
             {
                 warnings.Add(
-                    $"Cut at {Fmt(cut)} moved {Fmt(s.Delta.Duration())} to the nearest keyframe ({Fmt(snapped)}) — this file has a coarse GOP (~{Fmt(averageGop)}), so cuts cannot be precise.");
+                    $"Cut at {At(cut)} moved {Fmt(s.Delta.Duration())} to the nearest keyframe ({At(snapped)}) — this file has a coarse GOP (~{Fmt(averageGop)}), so cuts cannot be precise.");
             }
         }
 
@@ -219,9 +231,9 @@ public static class SplitPlanner
         var lastStartDelta = snapDeltas[^1];
         segments.Add(new PlannedSegment(
             RequestedStart: reqStart,
-            RequestedEnd: duration,
+            RequestedEnd: end,
             SnappedStart: snapStart,
-            SnappedEnd: duration,
+            SnappedEnd: end,
             StartDelta: lastStartDelta,
             OutputPath: pathFor(segments.Count + 1)));
 

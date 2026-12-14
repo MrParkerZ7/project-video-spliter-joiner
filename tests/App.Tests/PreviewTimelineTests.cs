@@ -293,4 +293,59 @@ public class PreviewTimelineTests
 
         timeline.Clamp(S(asked)).Should().Be(S(expected));
     }
+
+    // ---- T-302: a transport stream is counted from the start of the file -------------------------------
+
+    private static PreviewTimeline OpenStream(string container, double containerStart, double natural, double length, params PreviewStream[] streams)
+    {
+        var timeline = new PreviewTimeline();
+        timeline.Open(S(natural), S(containerStart), S(length), streams, writer: null, container: container);
+        return timeline;
+    }
+
+    [Fact]
+    public void A_transport_stream_reports_and_takes_times_from_the_start_of_the_file()
+    {
+        var timeline = OpenStream("mpegts", 1.443, 10, 10.023, Video(1.467, 10), Audio(1.443, 9.961));
+
+        timeline.Duration.Should().Be(S(10.023), "the file's length, the one the parts list uses");
+        timeline.Position(S(1.467)).Should().Be(S(0.024), "FFME's positions are source timestamps");
+        timeline.Position(TimeSpan.Zero).Should().Be(TimeSpan.Zero, "a closed element reports 0");
+        timeline.Seek(S(0.5)).Should().Be(S(1.943));
+        timeline.Clamp(S(20)).Should().Be(S(10.023));
+    }
+
+    [Fact]
+    public void A_transport_stream_whose_picture_starts_after_its_sound_keeps_the_whole_length()
+    {
+        // The picture starts 1.5 s into the file: FFME's natural duration (10 s) is the picture's, the file's is 11.523 s.
+        var timeline = OpenStream("mpegts", 1.443, 10, 11.523, Video(2.943, 10), Audio(1.443, 11.52));
+
+        timeline.Duration.Should().Be(S(11.523));
+        timeline.Clamp(S(11.4)).Should().Be(S(11.4), "the last 1.5 s can be reached");
+        timeline.PictureEnd.Should().BeNull();
+    }
+
+    [Fact]
+    public void A_transport_stream_with_a_sound_tail_gets_the_same_timeline_as_other_files()
+    {
+        var timeline = OpenStream("mpegts", 1.443, 2, 7.732, Video(1.467, 2), Audio(1.443, 7.732));
+
+        timeline.Duration.Should().Be(S(7.732));
+        timeline.PictureEnd.Should().Be(S(2.024));
+        timeline.LastFrameAt.Should().Be(S(1.924));
+        timeline.Seek(S(5)).Should().Be(S(3.467), "the element parks on the picture's end, in its own timestamps");
+        timeline.Position(S(3.433)).Should().Be(S(5));
+    }
+
+    [Theory]
+    [InlineData("matroska,webm")]
+    [InlineData("mov,mp4,m4a,3gp,3g2,mj2")]
+    public void Another_container_that_starts_late_stays_on_its_own_timestamps(string container)
+    {
+        var timeline = OpenStream(container, 5, 15, 15, Video(5, 10), Audio(4.977, 10));
+
+        timeline.Position(S(5)).Should().Be(S(5));
+        timeline.Seek(S(6)).Should().Be(S(6));
+    }
 }

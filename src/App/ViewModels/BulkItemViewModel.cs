@@ -342,12 +342,14 @@ public sealed class BulkItemViewModel : ObservableObject
             : null;
 
     /// <summary>
-    /// A source time (a keyframe's pts) as an ffmpeg <c>-ss</c> offset for this row's file: <c>max(0, time - StartTime)</c> over the
-    /// start time its probe reported (<see cref="MediaInfo.ToSeekOffset"/>, SPEC-004 I47); the time itself until the row is probed.
+    /// A time of this row (a snapped keyframe) as an ffmpeg <c>-ss</c> offset for its file: <c>max(0, source time - StartTime)</c>
+    /// over the start time its probe reported (<see cref="MediaInfo.ToSeekOffset"/>, SPEC-004 I47), the source time being the
+    /// row's time plus <see cref="MediaInfo.TimelineStart"/> (T-302: on a .ts the two cancel, and the time is its own offset);
+    /// the time itself until the row is probed.
     /// </summary>
-    internal TimeSpan ToSeekOffset(TimeSpan sourceTime)
+    internal TimeSpan ToSeekOffset(TimeSpan time)
     {
-        var offset = sourceTime - _sourceStartTime;
+        var offset = time + _timelineStart - _sourceStartTime;
         return offset > TimeSpan.Zero ? offset : TimeSpan.Zero;
     }
 
@@ -616,6 +618,7 @@ public sealed class BulkItemViewModel : ObservableObject
         // every chip's seek offset, even when the verdict is the same.
         var startChanged = _sourceKnown && info.StartTime != _sourceStartTime;
         _sourceStartTime = info.StartTime;
+        _timelineStart = info.TimelineStart;
         if (_sourceKnown && string.Equals(reason, _exactUnavailableReason, StringComparison.Ordinal))
         {
             if (startChanged)
@@ -722,7 +725,7 @@ public sealed class BulkItemViewModel : ObservableObject
             bool? idr;
             try
             {
-                idr = await frames.IsIdrKeyframeAsync(Path, headEnd, cts.Token).ConfigureAwait(true);
+                idr = await frames.IsIdrKeyframeAsync(Path, headEnd + _timelineStart, cts.Token).ConfigureAwait(true);
             }
             catch (OperationCanceledException)
             {
@@ -847,6 +850,9 @@ public sealed class BulkItemViewModel : ObservableObject
     // T-196: the format start time its probe reported (about 1.4 s on an MPEG-TS, zero on an ordinary MP4); the chip's seek offset is
     // a keyframe time minus it. Zero until the row is probed (SetSourceMedia).
     private TimeSpan _sourceStartTime;
+
+    // T-302: MediaInfo.TimelineStart, what the row's times are counted from (zero for every file but a .ts or .mpg).
+    private TimeSpan _timelineStart;
     private TimeSpan? _kindAskedFor;
     private TimeSpan? _kindUnknownFor;
     private CancellationTokenSource? _kindCts;
@@ -1068,12 +1074,18 @@ public sealed class BulkItemViewModel : ObservableObject
         var outro = HasOutro ? OutroStart!.Requested : (TimeSpan?)null;
         var idx = KeptSegmentSelector.ResolveKeptIndex(
             d, Keyframes, _probe.SnapToNearestKeyframe, _probe.AverageGop(Keyframes), IntroEnd.Requested, outro);
-        return KeptSegmentSelector.BuildKeptMiddleRequest(Path, IntroEnd.Requested, outro, idx, overwrite);
+        return KeptSegmentSelector.BuildKeptMiddleRequest(
+            Path, IntroEnd.Requested + _timelineStart, outro + _timelineStart, idx, overwrite);
     }
 
     /// <summary>Build the T-095 batch input for this row (correlates back through <c>Tag = this</c>).</summary>
     public BulkTrimItem BuildBulkTrimItem() =>
-        new(Path, IntroEnd.Requested, HasOutro ? OutroStart!.Requested : null, ComputeBaseOutputPath(), Tag: this);
+        new(
+            Path,
+            IntroEnd.Requested + _timelineStart,   // T-302: the engine takes source timestamps
+            HasOutro ? OutroStart!.Requested + _timelineStart : null,
+            ComputeBaseOutputPath(),
+            Tag: this);
 
     // ---- Background keyframe scan (throttled — §3) ------------------------------------------
 
@@ -1151,7 +1163,9 @@ public sealed class BulkItemViewModel : ObservableObject
             return;
         }
 
-        Keyframes = scanned;
+        // T-302: the row's times are counted from the start of the file, as the preview reports them.
+        var timelineStart = _timelineStart;
+        Keyframes = timelineStart == TimeSpan.Zero ? scanned : scanned.Select(k => k - timelineStart).ToArray();
         IsIndexingKeyframes = false;
         IntroEnd.ResolveSnap();
         OutroStart?.ResolveSnap();

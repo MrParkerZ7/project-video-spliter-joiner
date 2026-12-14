@@ -670,7 +670,8 @@ public sealed class FfmeMediaPlayer : IMediaPlayer, IReopenTarget
             e.Info?.Streams?.Values.Select(s => new PreviewStream(
                 s.CodecTypeName, s.StartTime, s.Duration, s.Disposition, s.FPS, s.Metadata))
             ?? Enumerable.Empty<PreviewStream>(),
-            e.Info?.Metadata?.FirstOrDefault(t => t.Key.Equals("encoder", StringComparison.OrdinalIgnoreCase)).Value);
+            e.Info?.Metadata?.FirstOrDefault(t => t.Key.Equals("encoder", StringComparison.OrdinalIgnoreCase)).Value,
+            e.Info?.Format);
         DurationAvailable?.Invoke(this, EventArgs.Empty);
     }
 

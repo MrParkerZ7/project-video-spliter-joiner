@@ -320,4 +320,46 @@ public class SplitPlannerTests
 
         act.Should().Throw<SplitException>().WithMessage("*after keyframe snapping*");
     }
+
+    // serves-spec: SPEC-001#I7 - T-302: a transport stream names cuts by source timestamps (from 1.443 s) while its duration is
+    // a length, so a cut in its last seconds lies past the length and still inside the file.
+    [Trait("serves-spec", "SPEC-001")]
+    [Fact]
+    public void Plan_OnAStreamThatStartsLate_KeepsACutInItsLastSecond_AndWarnsInTimeFromTheStart()
+    {
+        var keyframes = Enumerable.Range(0, 10).Select(i => TimeSpan.FromSeconds(1.467 + i)).ToList();
+
+        var plan = SplitPlanner.Plan(
+            Duration,
+            new[] { TimeSpan.FromSeconds(10.467), TimeSpan.FromSeconds(12) },
+            keyframes,
+            Snapper.SnapToNearestKeyframe,
+            averageGop: TimeSpan.FromSeconds(1),
+            pathFor: i => $"seg{i}.ts",
+            timelineStart: TimeSpan.FromSeconds(1.443));
+
+        plan.InteriorSnappedCuts.Should().Equal(TimeSpan.FromSeconds(10.467));
+        plan.Segments[^1].SnappedEnd.Should().Be(TimeSpan.FromSeconds(11.443), "the file ends at its start time plus its length");
+        plan.Warnings.Should().ContainSingle(w => w.Contains("Cut at 10.557s is outside the file bounds (0 .. 10s)"));
+    }
+
+    // serves-spec: SPEC-001#I3 - T-302: on a transport stream a cut at the start of the file is the start TIME (1.443 s), not zero.
+    // With no keyframes to snap to it must still be dropped, or the plan has one part more than the screen lists.
+    [Trait("serves-spec", "SPEC-001")]
+    [Fact]
+    public void Plan_CutAtTheStartOfAStreamThatStartsLate_IsDropped_WithNoKeyframes()
+    {
+        var plan = SplitPlanner.Plan(
+            Duration,
+            new[] { TimeSpan.FromSeconds(1.443), TimeSpan.FromSeconds(8.443) },
+            Array.Empty<TimeSpan>(),
+            Snapper.SnapToNearestKeyframe,
+            averageGop: TimeSpan.Zero,
+            pathFor: i => $"seg{i}.ts",
+            timelineStart: TimeSpan.FromSeconds(1.443));
+
+        plan.Segments.Should().HaveCount(2);
+        plan.InteriorSnappedCuts.Should().Equal(TimeSpan.FromSeconds(8.443));
+        plan.Warnings.Should().ContainSingle(w => w.Contains("Cut at 0s is outside the file bounds"));
+    }
 }

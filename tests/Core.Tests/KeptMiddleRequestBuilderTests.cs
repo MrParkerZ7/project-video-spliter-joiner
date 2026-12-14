@@ -58,6 +58,28 @@ public class KeptMiddleRequestBuilderTests
     }
 
     [Fact]
+    public async Task Build_OnATransportStream_AcceptsAnIntroInItsLastSecond()
+    {
+        var dir = NewDir();
+        var input = Path.Combine(dir, "clip.ts");
+        await File.WriteAllTextAsync(input, "src");
+        try
+        {
+            var keyframes = Enumerable.Range(0, 10).Select(i => TimeSpan.FromSeconds(1.467 + i)).ToList();
+            var builder = new KeptMiddleRequestBuilder(
+                new FakeProbe(Duration, keyframes, "mpegts", TimeSpan.FromSeconds(1.443)));
+            var effective = Path.Combine(dir, "clip_trimmed.ts");
+            var item = new BulkTrimItem(input, TimeSpan.FromSeconds(10.467), null, effective);
+
+            var req = await builder.BuildAsync(item, effective, overwrite: false, CancellationToken.None);
+
+            req.CutPoints.Should().Equal(TimeSpan.FromSeconds(10.467));
+            req.SelectedSegmentIndices.Should().Equal(2);
+        }
+        finally { Cleanup(dir); }
+    }
+
+    [Fact]
     public async Task Build_NoOutro_SingleCutPoint_KeepsToEof()
     {
         var dir = NewDir();

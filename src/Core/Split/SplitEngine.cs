@@ -149,7 +149,8 @@ public sealed class SplitEngine : ISplitEngine
             keyframes,
             _probe.SnapToNearestKeyframe,
             averageGop,
-            index => ResolveOutputPath(req, index));
+            index => ResolveOutputPath(req, index),
+            ok.Info.TimelineStart);
 
         // T-049: resolve which contiguous parts the caller actually wants written. null selection =
         // ALL parts (today's behaviour, the fast muxer path). A strict SUBSET keeps each part's

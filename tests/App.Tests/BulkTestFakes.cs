@@ -66,6 +66,12 @@ internal sealed class BulkFakeProbe : IMediaProbe
     /// <summary>Report <paramref name="startTime"/> as the format <c>start_time</c> of <paramref name="path"/> (an MPEG-TS starts near 1.4 s).</summary>
     public void SetStartTime(string path, TimeSpan startTime) => StartTimeByPath[path] = startTime;
 
+    /// <summary>Per-path container (ffprobe <c>format_name</c>, T-302). Missing path ⇒ <c>mp4</c>.</summary>
+    public Dictionary<string, string> ContainerByPath { get; } = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>Report <paramref name="container"/> as the container of <paramref name="path"/> (<c>mpegts</c> for a .ts).</summary>
+    public void SetContainer(string path, string container) => ContainerByPath[path] = container;
+
     /// <summary>Per-path count of subtitle, data and cover-picture streams (T-238). Missing path ⇒ zero, like a plain video.</summary>
     public Dictionary<string, int> ExtraStreamsByPath { get; } = new(StringComparer.OrdinalIgnoreCase);
 
@@ -133,7 +139,7 @@ internal sealed class BulkFakeProbe : IMediaProbe
         var (video, audio) = StreamsByPath.TryGetValue(path, out var streams)
             ? streams
             : (DefaultVideoStreams, DefaultAudioStreams);
-        var info = new MediaInfo(duration, "mp4", video, audio, StartTimeByPath.TryGetValue(path, out var startTime) ? startTime : TimeSpan.Zero,
+        var info = new MediaInfo(duration, ContainerByPath.TryGetValue(path, out var container) ? container : "mp4", video, audio, StartTimeByPath.TryGetValue(path, out var startTime) ? startTime : TimeSpan.Zero,
             ExtraStreamsByPath.TryGetValue(path, out var extraStreams) ? extraStreams : 0);
         return Task.FromResult(ProbeResult.Success(info));
     }

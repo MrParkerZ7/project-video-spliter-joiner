@@ -1041,7 +1041,7 @@ public sealed class SplitViewModel : ObservableObject
             {
                 if (indexTask.Status == TaskStatus.RanToCompletion)
                 {
-                    Keyframes = indexTask.Result;
+                    Keyframes = FromStartOfFile(indexTask.Result);
                     UpdateKeyframeWarning();
                 }
 
@@ -1070,7 +1070,7 @@ public sealed class SplitViewModel : ObservableObject
 
                 if (t.Status == TaskStatus.RanToCompletion)
                 {
-                    Keyframes = t.Result;
+                    Keyframes = FromStartOfFile(t.Result);
                     UpdateKeyframeWarning();
                 }
                 // Faulted/cancelled → leave Keyframes empty; snap falls back (EnsureKeyframesAsync).
@@ -1080,6 +1080,38 @@ public sealed class SplitViewModel : ObservableObject
             CancellationToken.None,
             TaskContinuationOptions.ExecuteSynchronously,
             completionScheduler);
+    }
+
+    /// <summary>The loaded file's <see cref="MediaInfo.TimelineStart"/> (T-302): zero for every file but a .ts or .mpg.</summary>
+    private TimeSpan TimelineStart => Info?.TimelineStart ?? TimeSpan.Zero;
+
+    /// <summary>
+    /// The probe's keyframes (source timestamps) as times from the start of the file (T-302), the base of every time on
+    /// this screen: the preview, the timeline, the markers and the parts.
+    /// </summary>
+    private IReadOnlyList<TimeSpan> FromStartOfFile(IReadOnlyList<TimeSpan> keyframes)
+    {
+        var start = TimelineStart;
+        return start == TimeSpan.Zero ? keyframes : keyframes.Select(k => k - start).ToArray();
+    }
+
+    /// <summary>
+    /// A split's result as the screen shows it (T-302): the engine's times are source timestamps, the "Segments produced"
+    /// list counts from the start of the file like the markers and the parts above it.
+    /// </summary>
+    private static SplitResult FromStartOfFile(SplitResult result, TimeSpan start)
+    {
+        if (start == TimeSpan.Zero)
+        {
+            return result;
+        }
+
+        TimeSpan At(TimeSpan source) => source > start ? source - start : TimeSpan.Zero;
+
+        var segments = result.Segments
+            .Select(s => s with { Start = At(s.Start), End = At(s.End), ActualStart = At(s.ActualStart) })
+            .ToArray();
+        return result with { Segments = segments };
     }
 
     /// <summary>
@@ -1102,7 +1134,7 @@ public sealed class SplitViewModel : ObservableObject
         {
             try
             {
-                return await task.ConfigureAwait(true);
+                return FromStartOfFile(await task.ConfigureAwait(true));
             }
             catch
             {
@@ -1399,8 +1431,10 @@ public sealed class SplitViewModel : ObservableObject
             return;
         }
 
+        // T-302: the engine takes source timestamps (its keyframes are), so the start goes back on.
+        var timelineStart = TimelineStart;
         var cutPoints = Markers
-            .Select(m => m.Requested)
+            .Select(m => m.Requested + timelineStart)
             .OrderBy(t => t)
             .ToList()
             .AsReadOnly();
@@ -1455,7 +1489,7 @@ public sealed class SplitViewModel : ObservableObject
 
         if (Operation.State == OperationState.Completed && result is not null)
         {
-            LastResult = result;
+            LastResult = FromStartOfFile(result, timelineStart);
             StatusText = result.Warnings.Count > 0
                 ? $"Split complete with {result.Warnings.Count} warning(s)."
                 : "Split complete.";

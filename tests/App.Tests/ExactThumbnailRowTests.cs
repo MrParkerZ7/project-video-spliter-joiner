@@ -209,7 +209,9 @@ public sealed class ExactThumbnailRowTests : IDisposable
     }
 
     // serves-spec: SPEC-011#I61 - T-196 review: the start time belongs to the file, not to the Exact verdict. A re-probe of the row that
-    // reports the same verdict with another start time moves the chip's seek offset, so the chips are grabbed again at it.
+    // reports the same verdict with another start time moves the chip's seek offset, so the chips are grabbed again at it. T-302: on a
+    // file that keeps its own timestamps (both probes report the fake's container); a .ts row, probed as mpegts, counts from its
+    // start, so its chip's offset is the row's time either way.
     [Trait("serves-spec", "SPEC-011")]
     [Fact]
     public async Task AReProbeThatChangesTheStartTime_GrabsTheChipsAgain_AtTheNewOffset()
@@ -222,7 +224,7 @@ public sealed class ExactThumbnailRowTests : IDisposable
         ExactTimes(thumbs, path).Last().TotalSeconds.Should().BeApproximately(10 - 1.445333, 1e-6, "precondition");
 
         row.SetSourceMedia(new VideoSplitJoiner.Core.Media.MediaInfo(
-            S(60), "mpegts", Array.Empty<VideoSplitJoiner.Core.Media.StreamInfo>(), Array.Empty<VideoSplitJoiner.Core.Media.StreamInfo>(), S(2.0)));
+            S(60), "mp4", Array.Empty<VideoSplitJoiner.Core.Media.StreamInfo>(), Array.Empty<VideoSplitJoiner.Core.Media.StreamInfo>(), S(2.0)));
         await SettleAsync(row);
 
         ExactTimes(thumbs, path).Last().TotalSeconds.Should().BeApproximately(10 - 2.0, 1e-6);

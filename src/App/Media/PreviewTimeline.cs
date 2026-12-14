@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
+using VideoSplitJoiner.Core.Media;
 
 namespace VideoSplitJoiner.App.Media;
 
@@ -27,14 +28,19 @@ public sealed record PreviewStream(
 /// play past the last picture frame (it takes the picture as its main stream whenever there is one). A screen recording
 /// or a camera clip can carry sound well past that frame. For such a file the timeline is the container's length, and a
 /// seek past the picture parks the element on the picture's end (the last frame stays on screen) while the position
-/// reported is the one asked for. Every other file is left exactly as FFME reads it.</para>
+/// reported is the one asked for.</para>
+///
+/// <para>T-302: FFME's positions are source timestamps, which on a transport or program stream start late (about 1.4 s) while
+/// its length does not. Every time this class gives or takes is counted from the start of the file
+/// (<see cref="MediaInfo.TimelineStartOf"/>); only <see cref="Seek"/>'s result and <see cref="Position"/>'s argument are the
+/// element's own timestamps. Every other file is left exactly as FFME reads it.</para>
 /// </summary>
 public sealed class PreviewTimeline
 {
     // Sound that ends this little after the picture is encoder padding, not a tail anyone can hear or aim at.
     private static readonly TimeSpan TailThreshold = TimeSpan.FromMilliseconds(100);
 
-    // FFME's positions are absolute on a file whose timestamps start later (MPEG-TS): a container length is then on another axis.
+    // On a late-starting file that stays on its own timestamps (an MP4 or MKV with an offset), a container length is on another axis.
     private static readonly TimeSpan LatestContainerStart = TimeSpan.FromMilliseconds(100);
 
     // A still grab asked for too close to the picture's end finds no frame: this far back, and a frame and a half of it.
@@ -48,6 +54,9 @@ public sealed class PreviewTimeline
 
     private TimeSpan? _held;
 
+    // T-302: what is taken off the element's timestamps (zero for every file but a transport or program stream).
+    private TimeSpan _start;
+
     /// <summary>The timeline's length, or null while unknown.</summary>
     public TimeSpan? Duration { get; private set; }
 
@@ -60,33 +69,47 @@ public sealed class PreviewTimeline
     /// <summary>True while the playhead is held past the picture.</summary>
     public bool IsPastPicture => _held is not null;
 
-    /// <summary>Take the newly opened file's figures. <paramref name="writer"/> is the container's <c>encoder</c> tag.</summary>
+    /// <summary>
+    /// Take the newly opened file's figures. <paramref name="writer"/> is the container's <c>encoder</c> tag,
+    /// <paramref name="container"/> its format name (<c>mpegts</c>).
+    /// </summary>
     public void Open(
         TimeSpan? naturalDuration,
         TimeSpan containerStart,
         TimeSpan containerDuration,
         IEnumerable<PreviewStream> streams,
-        string? writer = null)
+        string? writer = null,
+        string? container = null)
     {
         var byFfmpeg = writer?.StartsWith("Lavf", StringComparison.OrdinalIgnoreCase) == true;
         Reset();
         Duration = naturalDuration;
+        _start = MediaInfo.TimelineStartOf(container, containerStart);
 
-        if (naturalDuration is not { } natural || containerStart > LatestContainerStart)
+        if (naturalDuration is not { } natural || containerStart - _start > LatestContainerStart)
         {
             return;
+        }
+
+        // T-302: a stream counted from the file's start is as long as the file. FFME's natural duration is the picture's, which
+        // starts later than the file does when the sound comes first.
+        if (_start > TimeSpan.Zero && containerDuration > natural)
+        {
+            Duration = containerDuration;
         }
 
         var all = streams.ToList();
         var picture = all.FirstOrDefault(s => IsKind(s, "video") && (s.Disposition & StillPictureDispositions) == 0);
         var sounds = all.Where(s => IsKind(s, "audio")).ToList();
-        if (picture is null || sounds.Count == 0 || EndOf(picture, byFfmpeg) is not { } pictureEnd)
+        if (picture is null || sounds.Count == 0 || EndOf(picture, byFfmpeg) is not { } pictureStreamEnd)
         {
             return;
         }
 
+        var pictureEnd = pictureStreamEnd - _start;
+
         // A sound stream that gives no length of its own is taken to reach the container's end.
-        var soundEnd = sounds.Max(s => EndOf(s, byFfmpeg) ?? containerDuration);
+        var soundEnd = sounds.Max(s => EndOf(s, byFfmpeg) is { } end ? end - _start : containerDuration);
         if (soundEnd - pictureEnd <= TailThreshold)
         {
             return;
@@ -107,6 +130,7 @@ public sealed class PreviewTimeline
         PictureEnd = null;
         LastFrameAt = null;
         _held = null;
+        _start = TimeSpan.Zero;
     }
 
     /// <summary>Keep <paramref name="t"/> inside the timeline.</summary>
@@ -120,24 +144,33 @@ public sealed class PreviewTimeline
         return Duration is { } d && t > d ? d : t;
     }
 
-    /// <summary>Note a seek to <paramref name="target"/> and return where the element is to go for it.</summary>
+    /// <summary>Note a seek to <paramref name="target"/> and return where the element is to go for it, in its own timestamps.</summary>
     public TimeSpan Seek(TimeSpan target)
     {
         if (PictureEnd is { } end && target > end)
         {
             _held = target;
-            return end;
+            return end + _start;
         }
 
         _held = null;
-        return target;
+        return target + _start;
     }
 
     /// <summary>Hand the position back to the element (play, stop, a frame step).</summary>
     public void Release() => _held = null;
 
     /// <summary>The position to report, given the element's own.</summary>
-    public TimeSpan Position(TimeSpan elementPosition) => _held ?? elementPosition;
+    public TimeSpan Position(TimeSpan elementPosition)
+    {
+        if (_held is { } held)
+        {
+            return held;
+        }
+
+        var position = elementPosition - _start;
+        return position > TimeSpan.Zero ? position : TimeSpan.Zero;
+    }
 
     private static bool IsKind(PreviewStream stream, string kind) =>
         string.Equals(stream.Kind, kind, StringComparison.OrdinalIgnoreCase);

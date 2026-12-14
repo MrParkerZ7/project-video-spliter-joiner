@@ -552,8 +552,13 @@ internal sealed class FakeProbe : IMediaProbe
     private readonly IReadOnlyList<TimeSpan> _keyframes;
     private readonly MediaProbe _real = new(new FakeFfprobeRunner("{}"));
 
-    public FakeProbe(TimeSpan duration, IReadOnlyList<TimeSpan> keyframes)
+    private readonly string _container;
+    private readonly TimeSpan _startTime;
+
+    public FakeProbe(TimeSpan duration, IReadOnlyList<TimeSpan> keyframes, string container = "mp4", TimeSpan startTime = default)
     {
+        _container = container;
+        _startTime = startTime;
         _duration = duration;
         _keyframes = keyframes;
     }
@@ -561,9 +566,10 @@ internal sealed class FakeProbe : IMediaProbe
     public Task<ProbeResult> ProbeAsync(string path, CancellationToken ct = default) =>
         Task.FromResult(ProbeResult.Success(new MediaInfo(
             _duration,
-            "mp4",
+            _container,
             new List<StreamInfo>().AsReadOnly(),
-            new List<StreamInfo>().AsReadOnly())));
+            new List<StreamInfo>().AsReadOnly(),
+            _startTime)));
 
     public Task<IReadOnlyList<TimeSpan>> GetKeyframesAsync(string path, CancellationToken ct = default) =>
         Task.FromResult(_keyframes);

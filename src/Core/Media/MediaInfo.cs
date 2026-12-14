@@ -35,6 +35,22 @@ public sealed record MediaInfo(
     public bool HasAudio => AudioStreams.Count > 0;
 
     /// <summary>
+    /// The source timestamp this file's time is counted from (T-302): the <see cref="StartTime"/> of an MPEG transport or program
+    /// stream, zero for every other file. See <see cref="TimelineStartOf"/>.
+    /// </summary>
+    public TimeSpan TimelineStart => TimelineStartOf(Container, StartTime);
+
+    /// <summary>
+    /// T-302: the source timestamp a file's time is counted from, the one definition the preview, the screens and the split plan
+    /// share. A transport or program stream (<c>mpegts</c>: .ts, .m2ts, .mts; <c>mpeg</c>: .mpg, .vob) starts late, about 1.4 s,
+    /// while its <see cref="Duration"/> is a length, so its source timestamps run from <c>start_time</c> to
+    /// <c>start_time + Duration</c> and the screens count from <c>start_time</c>. Every other container is left on its own
+    /// timestamps: Matroska's header duration is already the END time, and an MP4 starts at zero. Never negative.
+    /// </summary>
+    public static TimeSpan TimelineStartOf(string? container, TimeSpan startTime) =>
+        container is "mpegts" or "mpeg" && startTime > TimeSpan.Zero ? startTime : TimeSpan.Zero;
+
+    /// <summary>
     /// A source time (a keyframe's pts, the base of the probe's keyframe list) as an ffmpeg input <c>-ss</c> offset (T-196, SPEC-004
     /// I47): <c>max(0, sourceTime - StartTime)</c>. ffmpeg counts <c>-ss</c> from the format <c>start_time</c>, so on an MPEG-TS
     /// (about 1.4 s) a grab at the keyframe's own time lands that much late. The same conversion the lossless per-segment cut makes

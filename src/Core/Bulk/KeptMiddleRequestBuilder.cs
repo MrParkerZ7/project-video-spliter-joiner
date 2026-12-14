@@ -61,7 +61,8 @@ public sealed class KeptMiddleRequestBuilder : IBulkTrimRequestBuilder
                 _probe.SnapToNearestKeyframe,
                 averageGop,
                 item.IntroEnd,
-                item.OutroStart);
+                item.OutroStart,
+                ok.Info.TimelineStart);
         }
         catch (SplitException ex)
         {
