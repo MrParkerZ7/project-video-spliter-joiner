@@ -23,6 +23,16 @@ public sealed class TransportOrderTests
         return runs?.Task ?? Task.FromResult(true);
     };
 
+    // What was waiting is sent on a continuation, which the test's scheduler runs when it gets to it: one yield is not
+    // always enough.
+    private async Task UntilSent(int count)
+    {
+        for (var tries = 0; tries < 1000 && _sent.Count < count; tries++)
+        {
+            await Task.Delay(1);
+        }
+    }
+
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
@@ -82,11 +92,11 @@ public sealed class TransportOrderTests
         _sent.Should().Equal("play");
 
         play.SetResult(true);
-        await Task.Yield();
+        await UntilSent(2);
         _sent.Should().Equal("play", "pause");
 
         pause.SetResult(true);
-        await Task.Yield();
+        await UntilSent(3);
         _sent.Should().Equal("play", "pause", "seek");
 
         seek.SetResult(true);
@@ -140,5 +150,78 @@ public sealed class TransportOrderTests
 
         _order.IsPending.Should().BeFalse();
         _sent.Should().Equal("pause", "play");
+    }
+
+    [Fact]
+    public async Task A_seek_that_runs_alone_waits_for_every_command_and_seek_before_it()
+    {
+        var seek = new TaskCompletionSource<bool>();
+        _ = _order.Seek(Send("seek", seek));
+        var landed = 0;
+
+        var alone = _order.SeekAlone(Send("alone"), () => landed++);
+
+        _sent.Should().Equal("seek");
+        seek.SetResult(true);
+        (await alone).Should().BeTrue();
+        _sent.Should().Equal("seek", "alone");
+        landed.Should().Be(1);
+    }
+
+    [Fact]
+    public async Task Of_the_seeks_waiting_to_run_alone_only_the_newest_is_sent_and_reports_its_landing()
+    {
+        var first = new TaskCompletionSource<bool>();
+        var landed = new List<string>();
+        _ = _order.SeekAlone(Send("first", first), () => landed.Add("first"));
+        var second = _order.SeekAlone(Send("second"), () => landed.Add("second"));
+        var third = _order.SeekAlone(Send("third"), () => landed.Add("third"));
+
+        first.SetResult(true);
+        (await second).Should().BeFalse();
+        (await third).Should().BeTrue();
+
+        _sent.Should().Equal("first", "third");
+        landed.Should().Equal("third");
+    }
+
+    [Fact]
+    public async Task A_command_asked_after_a_seek_that_runs_alone_waits_for_it()
+    {
+        var alone = new TaskCompletionSource<bool>();
+        _ = _order.SeekAlone(Send("alone", alone), () => { });
+
+        var play = _order.Command(Send("play"));
+
+        _sent.Should().Equal("alone");
+        _order.IsPending.Should().BeTrue();
+        alone.SetResult(true);
+        await play;
+        _sent.Should().Equal("alone", "play");
+    }
+
+    [Fact]
+    public async Task A_seek_asked_from_the_landing_of_one_that_ran_at_once_is_pending_behind_it()
+    {
+        var next = new TaskCompletionSource<bool>();
+
+        await _order.SeekAlone(Send("first"), () => _ = _order.SeekAlone(Send("next", next), () => { }));
+
+        _order.IsPending.Should().BeTrue("the seek the landing asked for is still running");
+        next.SetResult(true);
+    }
+
+    [Fact]
+    public async Task A_seek_waiting_when_the_file_is_forgotten_is_dropped()
+    {
+        var first = new TaskCompletionSource<bool>();
+        _ = _order.SeekAlone(Send("first", first), () => { });
+        var waiting = _order.SeekAlone(Send("waiting"), () => { });
+
+        _order.Forget();
+        first.SetResult(true);
+
+        (await waiting).Should().BeFalse();
+        _sent.Should().Equal("first");
     }
 }

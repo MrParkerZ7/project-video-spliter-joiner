@@ -44,7 +44,7 @@ public interface IMediaProbe
 }
 
 /// <inheritdoc cref="IMediaProbe" />
-public sealed class MediaProbe : IMediaProbe, IVideoFrameProbe, ISeekLandingProbe
+public sealed class MediaProbe : IMediaProbe, IVideoFrameProbe, ISeekLandingProbe, IHeadKeyframeProbe
 {
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
@@ -376,7 +376,7 @@ public sealed class MediaProbe : IMediaProbe, IVideoFrameProbe, ISeekLandingProb
     /// scan runs it as it is; the sample-table check (T-194) adds <c>-read_intervals</c>, and <c>-nofind_stream_info</c> because a
     /// window of one GOP needs none of the stream probing ffprobe does first.
     /// </summary>
-    private static FfmpegArgs PacketScanArgs(string path, string? readInterval = null)
+    private static FfmpegArgs PacketScanArgs(string path, string? readInterval = null, bool findStreamInfo = false)
     {
         var args = FfmpegArgs.ForFfprobe()
             .Raw(
@@ -386,7 +386,11 @@ public sealed class MediaProbe : IMediaProbe, IVideoFrameProbe, ISeekLandingProb
                 "-print_format", "json");
         if (readInterval is not null)
         {
-            args.Raw("-read_intervals", readInterval, "-nofind_stream_info");
+            args.Raw("-read_intervals", readInterval);
+            if (!findStreamInfo)
+            {
+                args.Raw("-nofind_stream_info");
+            }
         }
 
         return args.Input(path);
@@ -716,6 +720,47 @@ public sealed class MediaProbe : IMediaProbe, IVideoFrameProbe, ISeekLandingProb
             H264PictureKind.NonIdr => false,
             _ => null,
         };
+    }
+
+    // T-305: most files have their second keyframe within a few seconds, and 30 s of a 4K file is hundreds of megabytes.
+    private static readonly int[] HeadWindowSeconds = { 5, 30 };
+
+    /// <inheritdoc />
+    public async Task<TimeSpan?> GetSecondKeyframeAsync(string path, CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
+        {
+            return null;
+        }
+
+        foreach (var seconds in HeadWindowSeconds)
+        {
+            SortedSet<TimeSpan> keyframes;
+            try
+            {
+                var interval = string.Create(CultureInfo.InvariantCulture, $"%+{seconds}");
+                // With the stream info: without it ffprobe lists no packet of a program stream (.mpg, .vob).
+                var args = PacketScanArgs(path, interval, findStreamInfo: true);
+                var json = await _ffprobe.RunJsonAsync(args, ct).ConfigureAwait(false);
+                keyframes = KeyframeTimes(JsonDeserialize<FfprobePacketsRoot>(json));
+            }
+            catch (Exception ex) when (ex is FfprobeException or JsonException)
+            {
+                return null;
+            }
+
+            if (keyframes.Count == 0)
+            {
+                return null;
+            }
+
+            if (keyframes.Count > 1)
+            {
+                return keyframes.ElementAt(1);
+            }
+        }
+
+        return TimeSpan.MaxValue;
     }
 
     /// <inheritdoc />

@@ -37,6 +37,28 @@ public class MediaProbeIntegrationTests
         return FfmpegTestBinaries.SkipIfMissing(_output, MediaFixtures.FfmpegAvailable, "ffmpeg");
     }
 
+    // serves-spec: SPEC-004#I50 - a program stream answers only when ffprobe reads its stream info.
+    [Trait("serves-spec", "SPEC-004")]
+    [SkippableTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task GetSecondKeyframeAsync_TransportAndProgramStream_IsTheSecondOfTheWholeScan(bool program)
+    {
+        if (ShouldSkip())
+        {
+            return;
+        }
+
+        var probe = MakeProbe();
+        var path = program ? _fixtures.ProgramStreamPath : _fixtures.TransportStreamPath;
+
+        var second = await probe.GetSecondKeyframeAsync(path);
+
+        var all = await probe.GetKeyframesAsync(path);
+        all.Count.Should().BeGreaterThan(2, "the fixture has a keyframe about every second of its four");
+        second.Should().Be(all[1]);
+    }
+
     [SkippableFact]
     public async Task ProbeAsync_AvFixture_ReportsDurationStreamsAndContainer()
     {

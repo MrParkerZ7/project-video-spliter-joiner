@@ -1,0 +1,685 @@
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.Threading;
+using System.Threading.Tasks;
+using FluentAssertions;
+using VideoSplitJoiner.App.Media;
+using Xunit;
+
+namespace VideoSplitJoiner.App.Tests;
+
+/// <summary>
+/// T-305 — the start of a transport or program stream. FFME 7.0.361-beta.1 cannot seek into its first keyframe interval: it
+/// seeks by presentation time and these demuxers search by decode time, which runs earlier. The fake below behaves as the
+/// real element was measured to on a 30 fps .ts.
+/// </summary>
+public class PreviewHeadSeekTests
+{
+    private const double Fps = 30;
+
+    // The picture of a .ts starts late, about 1.4 s.
+    private static readonly TimeSpan First = TimeSpan.FromSeconds(1.466666);
+
+    private static TimeSpan Frames(double n) => TimeSpan.FromSeconds(n / Fps);
+
+    private static TimeSpan At(int frame) => First + Frames(frame);
+
+    /// <summary>
+    /// The element: a cache of 8 frames, and a seek outside it taken 4 frames early. A seek of its own that starts inside the
+    /// first keyframe interval leaves a wrong picture under the time asked for; its seek to the start lands on the second
+    /// keyframe. An app's index makes a seek decode from the first frame, and a rewind fills the cache from it.
+    /// </summary>
+    private sealed class FakeFfme : IHeadSeekElement
+    {
+        private const int Cache = 8;
+        private readonly int _length;
+        private readonly int _keyframeEvery;
+        private int _from;
+
+        // How many frames of the cache are decoded: a rewind returns with one, the rest follow.
+        private int _filled = Cache;
+
+        private bool _wrong;
+
+        public FakeFfme(int length = 300, int keyframeEvery = 30)
+        {
+            _length = length;
+            _keyframeEvery = keyframeEvery;
+            Position = First;
+        }
+
+        public TimeSpan SecondKeyframe => _keyframeEvery < _length ? At(_keyframeEvery) : TimeSpan.MaxValue;
+
+        public TimeSpan Position { get; private set; }
+
+        public TimeSpan Landed => Position;
+
+        public bool IsPlaying { get; set; }
+
+        /// <summary>How far the position runs on after each seek before it is read.</summary>
+        public TimeSpan Drift { get; set; }
+
+        public bool ReadsFromStart { get; private set; }
+
+        /// <summary>The targets sought, in order.</summary>
+        public List<TimeSpan> Seeks { get; } = new();
+
+        /// <summary>For each of <see cref="Seeks"/>, whether the index was on.</summary>
+        public List<bool> Indexed { get; } = new();
+
+        public int Steps { get; private set; }
+
+        /// <summary>How many frames a step moves: more than one where a frame of a variable frame rate is long.</summary>
+        public int Stride { get; set; } = 1;
+
+        public int Rewinds { get; private set; }
+
+        public int Settles { get; private set; }
+
+        public int FillsPerSettle { get; set; } = Cache;
+
+        public TimeSpan MovedBackBy { get; private set; }
+
+        public bool Refuses { get; set; }
+
+        public bool Throws { get; set; }
+
+        /// <summary>Run once, inside the next rewind, seek or wait: what the user does while it is running.</summary>
+        public Action? Meanwhile { get; set; }
+
+        /// <summary>The frame on screen, -1 for a wrong picture.</summary>
+        public int Picture => _wrong ? -1 : (int)Math.Round((Position - First).TotalSeconds * Fps, MidpointRounding.AwayFromZero);
+
+        public void ReadFromStart(bool on) => ReadsFromStart = on;
+
+        public Task<bool> Seek(TimeSpan target)
+        {
+            Seeks.Add(target);
+            Indexed.Add(ReadsFromStart);
+            if (Throws)
+            {
+                throw new InvalidOperationException("boom");
+            }
+
+            if (Refuses)
+            {
+                return Task.FromResult(false);
+            }
+
+            Go(target);
+            Position += Drift;
+            Interrupt();
+            return Task.FromResult(true);
+        }
+
+        public Task<bool> Step(int direction)
+        {
+            Steps++;
+            Go(Position + Frames(direction * Stride));
+            return Task.FromResult(true);
+        }
+
+        public Task<bool> Rewind(TimeSpan target, TimeSpan back)
+        {
+            Rewinds++;
+            MovedBackBy = back;
+            _from = 0;
+            _filled = 1;
+            _wrong = false;
+            Position = target;
+            Interrupt();
+            return Task.FromResult(true);
+        }
+
+        public Task Settle(int attempt)
+        {
+            Settles++;
+            _filled = Math.Min(Cache, _filled + (FillsPerSettle * (attempt + 1)));
+            Interrupt();
+            return Task.CompletedTask;
+        }
+
+        private bool Cached(TimeSpan t) => t >= At(_from) && t <= At(Math.Min(_from + _filled, _length)) + Frames(0.01);
+
+        private void Go(TimeSpan target)
+        {
+            if (!Cached(target))
+            {
+                var frame = (int)Math.Floor((target - First).TotalSeconds * Fps + 0.001);
+                var early = target - Frames(4);
+                if (early <= First)
+                {
+                    // Its own seek to the start, which the index has no part in: the second keyframe.
+                    _from = _keyframeEvery < _length ? _keyframeEvery : _from;
+                    _wrong = false;
+                }
+                else
+                {
+                    _from = Math.Max(0, Math.Min(frame, _length) - Cache + 2);
+                    _wrong = !ReadsFromStart && early < SecondKeyframe;
+                }
+
+                _filled = Cache;
+            }
+
+            var low = At(_from);
+            var high = At(Math.Min(_from + _filled, _length));
+            Position = target < low ? low : target > high ? high : target;
+        }
+
+        private void Interrupt()
+        {
+            var meanwhile = Meanwhile;
+            Meanwhile = null;
+            meanwhile?.Invoke();
+        }
+    }
+
+    private static PreviewHeadSeek Opened(FakeFfme element, bool secondKnown = true)
+    {
+        var head = new PreviewHeadSeek();
+        var learn = head.Open(First, Fps, element.ReadFromStart);
+        if (secondKnown)
+        {
+            learn!(element.SecondKeyframe);
+        }
+
+        return head;
+    }
+
+    private static Task<bool> Seek(PreviewHeadSeek head, FakeFfme element, TimeSpan target) => head.SeekAsync(target, element);
+
+    private static Task<bool> Step(PreviewHeadSeek head, FakeFfme element, int direction) => head.StepAsync(direction, element);
+
+    [Fact]
+    public async Task The_fake_element_misses_as_the_real_one_was_measured_to()
+    {
+        var element = new FakeFfme();
+
+        await element.Seek(At(270));
+        await element.Seek(At(15));
+        element.Picture.Should().Be(-1, "a seek into the first interval shows a wrong picture");
+
+        await element.Seek(At(270));
+        await element.Seek(At(0));
+        element.Picture.Should().Be(30, "a seek to the start lands on the second keyframe");
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(3)]
+    [InlineData(4)]
+    [InlineData(5)]
+    [InlineData(6)]
+    [InlineData(15)]
+    [InlineData(29)]
+    [InlineData(31)]
+    [InlineData(36)]
+    [InlineData(150)]
+    public async Task A_seek_shows_the_frame_asked_for(int frame)
+    {
+        var element = new FakeFfme();
+        var head = Opened(element);
+        await Seek(head, element, At(270));
+
+        var sent = await Seek(head, element, At(frame));
+
+        sent.Should().BeTrue();
+        element.Picture.Should().Be(frame);
+        element.ReadsFromStart.Should().BeFalse("the index is for that one seek only");
+    }
+
+    [Theory]
+    [InlineData(100)]
+    [InlineData(200)]
+    [InlineData(239)]
+    public async Task A_long_first_interval_is_read_from_the_start_throughout(int frame)
+    {
+        var element = new FakeFfme(length: 600, keyframeEvery: 240);
+        var head = Opened(element);
+        await Seek(head, element, At(500));
+
+        await Seek(head, element, At(frame));
+
+        element.Picture.Should().Be(frame);
+    }
+
+    [Theory]
+    [InlineData(10)]
+    [InlineData(44)]
+    public async Task Before_the_second_keyframe_is_known_the_first_second_and_a_half_is_read_at_once(int frame)
+    {
+        var element = new FakeFfme(length: 600, keyframeEvery: 240);
+        var head = Opened(element, secondKnown: false);
+
+        var seek = Seek(head, element, At(frame));
+
+        seek.IsCompleted.Should().BeTrue();
+        await seek;
+        element.Picture.Should().Be(frame);
+    }
+
+    [Fact]
+    public async Task A_seek_further_on_waits_for_the_second_keyframe()
+    {
+        var element = new FakeFfme(length: 600, keyframeEvery: 240);
+        var head = new PreviewHeadSeek();
+        var learn = head.Open(First, Fps, element.ReadFromStart)!;
+
+        var seek = Seek(head, element, At(100));
+
+        element.Seeks.Should().BeEmpty("the answer says whether FFME can make this seek itself");
+        learn(element.SecondKeyframe);
+        (await seek).Should().BeTrue();
+        element.Picture.Should().Be(100);
+    }
+
+    [Fact]
+    public async Task A_second_keyframe_that_cannot_be_said_leaves_the_far_seek_to_the_element()
+    {
+        var element = new FakeFfme(length: 600, keyframeEvery: 240);
+        var head = new PreviewHeadSeek();
+        head.Open(First, Fps, element.ReadFromStart)!(null);
+
+        await Seek(head, element, At(100));
+
+        element.Indexed.Should().Equal(false);
+    }
+
+    [Fact]
+    public async Task A_file_replaced_while_a_seek_waits_is_sent_nothing()
+    {
+        var element = new FakeFfme(length: 600, keyframeEvery: 240);
+        var head = new PreviewHeadSeek();
+        var learn = head.Open(First, Fps, element.ReadFromStart)!;
+        var seek = Seek(head, element, At(100));
+
+        head.Reset();
+        learn(element.SecondKeyframe);
+
+        (await seek).Should().BeFalse();
+        element.Seeks.Should().BeEmpty();
+    }
+
+    [Fact]
+    public async Task A_long_frame_near_the_start_is_stepped_over_not_sought()
+    {
+        // A variable frame rate: one press moves half a second, short of the second keyframe.
+        var element = new FakeFfme(keyframeEvery: 90) { Stride = 15 };
+        var head = Opened(element);
+
+        await Step(head, element, 1);
+
+        element.Picture.Should().Be(15);
+        element.Rewinds.Should().Be(0);
+        element.Seeks.Should().BeEmpty();
+    }
+
+    [Fact]
+    public async Task A_step_back_on_the_first_frame_sends_nothing()
+    {
+        var element = new FakeFfme();
+        var head = Opened(element);
+
+        var sent = await Step(head, element, -1);
+
+        sent.Should().BeTrue();
+        element.Steps.Should().Be(0);
+        element.Seeks.Should().BeEmpty();
+    }
+
+    [Fact]
+    public async Task A_second_keyframe_inside_the_first_second_and_a_half_shortens_nothing()
+    {
+        var element = new FakeFfme(length: 300, keyframeEvery: 10);
+        var head = Opened(element);
+        await Seek(head, element, At(270));
+        element.Indexed.Clear();
+
+        await Seek(head, element, At(30));
+
+        element.Indexed.Should().Equal(true);
+    }
+
+    [Fact]
+    public async Task A_seek_past_the_first_interval_is_the_elements_own()
+    {
+        var element = new FakeFfme();
+        var head = Opened(element);
+
+        await Seek(head, element, At(150));
+
+        element.Seeks.Should().Equal(At(150));
+        element.Indexed.Should().Equal(false);
+        element.Rewinds.Should().Be(0);
+    }
+
+    [Fact]
+    public async Task A_first_interval_past_reach_is_read_only_that_far()
+    {
+        var element = new FakeFfme(length: 3000, keyframeEvery: 3000);
+        var head = Opened(element);
+        element.SecondKeyframe.Should().Be(TimeSpan.MaxValue);
+
+        await Seek(head, element, First + PreviewHeadSeek.Reach + Frames(1));
+
+        element.Indexed.Should().Equal(false);
+    }
+
+    [Fact]
+    public async Task A_file_with_one_keyframe_is_read_from_the_start_to_its_end()
+    {
+        var element = new FakeFfme(length: 150, keyframeEvery: 3000);
+        var head = Opened(element);
+
+        await Seek(head, element, At(100));
+
+        element.Picture.Should().Be(100);
+    }
+
+    [Fact]
+    public async Task A_target_before_the_picture_goes_to_its_first_frame()
+    {
+        // Counted from the file's start, 0:00 is before the picture: the sound starts first.
+        var element = new FakeFfme();
+        var head = Opened(element);
+        await Seek(head, element, At(270));
+
+        await Seek(head, element, First - TimeSpan.FromMilliseconds(23));
+
+        element.Picture.Should().Be(0);
+    }
+
+    [Theory]
+    [InlineData(0, 1)]
+    [InlineData(4, 1)]
+    [InlineData(5, 0)]
+    [InlineData(20, 0)]
+    public async Task Only_the_first_frames_are_reached_by_a_rewind(int frame, int rewinds)
+    {
+        var element = new FakeFfme();
+        var head = Opened(element);
+        await Seek(head, element, At(270));
+
+        await Seek(head, element, At(frame));
+
+        element.Rewinds.Should().Be(rewinds);
+        element.Picture.Should().Be(frame);
+    }
+
+    [Theory]
+    [InlineData(2)]
+    [InlineData(4)]
+    public async Task A_frame_the_cache_has_not_decoded_yet_is_waited_for(int frame)
+    {
+        var element = new FakeFfme { FillsPerSettle = 2 };
+        var head = Opened(element);
+        await Seek(head, element, At(270));
+
+        await Seek(head, element, At(frame));
+
+        element.Picture.Should().Be(frame);
+        element.Settles.Should().BeGreaterThan(0);
+    }
+
+    [Fact]
+    public async Task The_wait_for_the_cache_gives_up()
+    {
+        var element = new FakeFfme { FillsPerSettle = 0 };
+        var head = Opened(element);
+        await Seek(head, element, At(270));
+
+        var sent = await Seek(head, element, At(3));
+
+        sent.Should().BeTrue();
+        element.Settles.Should().Be(4);
+        element.Picture.Should().Be(0, "the first frame, not the second keyframe, is left on screen");
+    }
+
+    [Fact]
+    public async Task A_landing_that_ran_on_during_playback_is_not_sent_again()
+    {
+        var element = new FakeFfme { IsPlaying = true };
+        var head = Opened(element);
+        await Seek(head, element, At(270));
+        element.Drift = TimeSpan.FromMilliseconds(200);
+
+        await Seek(head, element, At(3));
+
+        element.Rewinds.Should().Be(1);
+    }
+
+    [Fact]
+    public async Task The_rewind_moves_the_start_back_far_enough_for_its_seek_to_the_start()
+    {
+        var element = new FakeFfme();
+        var head = Opened(element);
+
+        await Seek(head, element, At(270));
+        await Seek(head, element, At(0));
+
+        // FFME's early seek for the first frame (4 frames before it) must land at or before the moved start.
+        var early = First + TimeSpan.FromMilliseconds(1) - Frames(4);
+        (First - element.MovedBackBy).Should().BeGreaterThanOrEqualTo(early);
+        element.MovedBackBy.Should().BeGreaterThan(Frames(3), "a first frame's decode time runs up to a few frames ahead");
+    }
+
+    [Fact]
+    public async Task Frame_steps_back_go_to_the_first_frame_and_stay_there()
+    {
+        var element = new FakeFfme();
+        var head = Opened(element);
+        await Seek(head, element, At(34));
+
+        for (var frame = 33; frame >= 0; frame--)
+        {
+            await Step(head, element, -1);
+            element.Picture.Should().Be(frame);
+        }
+
+        await Step(head, element, -1);
+        element.Picture.Should().Be(0);
+    }
+
+    [Fact]
+    public async Task Frame_steps_forward_from_the_start_never_jump()
+    {
+        // A rewind returns with its cache barely filled: FFME's own step past it would jump to the second keyframe.
+        var element = new FakeFfme { FillsPerSettle = 2 };
+        var head = Opened(element);
+        await Seek(head, element, At(270));
+        await Seek(head, element, At(0));
+
+        for (var frame = 1; frame <= 45; frame++)
+        {
+            await Step(head, element, 1);
+            element.Picture.Should().Be(frame);
+        }
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(-1)]
+    public async Task A_step_past_the_first_interval_is_the_elements_own(int direction)
+    {
+        var element = new FakeFfme();
+        var head = Opened(element);
+        await Seek(head, element, At(150));
+        element.Seeks.Clear();
+
+        await Step(head, element, direction);
+
+        element.Steps.Should().Be(1);
+        element.Seeks.Should().BeEmpty();
+    }
+
+    [Fact]
+    public async Task A_refused_seek_is_reported_as_it_was()
+    {
+        var element = new FakeFfme { Refuses = true };
+        var head = Opened(element);
+
+        var sent = await Seek(head, element, At(15));
+
+        sent.Should().BeFalse();
+        element.Seeks.Should().ContainSingle();
+    }
+
+    [Fact]
+    public async Task The_index_is_switched_off_when_the_seek_fails()
+    {
+        var element = new FakeFfme { Throws = true };
+        var head = Opened(element);
+
+        var seek = () => Seek(head, element, At(15));
+
+        await seek.Should().ThrowAsync<InvalidOperationException>();
+        element.ReadsFromStart.Should().BeFalse();
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_file_unloaded_or_replaced_during_the_rewind_is_sent_nothing_more(bool replaced)
+    {
+        var element = new FakeFfme();
+        var head = Opened(element);
+        await Seek(head, element, At(270));
+        element.Seeks.Clear();
+        element.Meanwhile = replaced ? () => head.Open(First, Fps, element.ReadFromStart) : head.Reset;
+
+        var sent = await Seek(head, element, At(3));
+
+        sent.Should().BeFalse();
+        element.Seeks.Should().BeEmpty();
+    }
+
+    [Fact]
+    public async Task A_new_file_starts_without_the_last_ones_second_keyframe()
+    {
+        var element = new FakeFfme(length: 600, keyframeEvery: 240);
+        var head = Opened(element);
+        head.Open(First, Fps, element.ReadFromStart);
+
+        await Seek(head, element, At(100));
+
+        element.Indexed.Should().Equal(false);
+    }
+
+    [Fact]
+    public async Task Another_container_is_left_as_it_is()
+    {
+        var element = new FakeFfme();
+        var head = new PreviewHeadSeek();
+
+        await head.SeekAsync(TimeSpan.Zero, element);
+        await head.StepAsync(-1, element);
+
+        head.Applies.Should().BeFalse();
+        element.Seeks.Should().Equal(TimeSpan.Zero);
+        element.Steps.Should().Be(1);
+    }
+
+    [Fact]
+    public void A_reset_forgets_the_file()
+    {
+        var head = Opened(new FakeFfme());
+
+        head.Reset();
+
+        head.Applies.Should().BeFalse();
+    }
+
+    [Fact]
+    public void A_file_that_gives_no_start_is_left_to_the_element()
+    {
+        var head = new PreviewHeadSeek();
+
+        var learn = head.Open(TimeSpan.MinValue, Fps, _ => { });
+
+        learn.Should().BeNull();
+        head.Applies.Should().BeFalse();
+    }
+
+    private sealed class Component
+    {
+        public TimeSpan StartTime { get; set; } = TimeSpan.FromSeconds(1.4);
+
+        public TimeSpan Duration { get; set; } = TimeSpan.FromSeconds(10);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task The_moved_start_and_the_length_are_put_back(bool fails)
+    {
+        var component = new Component();
+        var start = typeof(Component).GetProperty(nameof(Component.StartTime))!;
+        var length = typeof(Component).GetProperty(nameof(Component.Duration))!;
+        var during = TimeSpan.Zero;
+
+        var run = () => FfmePictureStart.AroundAsync(component, start, length, TimeSpan.FromSeconds(0.1), () =>
+        {
+            during = component.StartTime;
+            component.Duration += TimeSpan.FromSeconds(1);
+            return fails ? throw new InvalidOperationException("boom") : Task.FromResult(true);
+        });
+
+        if (fails)
+        {
+            await run.Should().ThrowAsync<InvalidOperationException>();
+        }
+        else
+        {
+            (await run()).Should().BeTrue();
+        }
+
+        during.Should().Be(TimeSpan.FromSeconds(1.3));
+        component.StartTime.Should().Be(TimeSpan.FromSeconds(1.4));
+        component.Duration.Should().Be(TimeSpan.FromSeconds(10));
+    }
+
+    [Fact]
+    public void The_library_has_the_members_the_moved_start_needs() =>
+        FfmePictureStart.IsSupported.Should().BeTrue("another FFME needs PreviewHeadSeek's way to the start looked at again");
+
+    [Theory]
+    [InlineData("mpegts", true)]
+    [InlineData("mpeg", true)]
+    [InlineData("mov,mp4,m4a,3gp,3g2,mj2", false)]
+    [InlineData("matroska,webm", false)]
+    [InlineData(null, false)]
+    public void Only_transport_and_program_streams_seek_by_decode_time(string? format, bool expected) =>
+        HeadSeekIndex.IsNeeded(format).Should().Be(expected);
+
+    [Theory]
+    [InlineData("en-US")]
+    [InlineData("sv-SE")]   // its minus sign is not the hyphen: the index is text, written and read back
+    public void The_index_holds_nothing_until_it_is_switched_on(string culture)
+    {
+        var before = Thread.CurrentThread.CurrentCulture;
+        Thread.CurrentThread.CurrentCulture = CultureInfo.GetCultureInfo(culture);
+        try
+        {
+            var index = new HeadSeekIndex(2);
+            index.Index.StreamIndex.Should().Be(2);
+            index.Index.Entries.Should().BeEmpty();
+
+            index.ReadFromStart(true);
+            index.ReadFromStart(true);
+
+            var entry = index.Index.Entries.Should().ContainSingle().Subject;
+            entry.StartTime.Should().Be(TimeSpan.Zero);
+            entry.PresentationTime.Should().BeLessThan(0, "a time before the file's first sends the seek to its first byte");
+
+            index.ReadFromStart(false);
+            index.Index.Entries.Should().BeEmpty();
+        }
+        finally
+        {
+            Thread.CurrentThread.CurrentCulture = before;
+        }
+    }
+}

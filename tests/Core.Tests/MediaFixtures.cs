@@ -33,6 +33,8 @@ public sealed class MediaFixtures : IDisposable
     private readonly Lazy<string> _uhd4k;
     private readonly Lazy<string> _fullHd1080;
     private readonly Lazy<string> _scanCost4k;
+    private readonly Lazy<string> _transportStream;
+    private readonly Lazy<string> _programStream;
 
     public MediaFixtures()
     {
@@ -44,6 +46,8 @@ public sealed class MediaFixtures : IDisposable
         _uhd4k = new Lazy<string>(() => GeneratePerfClip(Path.Combine(_dir, "uhd_4k.mp4"), 3840, 2160));
         _fullHd1080 = new Lazy<string>(() => GeneratePerfClip(Path.Combine(_dir, "fhd_1080.mp4"), 1920, 1080));
         _scanCost4k = new Lazy<string>(() => GenerateScanCostClip(Path.Combine(_dir, "scan_cost_4k.mp4")));
+        _transportStream = new Lazy<string>(() => GenerateStream(Path.Combine(_dir, "head.ts"), "libx264", "aac"));
+        _programStream = new Lazy<string>(() => GenerateStream(Path.Combine(_dir, "head.mpg"), "mpeg2video", "mp2"));
     }
 
     /// <summary>True when the real ffmpeg override exists — gate for fixture generation.</summary>
@@ -66,6 +70,12 @@ public sealed class MediaFixtures : IDisposable
     /// decode-vs-demux scan-cost gap is visible when benchmarking the frame path against the packet path.
     /// </summary>
     public string ScanCost4kPath => _scanCost4k.Value;
+
+    /// <summary>Path to a 4s MPEG transport stream, H.264 and AAC, a keyframe each second (T-305).</summary>
+    public string TransportStreamPath => _transportStream.Value;
+
+    /// <summary>Path to a 4s MPEG program stream, MPEG-2 and MP2, a keyframe each second (T-305).</summary>
+    public string ProgramStreamPath => _programStream.Value;
 
     public void Dispose()
     {
@@ -153,6 +163,24 @@ public sealed class MediaFixtures : IDisposable
             "-keyint_min", ScanCostGopFrames.ToString(System.Globalization.CultureInfo.InvariantCulture),
             "-sc_threshold", "0",
             "-pix_fmt", "yuv420p",
+            outPath);
+        return outPath;
+    }
+
+    private static string GenerateStream(string outPath, string videoCodec, string audioCodec)
+    {
+        RunFfmpeg(
+            "-y",
+            "-f", "lavfi",
+            "-i", "testsrc=duration=4:size=320x240:rate=30",
+            "-f", "lavfi",
+            "-i", "sine=frequency=440:duration=4",
+            "-c:v", videoCodec,
+            "-g", "30",
+            "-bf", "2",
+            "-sc_threshold", "1000000000",
+            "-pix_fmt", "yuv420p",
+            "-c:a", audioCodec,
             outPath);
         return outPath;
     }

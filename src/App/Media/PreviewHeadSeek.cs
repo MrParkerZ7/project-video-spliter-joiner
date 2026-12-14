@@ -1,0 +1,285 @@
+using System;
+using System.Threading.Tasks;
+
+namespace VideoSplitJoiner.App.Media;
+
+/// <summary>What <see cref="PreviewHeadSeek"/> needs of the element; every time is the element's own timestamp.</summary>
+public interface IHeadSeekElement
+{
+    /// <summary>Where the element is.</summary>
+    TimeSpan Landed { get; }
+
+    /// <summary>True while play is on: FFME then plays on from where a seek landed, before that is read.</summary>
+    bool IsPlaying { get; }
+
+    /// <summary>FFME's seek. False when it was refused.</summary>
+    Task<bool> Seek(TimeSpan target);
+
+    /// <summary>FFME's frame step.</summary>
+    Task<bool> Step(int direction);
+
+    /// <summary>
+    /// A seek to the first frame, <paramref name="target"/>, with FFME's picture start <paramref name="back"/> earlier: it
+    /// leaves the element there with its cache filled from that frame.
+    /// </summary>
+    Task<bool> Rewind(TimeSpan target, TimeSpan back);
+
+    /// <summary>A short wait, longer on each attempt, while FFME decodes into the cache a rewind left part filled.</summary>
+    Task Settle(int attempt);
+}
+
+/// <summary>
+/// T-305 — the start of a transport or program stream, which FFME 7.0.361-beta.1 cannot seek into by itself. Kept WPF-free so
+/// <see cref="FfmeMediaPlayer"/>'s decisions can be pinned headlessly.
+///
+/// <para>FFME seeks with a presentation time, and these demuxers search by decode time, which runs earlier. A seek into the
+/// first keyframe interval then lands past the first keyframe: FFME drops it, lands on the second keyframe, or shows a picture
+/// decoded from the middle of the interval while reporting the time asked for. Where it landed therefore says nothing, and
+/// every seek and step back up to the end of that interval is made another way: with a seek index that makes FFME decode from
+/// the start of the file (<see cref="HeadSeekIndex"/>). Nearer the start than FFME's own early seek, which the index has no
+/// part in, the seek is made with the picture start moved back (<see cref="FfmePictureStart"/>), and the frame asked for then
+/// comes from the cache it fills.</para>
+///
+/// <para>The caller sends one seek or step through this class at a time: the index is switched on around that one seek.</para>
+/// </summary>
+public sealed class PreviewHeadSeek
+{
+    /// <summary>
+    /// The longest first keyframe interval handled. Reading from the start decodes everything up to the target, so it is
+    /// bounded; further on FFME seeks by itself, as before.
+    /// </summary>
+    public static readonly TimeSpan Reach = TimeSpan.FromSeconds(30);
+
+    /// <summary>
+    /// This much of the start is always read from the start of the file: before the second keyframe is known, and where it
+    /// comes so early that the first second runs past it.
+    /// </summary>
+    public static readonly TimeSpan Always = TimeSpan.FromSeconds(1.5);
+
+    // A seek that landed reports the time it was asked for.
+    private static readonly TimeSpan Tolerance = TimeSpan.FromMilliseconds(1);
+
+    // A first frame's own time can be a tick off the stream's, which would put it just outside the cache.
+    private static readonly TimeSpan Inside = TimeSpan.FromMilliseconds(1);
+
+    // How far playback can run on between a seek being done and its landing being read.
+    private static readonly TimeSpan PlayDrift = TimeSpan.FromMilliseconds(500);
+
+    // FFME takes a seek half its cache of 8 frames early, so a target under 5 frames in is sent to before the first frame,
+    // where no index helps.
+    private const int NearStart = 5;
+    private const int HalfCache = 4;
+
+    // For the same reason a target this few frames past the second keyframe is still sought from inside the first interval.
+    private const int PastSecondKeyframe = 8;
+
+    // FFME ends a seek as soon as its own target is decoded and fills the rest of the cache afterwards.
+    private const int NearTries = 4;
+
+    // FFME's step jumps only where its early seek goes before the first frame: from the first 5 frames, this many frames or
+    // more, to the second keyframe. A long frame of a variable frame rate is a step like any other.
+    private const int JumpFrames = 3;
+
+    // How long a seek past the start waits for the second keyframe's time, asked for when the file was opened.
+    private static readonly TimeSpan AnswerWait = TimeSpan.FromSeconds(3);
+
+    // The open file, or null. A seek or a step keeps the one it began with, so a file unloaded or replaced under it is left
+    // alone: nothing more is sent for it.
+    private OpenFile? _file;
+
+    /// <summary>True for an open file of a format FFME cannot seek from its start.</summary>
+    public bool Applies => _file is not null;
+
+    /// <summary>
+    /// Take a newly opened file: its first frame's time, its frame rate and the index's switch. Returns where to say when the
+    /// second keyframe is, to be called once, with null where it cannot be said; a seek past the start waits a little for it.
+    /// Returns null for a file that gives no start, which is left to FFME.
+    /// </summary>
+    public Action<TimeSpan?>? Open(TimeSpan firstPicture, double fps, Action<bool> readFromStart)
+    {
+        ArgumentNullException.ThrowIfNull(readFromStart);
+        if (firstPicture == TimeSpan.MinValue)
+        {
+            _file = null;
+            return null;
+        }
+
+        var file = new OpenFile(firstPicture, TimeSpan.FromSeconds(1 / (fps > 0 ? fps : 30)), readFromStart);
+        _file = file;
+        return file.SecondKeyframeIs;
+    }
+
+    /// <summary>Forget the file.</summary>
+    public void Reset() => _file = null;
+
+    /// <summary>Seek to <paramref name="target"/>.</summary>
+    public async Task<bool> SeekAsync(TimeSpan target, IHeadSeekElement element)
+    {
+        ArgumentNullException.ThrowIfNull(element);
+
+        if (_file is not { } file)
+        {
+            return await element.Seek(target).ConfigureAwait(true);
+        }
+
+        // A time before the picture has no frame of its own.
+        if (target < file.First + Inside)
+        {
+            target = file.First + Inside;
+        }
+
+        // Past what is known to be in the first interval: where its end is not known yet, wait for the answer.
+        if (target >= file.ReadUpTo && !file.Answered.IsCompleted && target - file.First < Reach)
+        {
+            await Task.WhenAny(file.Answered, Task.Delay(AnswerWait)).ConfigureAwait(true);
+            if (file != _file)
+            {
+                return false;
+            }
+        }
+
+        if (target >= file.ReadUpTo)
+        {
+            return await element.Seek(target).ConfigureAwait(true);
+        }
+
+        if (target - file.First < NearStart * file.Frame)
+        {
+            return await RewindToAsync(file, target, element).ConfigureAwait(true);
+        }
+
+        file.ReadFromStart(true);
+        try
+        {
+            return await element.Seek(target).ConfigureAwait(true);
+        }
+        finally
+        {
+            file.ReadFromStart(false);
+        }
+    }
+
+    /// <summary>
+    /// One frame step. Up to the end of the first interval the index is on while FFME steps, so a step that has to seek
+    /// decodes from the start; one that still jumps or stays put (at the very start, or before FFME has decoded the next
+    /// frame) is made as a seek.
+    /// </summary>
+    public async Task<bool> StepAsync(int direction, IHeadSeekElement element)
+    {
+        ArgumentNullException.ThrowIfNull(element);
+
+        var before = element.Landed;
+        if (_file is not { } file || before + (direction * file.Frame) >= file.ReadUpTo)
+        {
+            return await element.Step(direction).ConfigureAwait(true);
+        }
+
+        // Nothing is before the first frame, and FFME's own step there shows the second keyframe for a moment.
+        if (direction < 0 && before - file.First < file.Frame / 2)
+        {
+            return true;
+        }
+
+        bool sent;
+        file.ReadFromStart(true);
+        try
+        {
+            sent = await element.Step(direction).ConfigureAwait(true);
+        }
+        finally
+        {
+            file.ReadFromStart(false);
+        }
+
+        var landed = element.Landed;
+        var moved = (landed - before) * direction;
+        var jumped = moved >= JumpFrames * file.Frame
+            && before - file.First < NearStart * file.Frame
+            && (file.SecondKeyframe is not { } second || landed >= second - Tolerance);
+        if (!sent || file != _file || (moved > Tolerance && !jumped))
+        {
+            return sent;
+        }
+
+        return await SeekAsync(before + (direction * file.Frame), element).ConfigureAwait(true);
+    }
+
+    // The rewind reaches the first frame; a frame after it comes from the cache once FFME has decoded that far.
+    private async Task<bool> RewindToAsync(OpenFile file, TimeSpan target, IHeadSeekElement element)
+    {
+        var start = file.First + Inside;
+
+        // Just past where FFME's early seek for the first frame lands, which is before that frame's decode time too where
+        // that runs up to about 4 frames ahead of its presentation time.
+        var back = (HalfCache * file.Frame) - (2 * Inside);
+        for (var attempt = 0; ; attempt++)
+        {
+            if (!await element.Rewind(start, back).ConfigureAwait(true))
+            {
+                return false;
+            }
+
+            if (target == start)
+            {
+                return true;
+            }
+
+            await element.Settle(attempt).ConfigureAwait(true);
+            if (file != _file)
+            {
+                return false;
+            }
+
+            var sent = await element.Seek(target).ConfigureAwait(true);
+            var past = element.Landed - target;
+            var landed = past >= -Tolerance && past <= (element.IsPlaying ? PlayDrift : Tolerance);
+            if (!sent || landed || file != _file)
+            {
+                return sent;
+            }
+
+            if (attempt == NearTries - 1)
+            {
+                // Out of tries: the first frame is nearer than the second keyframe FFME left on screen.
+                return await element.Rewind(start, back).ConfigureAwait(true);
+            }
+        }
+    }
+
+    private sealed class OpenFile(TimeSpan first, TimeSpan frame, Action<bool> readFromStart)
+    {
+        public TimeSpan First { get; } = first;
+
+        public TimeSpan Frame { get; } = frame;
+
+        public Action<bool> ReadFromStart { get; } = readFromStart;
+
+        /// <summary>Targets before this are read from the start of the file.</summary>
+        public TimeSpan ReadUpTo { get; private set; } = first + Always;
+
+        /// <summary>The second keyframe's time, once said.</summary>
+        public TimeSpan? SecondKeyframe { get; private set; }
+
+        /// <summary>Done once the second keyframe's time has been said, or could not be.</summary>
+        public Task Answered => _answered.Task;
+
+        private readonly TaskCompletionSource _answered = new();
+
+        public void SecondKeyframeIs(TimeSpan? second)
+        {
+            if (second is { } at)
+            {
+                SecondKeyframe = at;
+
+                // Compared, not subtracted: "none in reach" is the largest time there is.
+                var upTo = at >= First + Reach ? First + Reach : at + (PastSecondKeyframe * Frame);
+                if (upTo > ReadUpTo)
+                {
+                    ReadUpTo = upTo;
+                }
+            }
+
+            _answered.TrySetResult();
+        }
+    }
+}

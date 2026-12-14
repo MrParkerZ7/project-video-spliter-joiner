@@ -21,6 +21,9 @@ goal; `0.1.0` is the first end-to-end, shippable cut.
   starting from 0:00 each time. A video with no intro-end still opens at the start.
 
 ### Fixed
+- **The first seconds of a `.ts` or `.mpg` video can now be previewed.** Jump to start, Stop, a click or a drag there and
+  a step back one frame left the old picture on screen, landed a keyframe late or showed the wrong picture. The preview now
+  reads that stretch from the start of the file. Cuts were never affected.
 - **Play at the very end of a video no longer leaves the button stuck on "Pause".** Nothing is left to play there,
   so the button stays "Play".
 - **A frame step pressed during playback now steps.** The first press only paused, and the button went on reading

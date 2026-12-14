@@ -20,6 +20,7 @@ public sealed class TransportOrder
 {
     private Task _command = Task.CompletedTask;
     private Task _seek = Task.CompletedTask;
+    private int _alone;
 
     /// <summary>True while a command asked for has not run: what the element says about itself is then out of date.</summary>
     public bool IsPending => !_command.IsCompleted || !_seek.IsCompleted;
@@ -43,11 +44,36 @@ public sealed class TransportOrder
         return seek;
     }
 
+    /// <summary>
+    /// T-305 — a seek that may be sent more than once, so nothing may be folded into it: it runs after everything asked
+    /// before it. Only the newest is worth that: one that finds a newer one asked is dropped, and <paramref name="landed"/>
+    /// runs for the newest alone.
+    /// </summary>
+    public Task<bool> SeekAlone(Func<Task<bool>> send, Action landed)
+    {
+        var turn = ++_alone;
+
+        // Recorded as pending before anything reports: what the landing asks next must queue behind this seek.
+        return ReportAsync(Command(() => turn == _alone ? send() : Task.FromResult(false)), turn, landed);
+    }
+
+    private async Task<bool> ReportAsync(Task<bool> seek, int turn, Action landed)
+    {
+        var sent = await seek.ConfigureAwait(true);
+        if (turn == _alone)
+        {
+            landed();
+        }
+
+        return sent;
+    }
+
     /// <summary>Drop what is pending: it belonged to a file that has been replaced or unloaded.</summary>
     public void Forget()
     {
         _command = Task.CompletedTask;
         _seek = Task.CompletedTask;
+        _alone++;
     }
 
     private static async Task<bool> After(Task before, Func<Task<bool>> send)

@@ -113,7 +113,7 @@ public sealed class MainViewModel : ObservableObject
         // side is that forgetting it HERE leaves the feature inert in the shipped app while every test
         // still passes, which is exactly what happened on the first pass of T-162.
         Split = new SplitViewModel(
-            probe, splitEngine, new FfmeMediaPlayer(), settings, thumbnailService, waveformService,
+            probe, splitEngine, new FfmeMediaPlayer(probe), settings, thumbnailService, waveformService,
             originalDisposer: new RecycleBinOriginalDisposer());
         Join = new JoinViewModel(joinEngine, probe, settings);
 
@@ -125,7 +125,7 @@ public sealed class MainViewModel : ObservableObject
         // time by re-encoding ~1 GOP; without it the mode silently stays lossless.
         BulkCut = new BulkCutViewModel(
             probe, splitEngine, thumbnailService, settings,
-            player: new FfmeMediaPlayer(),
+            player: new FfmeMediaPlayer(probe),
             smartCut: new SmartCutEngine(ffmpegRunner, probe),
             // T-144: the disposer for "Delete originals". Passed HERE rather than defaulted inside the
             // view model on purpose - null means the feature is unavailable, so a test that forgets to

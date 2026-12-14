@@ -7,6 +7,7 @@ using System.Threading.Tasks;
 using Unosquare.FFME;
 using Unosquare.FFME.Common;
 using VideoSplitJoiner.Core.Errors;
+using IHeadKeyframeProbe = VideoSplitJoiner.Core.Media.IHeadKeyframeProbe;
 
 namespace VideoSplitJoiner.App.Media;
 
@@ -51,6 +52,13 @@ public sealed class FfmeMediaPlayer : IMediaPlayer, IReopenTarget
     // order, so each sends the newest target, not its own.
     private TimeSpan _latestTarget;
 
+    // T-305: FFME cannot reach the first keyframe interval of a transport or program stream by itself. The index of an open
+    // is kept by that open's own MediaInfo, so a superseded open's is never taken for the newer one's.
+    private readonly PreviewHeadSeek _head = new();
+    private readonly ConditionalWeakTable<MediaInfo, HeadSeekIndex> _headIndexes = new();
+    private readonly IHeadKeyframeProbe? _keyframes;
+    private string? _path;
+
     // T-132: the stream backing a Uri-less open, held so Unload can release the file handle.
     private FileMediaInputStream? _inputStream;
 
@@ -76,9 +84,13 @@ public sealed class FfmeMediaPlayer : IMediaPlayer, IReopenTarget
     // T-289: sends each open and sends a refused one again. WPF-free and unit-tested as MediaOpenSender.
     private readonly MediaOpenSender _openSender;
 
-    /// <summary>Create an unattached player; call <see cref="Attach"/> once the element exists.</summary>
-    public FfmeMediaPlayer()
+    /// <summary>
+    /// Create an unattached player; call <see cref="Attach"/> once the element exists. <paramref name="keyframes"/> says where
+    /// a transport or program stream's first keyframe interval ends (T-305); without it only the first seconds are handled.
+    /// </summary>
+    public FfmeMediaPlayer(IHeadKeyframeProbe? keyframes = null)
     {
+        _keyframes = keyframes;
         _reopenGuard = new MediaReopenGuard(this);
         _openGate = new MediaOpenGate(_reopenGuard);
         _openSender = new MediaOpenSender(
@@ -90,8 +102,8 @@ public sealed class FfmeMediaPlayer : IMediaPlayer, IReopenTarget
     }
 
     /// <summary>Create a player already bound to <paramref name="element"/>.</summary>
-    public FfmeMediaPlayer(MediaElement element)
-        : this()
+    public FfmeMediaPlayer(MediaElement element, IHeadKeyframeProbe? keyframes = null)
+        : this(keyframes)
     {
         Attach(element);
     }
@@ -222,6 +234,7 @@ public sealed class FfmeMediaPlayer : IMediaPlayer, IReopenTarget
 
         _isPlaying = false;
         ForgetSource();
+        _path = path;
 
         // T-080: register this open with the lifecycle guard (superseding any earlier pending open),
         // then sequence Close→Open safely — the actual _element.Open(...) runs only once the element
@@ -425,6 +438,7 @@ public sealed class FfmeMediaPlayer : IMediaPlayer, IReopenTarget
     private void ForgetSource()
     {
         _timeline.Reset();
+        _head.Reset();
         _order.Forget();
         _source++;
     }
@@ -441,8 +455,46 @@ public sealed class FfmeMediaPlayer : IMediaPlayer, IReopenTarget
         // FFME Stop resets the position to the start; surface the position change to listeners.
         var source = _source;
         Run(
-            () => _order.Command(() => Send(source, () => _element!.Stop())).ConfigureAwait(true),
+            () => _order.Command(() => SendStop(source)).ConfigureAwait(true),
             () => PositionChanged?.Invoke(this, EventArgs.Empty));
+    }
+
+    // T-305: FFME's Stop is its own seek to the start, which lands on the second keyframe of a transport or program stream,
+    // so there a stop is a pause and a seek to 0:00.
+    private async Task<bool> SendStop(int source)
+    {
+        if (source != _source)
+        {
+            return false;
+        }
+
+        if (!_head.Applies)
+        {
+            return await Send(source, () => _element!.Stop());
+        }
+
+        await Send(source, () => _element!.Pause());
+        return await _head.SeekAsync(TimeSpan.Zero, new HeadElement(this, source));
+    }
+
+    // T-305: the element as PreviewHeadSeek drives it, for the file that was open when the command was asked.
+    private sealed class HeadElement(FfmeMediaPlayer player, int source) : IHeadSeekElement
+    {
+        public TimeSpan Landed => player._element?.ActualPosition ?? TimeSpan.Zero;
+
+        public bool IsPlaying => player._isPlaying;
+
+        public Task<bool> Seek(TimeSpan target) => player.Send(source, () => player._element!.Seek(target));
+
+        public Task<bool> Step(int direction) => player.Send(
+            source, () => direction > 0 ? player._element!.StepForward() : player._element!.StepBackward());
+
+        public Task<bool> Rewind(TimeSpan target, TimeSpan back) =>
+            source == player._source && player._element is { } element
+                ? FfmePictureStart.MovedBackAsync(element, back, () => Seek(target))
+                : Task.FromResult(false);
+
+        public Task Settle(int attempt) => Task.Delay(40 * (attempt + 1));
     }
 
     public void Seek(TimeSpan t)
@@ -478,13 +530,25 @@ public sealed class FfmeMediaPlayer : IMediaPlayer, IReopenTarget
         // On completion of the async seek, surface the new position AND signal seek-completion so the
         // VM can release its seek-target hold deterministically (T-033).
         var source = _source;
-        Run(
-            () => _order.Seek(() => Send(source, () => _element!.Seek(_latestTarget))).ConfigureAwait(true),
-            () =>
-            {
-                PositionChanged?.Invoke(this, EventArgs.Empty);
-                Seeked?.Invoke(this, EventArgs.Empty);
-            });
+        void Landed()
+        {
+            PositionChanged?.Invoke(this, EventArgs.Empty);
+            Seeked?.Invoke(this, EventArgs.Empty);
+        }
+
+        // T-305: on a transport or program stream a seek may be sent more than once: it runs alone, and only the newest.
+        if (_head.Applies)
+        {
+            Run(() => _order.SeekAlone(
+                    () => source == _source
+                        ? _head.SeekAsync(_latestTarget, new HeadElement(this, source))
+                        : Task.FromResult(false),
+                    Landed)
+                .ConfigureAwait(true));
+            return;
+        }
+
+        Run(() => _order.Seek(() => Send(source, () => _element!.Seek(_latestTarget))).ConfigureAwait(true), Landed);
     }
 
     public void Unload()
@@ -546,9 +610,12 @@ public sealed class FfmeMediaPlayer : IMediaPlayer, IReopenTarget
         // StepForward()/StepBackward() are FFME's single-frame seeks, so a step waits for the pause as a seek does
         // (T-300: sent with it, the step was refused and the press only paused). Surface the position change after it.
         var source = _source;
+        // T-305: on a transport or program stream a step back may become a seek sent twice: it runs alone.
+        Func<Task<bool>> step = () => source == _source
+            ? _head.StepAsync(direction, new HeadElement(this, source))
+            : Task.FromResult(false);
         Run(
-            () => _order.Seek(() => Send(source, () => direction > 0 ? _element!.StepForward() : _element!.StepBackward()))
-                .ConfigureAwait(true),
+            () => (_head.Applies ? _order.Command(step) : _order.Seek(step)).ConfigureAwait(true),
             () => PositionChanged?.Invoke(this, EventArgs.Empty));
     }
 
@@ -648,6 +715,22 @@ public sealed class FfmeMediaPlayer : IMediaPlayer, IReopenTarget
         {
             Debug.WriteLine($"[FFME] Preview downscale filter skipped: {ex.Message}");
         }
+
+        // --- (3) An empty seek index, for a stream FFME cannot seek from its start (T-305) ------
+        try
+        {
+            if (e.Info is { } info && HeadSeekIndex.IsNeeded(info.Format) && e.Options.VideoStream is { } picture)
+            {
+                var index = new HeadSeekIndex(picture.StreamIndex);
+                e.Options.VideoSeekIndex = index.Index;
+                _headIndexes.AddOrUpdate(info, index);
+            }
+        }
+        catch (Exception ex)
+        {
+            // Without it the preview opens as before, with the start of such a stream out of reach.
+            Debug.WriteLine($"[FFME] Seek index skipped: {ex.Message}");
+        }
     }
 
     /// <summary>
@@ -680,7 +763,37 @@ public sealed class FfmeMediaPlayer : IMediaPlayer, IReopenTarget
             ?? Enumerable.Empty<PreviewStream>(),
             e.Info?.Metadata?.FirstOrDefault(t => t.Key.Equals("encoder", StringComparison.OrdinalIgnoreCase)).Value,
             e.Info?.Format);
+
+        if (e.Info is { } info && _headIndexes.TryGetValue(info, out var index)
+            && info.Streams?.Values.FirstOrDefault(s => s.StreamIndex == index.Index.StreamIndex) is { } picture)
+        {
+            var learn = _head.Open(picture.StartTime, picture.FPS, index.ReadFromStart);
+            if (learn is not null)
+            {
+                _ = LearnSecondKeyframeAsync(_keyframes, _path, learn);
+            }
+        }
+
         DurationAvailable?.Invoke(this, EventArgs.Empty);
+    }
+
+    // T-305: read beside the open, never holding it up. It always answers, since a seek past the start waits for it.
+    private static async Task LearnSecondKeyframeAsync(IHeadKeyframeProbe? keyframes, string? path, Action<TimeSpan?> learn)
+    {
+        TimeSpan? second = null;
+        try
+        {
+            if (keyframes is not null && path is not null)
+            {
+                second = await keyframes.GetSecondKeyframeAsync(path).ConfigureAwait(true);
+            }
+        }
+        catch (Exception ex)
+        {
+            Debug.WriteLine($"[FFME] The second keyframe could not be read: {ex.Message}");
+        }
+
+        learn(second);
     }
 
     /// <summary>
