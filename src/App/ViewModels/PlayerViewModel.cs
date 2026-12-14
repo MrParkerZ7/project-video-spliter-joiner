@@ -23,6 +23,7 @@ public sealed class PlayerViewModel : ObservableObject
 
     private TimeSpan _position;
     private TimeSpan? _duration;
+    private TimeSpan? _pictureEnd;
     private bool _isPlaying;
     private bool _previewFailed;
     private string? _previewFailedReason;
@@ -206,6 +207,30 @@ public sealed class PlayerViewModel : ObservableObject
     /// </summary>
     public ThumbnailPreviewViewModel Thumbnail { get; }
 
+    /// <summary>Where the picture ends on a file whose sound runs past it (T-284), else null.</summary>
+    public TimeSpan? PictureEnd
+    {
+        get => _pictureEnd;
+        private set
+        {
+            if (SetProperty(ref _pictureEnd, value))
+            {
+                OnPropertyChanged(nameof(SoundTailNote));
+            }
+        }
+    }
+
+    /// <summary>The player's <see cref="IMediaPlayer.LastFrameAt"/>: where to grab the frame shown past the picture.</summary>
+    public TimeSpan? LastFrameAt => _player.LastFrameAt;
+
+    /// <summary>
+    /// What the preview cannot do with this file, in one line, or null (T-284). Null too while the failure banner shows:
+    /// the two share a row.
+    /// </summary>
+    public string? SoundTailNote => !_previewFailed && _pictureEnd is { } end
+        ? $"The sound runs past the picture. Playback stops at {FormatClock(end)}, where the picture ends."
+        : null;
+
     /// <summary>True while the underlying player is playing.</summary>
     public bool IsPlaying
     {
@@ -226,7 +251,13 @@ public sealed class PlayerViewModel : ObservableObject
     public bool PreviewFailed
     {
         get => _previewFailed;
-        private set => SetProperty(ref _previewFailed, value);
+        private set
+        {
+            if (SetProperty(ref _previewFailed, value))
+            {
+                OnPropertyChanged(nameof(SoundTailNote));
+            }
+        }
     }
 
     /// <summary>The reason the preview failed (surfaced under the banner), or null.</summary>
@@ -364,6 +395,7 @@ public sealed class PlayerViewModel : ObservableObject
         PreviewFailed = false;
         PreviewFailedReason = null;
         Duration = null;
+        PictureEnd = null;
         IsPlaying = false;
         // Reset audio/speed to defaults for the new source (writes through to the player too).
         Volume = 1.0;
@@ -396,6 +428,7 @@ public sealed class PlayerViewModel : ObservableObject
         PreviewFailedReason = null;
         IsPlaying = false;
         Duration = null; // → IsReady false; raises the play/scrub command guards
+        PictureEnd = null;
         // Reset audio/speed to defaults (writes through to the player too), mirroring Open.
         Volume = 1.0;
         IsMuted = false;
@@ -409,10 +442,13 @@ public sealed class PlayerViewModel : ObservableObject
         Thumbnail.Clear();
     }
 
-    /// <summary>Toggle transport: play when paused, pause when playing. No-op until ready.</summary>
+    /// <summary>
+    /// Toggle transport: play when paused, pause when playing. No-op until ready, and with the playhead parked past
+    /// the picture (T-284): nothing there can play, and the player would raise no end to clear the button again.
+    /// </summary>
     public void PlayPause()
     {
-        if (!IsReady)
+        if (!IsReady || (!IsPlaying && _pictureEnd is { } end && _position > end))
         {
             return;
         }
@@ -692,11 +728,12 @@ public sealed class PlayerViewModel : ObservableObject
     private void OnDurationAvailable(object? sender, EventArgs e)
     {
         Duration = _player.Duration;
+        PictureEnd = _player.PictureEnd;
         PreviewFailed = false;
         PreviewFailedReason = null;
 
         // T-078: the hover preview needs the duration to map cursor-X → time; forward it once known.
-        Thumbnail.SetDuration(_player.Duration);
+        Thumbnail.SetDuration(_player.Duration, _player.LastFrameAt);
     }
 
     private void OnEnded(object? sender, EventArgs e) => IsPlaying = false;

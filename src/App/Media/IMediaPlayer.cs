@@ -21,6 +21,15 @@ public interface IMediaPlayer
     /// <summary>Total duration once known (after <see cref="DurationAvailable"/>), else null.</summary>
     TimeSpan? Duration { get; }
 
+    /// <summary>
+    /// Where the picture ends, only for a file whose sound runs past it (T-284); null otherwise. <see cref="Duration"/>
+    /// reaches the sound's end then, but the preview cannot play past this point.
+    /// </summary>
+    TimeSpan? PictureEnd => null;
+
+    /// <summary>With a <see cref="PictureEnd"/>, a time at which a still grab finds the picture's last frame; null otherwise.</summary>
+    TimeSpan? LastFrameAt => null;
+
     /// <summary>True while playback is running.</summary>
     bool IsPlaying { get; }
 

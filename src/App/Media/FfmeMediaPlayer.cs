@@ -24,7 +24,8 @@ namespace VideoSplitJoiner.App.Media;
 /// <see cref="Unosquare.FFME.MediaElement.PositionChanged"/> natively, so — unlike the retired
 /// WPF <c>MediaElementPlayer</c> — there is no <c>DispatcherTimer</c>. This impl is thin WPF plumbing
 /// and cannot run headlessly, so it is NOT unit-tested; it only has to compile. Playback is verified
-/// live on a real desktop via <c>app-run</c>.
+/// live on a real desktop via <c>app-run</c>. The decisions it takes are in WPF-free classes that are
+/// tested: <see cref="MediaOpenGate"/>, <see cref="MediaOpenSender"/>, <see cref="PreviewTimeline"/>.
 /// </remarks>
 public sealed class FfmeMediaPlayer : IMediaPlayer, IReopenTarget
 {
@@ -36,8 +37,19 @@ public sealed class FfmeMediaPlayer : IMediaPlayer, IReopenTarget
     private const int MaxPreviewHeight = 1080;
 
     private MediaElement? _element;
-    private TimeSpan? _duration;
     private bool _isPlaying;
+
+    // T-284: the preview's time axis, which is longer than FFME's on a file whose sound outlasts its picture.
+    private readonly PreviewTimeline _timeline = new();
+
+    // T-284: the pause last sent. FFME refuses a seek while one is pending (it returns false and nothing moves), so a
+    // seek waits for it. _source counts opens and unloads: a seek that waited is dropped when its file is gone.
+    private ConfiguredTaskAwaitable<bool>? _lastPause;
+    private int _source;
+
+    // T-284: where the element is to go. Seeks waiting on one pause are all released together and FFME may run them in any
+    // order, so each sends the newest target, not its own.
+    private TimeSpan _latestTarget;
 
     // T-132: the stream backing a Uri-less open, held so Unload can release the file handle.
     private FileMediaInputStream? _inputStream;
@@ -132,11 +144,15 @@ public sealed class FfmeMediaPlayer : IMediaPlayer, IReopenTarget
 
     public TimeSpan Position
     {
-        get => _element?.ActualPosition ?? _element?.Position ?? TimeSpan.Zero;
+        get => _timeline.Position(_element?.ActualPosition ?? _element?.Position ?? TimeSpan.Zero);
         set => Seek(value);
     }
 
-    public TimeSpan? Duration => _duration;
+    public TimeSpan? Duration => _timeline.Duration;
+
+    public TimeSpan? PictureEnd => _timeline.PictureEnd;
+
+    public TimeSpan? LastFrameAt => _timeline.LastFrameAt;
 
     public bool IsPlaying => _isPlaying;
 
@@ -202,7 +218,7 @@ public sealed class FfmeMediaPlayer : IMediaPlayer, IReopenTarget
         }
 
         _isPlaying = false;
-        _duration = null;
+        ForgetSource();
 
         // T-080: register this open with the lifecycle guard (superseding any earlier pending open),
         // then sequence Close→Open safely — the actual _element.Open(...) runs only once the element
@@ -371,6 +387,7 @@ public sealed class FfmeMediaPlayer : IMediaPlayer, IReopenTarget
         }
 
         _isPlaying = true;
+        _timeline.Release();   // T-284: playback runs on the picture's clock, so it takes the playhead back from past it
         Run(() => _element.Play());
     }
 
@@ -382,7 +399,16 @@ public sealed class FfmeMediaPlayer : IMediaPlayer, IReopenTarget
         }
 
         _isPlaying = false;
-        Run(() => _element.Pause());
+        Run(SendPause);
+    }
+
+    private ConfiguredTaskAwaitable<bool> SendPause() => (_lastPause = _element!.Pause()).Value;
+
+    private void ForgetSource()
+    {
+        _timeline.Reset();
+        _lastPause = null;
+        _source++;
     }
 
     public void Stop()
@@ -393,6 +419,7 @@ public sealed class FfmeMediaPlayer : IMediaPlayer, IReopenTarget
         }
 
         _isPlaying = false;
+        _timeline.Release();
         // FFME Stop resets the position to the start; surface the position change to listeners.
         Run(() => _element.Stop(), () => PositionChanged?.Invoke(this, EventArgs.Empty));
     }
@@ -404,7 +431,7 @@ public sealed class FfmeMediaPlayer : IMediaPlayer, IReopenTarget
             return;
         }
 
-        var clamped = Clamp(t);
+        var clamped = _timeline.Clamp(t);
 
         // T-288: between a reported MediaOpened and FFME's MediaReady the element cannot take a seek (it can refuse
         // it, and Run would still raise Seeked, snapping the preview back to 0:00 with no error). Hold the latest one;
@@ -424,15 +451,33 @@ public sealed class FfmeMediaPlayer : IMediaPlayer, IReopenTarget
             return;
         }
 
+        // T-284: past the picture's end the element goes to the last frame and the timeline keeps the asked position.
+        _latestTarget = _timeline.Seek(clamped);
+
         // On completion of the async seek, surface the new position AND signal seek-completion so the
         // VM can release its seek-target hold deterministically (T-033).
+        var source = _source;
         Run(
-            () => _element.Seek(clamped),
+            () => SeekAfterPauseAsync(source).ConfigureAwait(true),
             () =>
             {
                 PositionChanged?.Invoke(this, EventArgs.Empty);
                 Seeked?.Invoke(this, EventArgs.Empty);
             });
+    }
+
+    /// <summary>
+    /// Seek to the newest target once the pause sent before it has run. With no pause pending the seek is sent at once,
+    /// on this call. FFME's awaitables resume on the UI thread, so the element is only ever touched from it.
+    /// </summary>
+    private async Task<bool> SeekAfterPauseAsync(int source)
+    {
+        if (_lastPause is { } pause)
+        {
+            await pause;
+        }
+
+        return source == _source && _element is not null && await _element.Seek(_latestTarget);
     }
 
     public void Unload()
@@ -444,7 +489,7 @@ public sealed class FfmeMediaPlayer : IMediaPlayer, IReopenTarget
 
         // Reset our own transport state first so IsPlaying/Duration read blank immediately.
         _isPlaying = false;
-        _duration = null;
+        ForgetSource();
 
         // T-080: supersede any pending open so a stale Open queued before this Unload never fires
         // against the now-closing element (the crash window works the other way too: Open then a fast
@@ -477,7 +522,18 @@ public sealed class FfmeMediaPlayer : IMediaPlayer, IReopenTarget
         if (_isPlaying)
         {
             _isPlaying = false;
-            Run(() => _element.Pause());
+            Run(SendPause);
+        }
+
+        // T-284: past the picture there is no frame to step to. Back returns to the picture's end; forward stays put.
+        if (_timeline.IsPastPicture)
+        {
+            if (direction < 0 && _timeline.PictureEnd is { } end)
+            {
+                SendSeek(end);
+            }
+
+            return;
         }
 
         // StepForward()/StepBackward() are FFME's single-frame seeks; both return the same
@@ -486,16 +542,6 @@ public sealed class FfmeMediaPlayer : IMediaPlayer, IReopenTarget
         Run(
             () => direction > 0 ? _element.StepForward() : _element.StepBackward(),
             () => PositionChanged?.Invoke(this, EventArgs.Empty));
-    }
-
-    private TimeSpan Clamp(TimeSpan t)
-    {
-        if (t < TimeSpan.Zero)
-        {
-            return TimeSpan.Zero;
-        }
-
-        return _duration is { } d && t > d ? d : t;
     }
 
     /// <summary>
@@ -616,7 +662,15 @@ public sealed class FfmeMediaPlayer : IMediaPlayer, IReopenTarget
             return;
         }
 
-        _duration = _element?.NaturalDuration;
+        // T-284: FFME's natural duration is the picture's length; the container and stream figures say whether sound runs past it.
+        _timeline.Open(
+            _element?.NaturalDuration,
+            e.Info?.StartTime ?? TimeSpan.Zero,
+            e.Info?.Duration ?? TimeSpan.Zero,
+            e.Info?.Streams?.Values.Select(s => new PreviewStream(
+                s.CodecTypeName, s.StartTime, s.Duration, s.Disposition, s.FPS, s.Metadata))
+            ?? Enumerable.Empty<PreviewStream>(),
+            e.Info?.Metadata?.FirstOrDefault(t => t.Key.Equals("encoder", StringComparison.OrdinalIgnoreCase)).Value);
         DurationAvailable?.Invoke(this, EventArgs.Empty);
     }
 

@@ -39,6 +39,9 @@ public sealed class PlayerViewModelTests
 
         public TimeSpan? Duration { get; private set; }
 
+        /// <summary>Set by a test for a file whose sound runs past its picture (T-284).</summary>
+        public TimeSpan? PictureEnd { get; set; }
+
         public bool IsPlaying { get; private set; }
 
         public double Volume { get; set; } = 1.0;
@@ -1290,5 +1293,86 @@ public sealed class PlayerViewModelTests
         vm.SkipCommand.Execute(null);
         vm.Position.Should().Be(TimeSpan.FromSeconds(22.5), "a null parameter parses to 0 — no jog");
         player.Seeks[^1].Should().Be(TimeSpan.FromSeconds(22.5));
+    }
+
+    // ---- Sound past the picture (T-284) -----------------------------------------------------
+
+    [Fact]
+    public void A_file_whose_sound_outlasts_its_picture_says_where_playback_stops()
+    {
+        var (vm, player) = Build();
+        var changed = new List<string?>();
+        vm.PropertyChanged += (_, e) => changed.Add(e.PropertyName);
+        player.PictureEnd = TimeSpan.FromSeconds(61);
+
+        player.RaiseDurationAvailable(TimeSpan.FromSeconds(90));
+
+        vm.PictureEnd.Should().Be(TimeSpan.FromSeconds(61));
+        vm.SoundTailNote.Should().Be("The sound runs past the picture. Playback stops at 01:01.0, where the picture ends.");
+        changed.Should().Contain(nameof(PlayerViewModel.SoundTailNote));
+    }
+
+    [Fact]
+    public void The_sound_note_gives_way_to_the_preview_failure_banner()
+    {
+        var (vm, player) = Build();
+        player.PictureEnd = TimeSpan.FromSeconds(1);
+        player.RaiseDurationAvailable(TimeSpan.FromSeconds(1.5));
+        var changed = new List<string?>();
+        vm.PropertyChanged += (_, e) => changed.Add(e.PropertyName);
+
+        player.RaiseFailed("boom");
+
+        vm.SoundTailNote.Should().BeNull("both sit on the same row");
+        changed.Should().Contain(nameof(PlayerViewModel.SoundTailNote));
+    }
+
+    [Fact]
+    public void An_ordinary_file_has_no_sound_note()
+    {
+        var (vm, _) = BuildReady();
+
+        vm.PictureEnd.Should().BeNull();
+        vm.SoundTailNote.Should().BeNull();
+    }
+
+    [Theory]
+    [InlineData(1.4, 0, false)]   // parked past the picture: nothing there can play, so the button stays "Play"
+    [InlineData(1.0, 1, true)]    // at the picture's end: the player's own business, as at the end of any file
+    [InlineData(0.5, 1, true)]
+    public void Play_does_nothing_past_the_picture(double seconds, int plays, bool playing)
+    {
+        var (vm, player) = Build();
+        player.PictureEnd = TimeSpan.FromSeconds(1);
+        player.RaiseDurationAvailable(TimeSpan.FromSeconds(1.5));
+        player.RaisePositionChanged(TimeSpan.FromSeconds(seconds));
+
+        vm.PlayPause();
+
+        player.Calls.Count(c => c == "Play").Should().Be(plays);
+        vm.IsPlaying.Should().Be(playing);
+        vm.Position.Should().Be(TimeSpan.FromSeconds(seconds), "the playhead stays where it was put");
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void The_sound_note_goes_with_its_file(bool unload)
+    {
+        var (vm, player) = Build();
+        player.PictureEnd = TimeSpan.FromSeconds(1);
+        player.RaiseDurationAvailable(TimeSpan.FromSeconds(1.5));
+
+        if (unload)
+        {
+            vm.Unload();
+        }
+        else
+        {
+            vm.Open("C:\\next.mp4");
+        }
+
+        vm.PictureEnd.Should().BeNull();
+        vm.SoundTailNote.Should().BeNull();
     }
 }

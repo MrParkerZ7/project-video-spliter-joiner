@@ -295,6 +295,25 @@ public sealed class ThumbnailPreviewViewModelTests
         vm.HoverTimeText.Should().Be("01:05");
     }
 
+    // ---- Sound past the picture (T-284) -----------------------------------------------------
+
+    [Theory]
+    [InlineData(90, 59.9)]   // past the picture's last frame (59.9 s): that frame
+    [InlineData(30, 30)]   // inside it: the time under the cursor
+    public void A_hover_past_the_picture_grabs_from_the_picture(double hovered, double grabbed)
+    {
+        var (vm, service, pump, delay) = Build();
+        using var pumpScope = pump;
+        Load(vm);
+        vm.SetDuration(TimeSpan.FromSeconds(100), lastFrameAt: TimeSpan.FromSeconds(59.9));
+
+        vm.UpdateHover(TimeSpan.FromSeconds(hovered), offsetX: 40);
+        Settle(delay, pump, vm);
+
+        service.Requests.Should().ContainSingle().Which.Should().Be(TimeSpan.FromSeconds(grabbed));
+        vm.HoverTime.Should().Be(TimeSpan.FromSeconds(hovered), "the label keeps the time under the cursor");
+    }
+
     // ---- Grab + latest-wins coalesce --------------------------------------------------------
 
     [Fact]

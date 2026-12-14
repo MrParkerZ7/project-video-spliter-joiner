@@ -250,6 +250,26 @@
         </Grid>
         </Border>
 
+        <!-- T-284: one muted line on a file whose sound runs past its picture, where the timeline is longer than the preview
+             can play. Shares row 4 with the failure banner; the view model drops the note while that shows. -->
+        <TextBlock Grid.Row="4"
+                   Margin="0,6,0,0"
+                   Text="{Binding SoundTailNote, Mode=OneWay}"
+                   Foreground="{StaticResource TextMutedBrush}"
+                   TextWrapping="Wrap"
+                   HorizontalAlignment="Center"
+                   TextAlignment="Center">
+            <TextBlock.Style>
+                <Style TargetType="TextBlock">
+                    <Style.Triggers>
+                        <DataTrigger Binding="{Binding SoundTailNote}" Value="{x:Null}">
+                            <Setter Property="Visibility" Value="Collapsed" />
+                        </DataTrigger>
+                    </Style.Triggers>
+                </Style>
+            </TextBlock.Style>
+        </TextBlock>
+
         <!-- Preview-unavailable banner — warning role, kept noticeable via muted-gold fill + gold headline. -->
         <Border Grid.Row="4"
                 Margin="0,6,0,0"

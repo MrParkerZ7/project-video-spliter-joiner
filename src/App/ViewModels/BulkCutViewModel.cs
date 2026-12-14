@@ -2462,9 +2462,12 @@ public sealed class BulkCutViewModel : ObservableObject
         try
         {
             // T-196: exact-time, at the player's position as it is (the player reports it from the start of the file, ffmpeg's base).
+            // T-284: past the picture the screen shows its last frame, so that frame is the one grabbed.
+            var grabAt = Player.LastFrameAt is { } last && Player.Position > last
+                ? last
+                : ThumbnailTimes.ClampBeforeEnd(Player.Position, Player.Duration ?? row.Duration);
             framePath = await _thumbnails
-                .GetExactThumbnailAsync(
-                    row.Path, ThumbnailTimes.ClampBeforeEnd(Player.Position, Player.Duration ?? row.Duration), ProfileThumbnailWidth, ct)
+                .GetExactThumbnailAsync(row.Path, grabAt, ProfileThumbnailWidth, ct)
                 .ConfigureAwait(true);
         }
         catch (Exception ex)

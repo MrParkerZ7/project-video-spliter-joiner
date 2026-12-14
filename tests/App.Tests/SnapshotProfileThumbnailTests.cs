@@ -112,6 +112,22 @@ public sealed class SnapshotProfileThumbnailTests : IDisposable
         grab.Width.Should().Be(640, "it must match the auto path's width or the stored pictures differ in size (T-169 raised it 96 -> 320, T-172 to 640)");
     }
 
+    [Trait("serves-spec", "SPEC-013")]
+    [Theory]
+    [InlineData(91, 59.9)]   // past the picture's last frame (59.9 s): that is what the screen shows
+    [InlineData(30, 30)]     // inside it: the playhead's own time
+    public async Task PastThePicture_TheSnapshotIsTakenFromThePicturesEnd(double playhead, double grabbed)
+    {
+        var (vm, probe, thumbs, _, player) = Build();
+        player.LastFrameAt = TimeSpan.FromSeconds(59.9);
+        await ReadyToSnapAsync(vm, probe, player, atSeconds: playhead);
+        var grabsBefore = thumbs.Requests.Count;
+
+        (await vm.SnapshotProfileThumbnailAsync()).Should().BeTrue();
+
+        thumbs.Requests.Skip(grabsBefore).Should().ContainSingle().Which.Time.Should().Be(TimeSpan.FromSeconds(grabbed));
+    }
+
     [Trait("serves-spec", "SPEC-007")]
     [Fact]
     public async Task TheSnapshot_IsStored640Wide_ReadFromTheStoredFile()

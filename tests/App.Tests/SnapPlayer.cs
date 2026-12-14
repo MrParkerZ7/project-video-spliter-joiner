@@ -14,6 +14,9 @@ internal sealed class SnapPlayer : IMediaPlayer
 
     public TimeSpan? Duration { get; private set; }
 
+    /// <summary>Set for a file whose sound runs past its picture (T-284).</summary>
+    public TimeSpan? LastFrameAt { get; set; }
+
     public bool IsPlaying { get; private set; }
 
     public double Volume { get; set; } = 1.0;

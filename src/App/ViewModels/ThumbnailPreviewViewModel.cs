@@ -49,6 +49,7 @@ public sealed class ThumbnailPreviewViewModel : ObservableObject
 
     private string? _inputPath;
     private TimeSpan? _duration;
+    private TimeSpan? _lastFrameAt;
 
     private TimeSpan _hoverTime;
     private double _hoverOffsetX;
@@ -179,6 +180,7 @@ public sealed class ThumbnailPreviewViewModel : ObservableObject
 
         _inputPath = string.IsNullOrWhiteSpace(inputPath) ? null : inputPath;
         _duration = duration;
+        _lastFrameAt = null;
 
         CancelInFlight();
         HoverThumbnailPath = null;
@@ -186,10 +188,14 @@ public sealed class ThumbnailPreviewViewModel : ObservableObject
         OnPropertyChanged(nameof(IsThumbnailVisible));
     }
 
-    /// <summary>Keep the known duration in sync (the player learns it after the load). Re-raises visibility.</summary>
-    public void SetDuration(TimeSpan? duration)
+    /// <summary>
+    /// Keep the known duration in sync (the player learns it after the load). Re-raises visibility. On a file whose sound
+    /// runs past its picture, <paramref name="lastFrameAt"/> is the last time with a frame: a later hover grabs it (T-284).
+    /// </summary>
+    public void SetDuration(TimeSpan? duration, TimeSpan? lastFrameAt = null)
     {
         _duration = duration;
+        _lastFrameAt = lastFrameAt;
         OnPropertyChanged(nameof(IsThumbnailVisible));
     }
 
@@ -203,6 +209,7 @@ public sealed class ThumbnailPreviewViewModel : ObservableObject
 
         _inputPath = null;
         _duration = null;
+        _lastFrameAt = null;
 
         CancelInFlight();
         HoverThumbnailPath = null;
@@ -268,7 +275,10 @@ public sealed class ThumbnailPreviewViewModel : ObservableObject
         _requestCts = cts;
         var id = ++_requestId;
 
-        _inFlight = GrabAsync(_inputPath, ThumbnailTimes.ClampBeforeEnd(time, duration), id, cts);
+        var grabAt = _lastFrameAt is { } last && time > last   // T-284: no frame past the picture
+            ? last
+            : ThumbnailTimes.ClampBeforeEnd(time, duration);
+        _inFlight = GrabAsync(_inputPath, grabAt, id, cts);
     }
 
     // ---- Async grab -------------------------------------------------------------------------
