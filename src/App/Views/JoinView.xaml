@@ -270,24 +270,36 @@
                             BorderThickness="1"
                             CornerRadius="{StaticResource RadiusSm}"
                             Visibility="{Binding Operation.IsCompleted, Converter={StaticResource BoolToVisibility}}">
-                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                            <TextBlock Text="✓"
+                        <!-- T-303: a Grid, as on Bulk Cut - a horizontal StackPanel measured the line at infinite width, so it
+                             never wrapped and a long one ran off the edge and took Open folder with it. -->
+                        <Grid VerticalAlignment="Center">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto" />
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <TextBlock Grid.Column="0"
+                                       Text="✓"
                                        FontFamily="{StaticResource MonoFontFamily}"
                                        FontWeight="Bold"
                                        Foreground="{StaticResource OkBrush}"
                                        VerticalAlignment="Center" />
-                            <TextBlock Margin="8,0,0,0"
+                            <TextBlock x:Name="CompletedSummary"
+                                       Grid.Column="1"
+                                       Margin="8,0,0,0"
                                        VerticalAlignment="Center"
                                        TextWrapping="Wrap"
                                        Foreground="{StaticResource TextPrimaryBrush}"
                                        Text="{Binding Operation.ResultSummary}" />
-                            <Button Content="Open folder"
+                            <Button x:Name="OpenOutputFolderButton"
+                                    Grid.Column="2"
+                                    Content="Open folder"
                                     Margin="10,0,0,0"
                                     Padding="8,2"
                                     VerticalAlignment="Center"
                                     ToolTip="Reveal the output folder in Explorer"
                                     Command="{Binding OpenFolderCommand}" />
-                        </StackPanel>
+                        </Grid>
                     </Border>
 
                     <!-- ===== CANCELLED surface (T-073): muted "Cancelled" — neutral, NOT error-red =====

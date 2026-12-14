@@ -14,8 +14,16 @@ namespace VideoSplitJoiner.Core.Join;
 /// <param name="Overwrite">
 /// When false (default), a join that would clobber an existing output file is rejected before
 /// any ffmpeg runs. When true, an existing file at <see cref="OutputPath"/> is replaced.
+/// A file that appears there while the join runs is never written over without it: the result takes a numbered name.
+/// </param>
+/// <param name="ListedNow">
+/// For a clip list that can change while the join runs (T-303): every video listed at the moment of asking. The engine
+/// asks just before it puts the result under its name, and a listed video is never written over, whatever
+/// <paramref name="Overwrite"/> says: the result takes a numbered name instead. It is called on the join's own thread, so
+/// it must be safe to call from any thread. Null = the list cannot change during the join.
 /// </param>
 public sealed record JoinRequest(
     IReadOnlyList<string> InputPaths,
     string OutputPath,
-    bool Overwrite = false);
+    bool Overwrite = false,
+    Func<IReadOnlyList<string>>? ListedNow = null);

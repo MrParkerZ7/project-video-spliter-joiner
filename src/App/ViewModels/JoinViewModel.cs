@@ -37,6 +37,9 @@ public sealed class JoinViewModel : ObservableObject
     private bool _overwrite;
     private JoinResult? _lastResult;
 
+    // T-303: the listed clips as of the list's last change, for a join that asks from its own thread. Replaced, never edited.
+    private volatile string[] _listedNow = Array.Empty<string>();
+
     /// <summary>
     /// Create the join VM over the join engine + media probe (real or fake). <paramref name="settings"/>
     /// is the cross-session folder memory (T-038); when omitted a real file-backed store is used so
@@ -478,7 +481,8 @@ public sealed class JoinViewModel : ObservableObject
         var request = new JoinRequest(
             InputPaths: Items.Select(i => i.Path).ToList().AsReadOnly(),
             OutputPath: OutputPath,
-            Overwrite: Overwrite);
+            Overwrite: Overwrite,
+            ListedNow: () => _listedNow);
 
         LastResult = null;
         JoinResult? result = null;
@@ -522,6 +526,13 @@ public sealed class JoinViewModel : ObservableObject
             Operation.ResultSummary = clipCount == 1
                 ? $"Joined 1 clip → {outName}"
                 : $"Joined {clipCount} clips → {outName}";
+
+            // T-303: the join took another name than the one asked for, so say which file was left alone.
+            if (result.OutputPath is { } written
+                && !string.Equals(written, Path.GetFullPath(request.OutputPath), StringComparison.OrdinalIgnoreCase))
+            {
+                Operation.ResultSummary += $" ({Path.GetFileName(request.OutputPath)} was not written over)";
+            }
 
             // Remember the folder we just wrote the joined file into (T-038) so it seeds next session's
             // output-save picker. Best-effort — swallowed inside the settings store.
@@ -681,6 +692,7 @@ public sealed class JoinViewModel : ObservableObject
 
     private void OnItemsChanged(object? sender, NotifyCollectionChangedEventArgs e)
     {
+        _listedNow = Items.Select(i => i.Path).ToArray();
         OnPropertyChanged(nameof(CanRunJoin));
         OnPropertyChanged(nameof(CanClear));
         OnPropertyChanged(nameof(HasClips));

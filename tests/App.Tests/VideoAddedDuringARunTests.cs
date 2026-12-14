@@ -4,18 +4,23 @@ using System.IO;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Media;
 using FluentAssertions;
 using VideoSplitJoiner.App.ViewModels;
+using VideoSplitJoiner.App.Views;
 using VideoSplitJoiner.Core.Bulk;
 using VideoSplitJoiner.Core.Ffmpeg;
+using VideoSplitJoiner.Core.Join;
 using VideoSplitJoiner.Core.Split;
 using Xunit;
 
 namespace VideoSplitJoiner.App.Tests;
 
 /// <summary>
-/// T-298 — Overwrite never writes over a video added to the list while a batch is running. These drive the real view
-/// model and the real engines on real scratch files; only ffmpeg is faked.
+/// T-298 and T-303 — a video added to the list while a batch or a join is running is never written over. These drive the
+/// real view models and the real engines on real scratch files; only ffmpeg is faked.
 /// </summary>
 public sealed class VideoAddedDuringARunTests : IDisposable
 {
@@ -163,5 +168,119 @@ public sealed class VideoAddedDuringARunTests : IDisposable
 
         File.ReadAllText(earlier).Should().Be("cut");
         File.ReadAllText(other).Should().Be("ANOTHER");
+    }
+
+    // ---- Join (T-303) -----------------------------------------------------------------------
+
+    private async Task<(JoinViewModel Vm, BulkFakeProbe Probe, HookedRunner Runner)> BuildJoinAsync(string output)
+    {
+        var probe = new BulkFakeProbe();
+        var runner = new HookedRunner();
+        var vm = new JoinViewModel(new JoinEngine(runner, probe), probe, new FakeSettings());
+        await vm.AddFilesAsync(new[] { Write("a.mp4", "FIRST"), Write("b.mp4", "SECOND") });
+        vm.OutputPath = output;
+        return (vm, probe, runner);
+    }
+
+    [Trait("serves-spec", "SPEC-003")]
+    [Fact]
+    public async Task Join_NeverWritesOverAVideoAddedWhileItRuns()
+    {
+        var theirs = Write("joined.mp4", "THEIR-VIDEO"); // the output name, not in the list yet
+        var (vm, _, runner) = await BuildJoinAsync(theirs);
+        vm.Overwrite = true;
+        runner.DuringCut = async _ => await vm.AddFilesAsync(new[] { theirs });
+
+        await vm.RunJoinAsync();
+
+        var numbered = Path.Combine(_dir, "joined_2.mp4");
+        File.ReadAllText(theirs).Should().Be("THEIR-VIDEO", "a listed video is never written over");
+        File.ReadAllText(numbered).Should().Be("cut", "the joined file takes a numbered name");
+        vm.LastResult!.OutputPath.Should().Be(numbered);
+        vm.Operation.ResultSummary.Should().Be("Joined 2 clips → joined_2.mp4 (joined.mp4 was not written over)");
+        Directory.GetFiles(_dir).Select(Path.GetFileName).Should().BeEquivalentTo(
+            new[] { "a.mp4", "b.mp4", "joined.mp4", "joined_2.mp4" },
+            "no working file is left beside the videos");
+    }
+
+    // The line that says which file was left alone is long: it has to wrap inside the completed surface, with Open
+    // folder still inside it.
+    [Trait("serves-spec", "SPEC-012")]
+    [Fact]
+    public void Join_ALongResultLine_Wraps_AndKeepsOpenFolderInside()
+    {
+        var failures = new List<string>();
+
+        StaViewHarness.OnSta(() =>
+        {
+            var probe = new BulkFakeProbe();
+            var view = new JoinView
+            {
+                DataContext = new JoinViewModel(new JoinEngine(new HookedRunner(), probe), probe, new FakeSettings()),
+            };
+
+            foreach (var (w, h) in StaViewHarness.Sizes)
+            {
+                StaViewHarness.LayOut(view, w, h);
+                var summary = StaViewHarness.Find<TextBlock>(view, "CompletedSummary")!;
+                var button = StaViewHarness.Find<Button>(view, "OpenOutputFolderButton")!;
+
+                DependencyObject node = summary;
+                Border? surface = null;
+                while (surface is null && (node = VisualTreeHelper.GetParent(node)) is not null)
+                {
+                    surface = node as Border;
+                }
+
+                surface!.Visibility = Visibility.Visible; // bound to IsCompleted; forced for the measure
+                summary.Text = "Joined 2 clips → Family trip 2026 day two_2.mp4 (Family trip 2026 day two.mp4 was not written over)";
+                StaViewHarness.LayOut(view, w, h);
+
+                Rect Bounds(FrameworkElement e) => e.TransformToAncestor(view).TransformBounds(new Rect(e.RenderSize));
+                var edge = Bounds(surface).Right;
+                if (Bounds(summary).Right > edge + 0.5 || Bounds(button).Right > edge + 0.5)
+                {
+                    failures.Add($"at {w}px the line ends at {Bounds(summary).Right:0} and Open folder at "
+                        + $"{Bounds(button).Right:0}, past the surface's {edge:0}");
+                }
+            }
+        });
+
+        failures.Should().BeEmpty();
+    }
+
+    [Trait("serves-spec", "SPEC-003")]
+    [Fact]
+    public async Task Join_StillReplacesAnEarlierOutputWhenTheAddedVideoIsAnother()
+    {
+        var earlier = Write("joined.mp4", "AN-EARLIER-OUTPUT");
+        var other = Write("other.mp4", "ANOTHER");
+        var (vm, _, runner) = await BuildJoinAsync(earlier);
+        vm.Overwrite = true;
+        runner.DuringCut = async _ => await vm.AddFilesAsync(new[] { other });
+
+        await vm.RunJoinAsync();
+
+        File.ReadAllText(earlier).Should().Be("cut");
+        File.ReadAllText(other).Should().Be("ANOTHER");
+        vm.Operation.ResultSummary.Should().Be("Joined 2 clips → joined.mp4");
+    }
+
+    [Trait("serves-spec", "SPEC-003")]
+    [Fact]
+    public async Task Join_WithoutOverwrite_NeverWritesOverAFileThatAppearedWhileItRan()
+    {
+        var output = Path.Combine(_dir, "joined.mp4");
+        var (vm, _, runner) = await BuildJoinAsync(output);
+        runner.DuringCut = _ =>
+        {
+            Write("joined.mp4", "APPEARED");
+            return Task.CompletedTask;
+        };
+
+        await vm.RunJoinAsync();
+
+        File.ReadAllText(output).Should().Be("APPEARED", "Overwrite is off");
+        File.ReadAllText(Path.Combine(_dir, "joined_2.mp4")).Should().Be("cut");
     }
 }

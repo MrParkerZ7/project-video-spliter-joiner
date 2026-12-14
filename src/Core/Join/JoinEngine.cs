@@ -232,17 +232,19 @@ public sealed class JoinEngine : IJoinEngine
             // T-044: ffmpeg finished — entering the finalize phase (temp→move into place).
             status?.Report(new OperationStatus("Finalizing"));
 
-            // Move the temp output into place (overwrite already permission-checked upstream).
-            if (File.Exists(outFull))
+            // Move the temp output into place. Only the asked-for name may hold a file to replace, and only under
+            // Overwrite; the move refuses any other.
+            var target = NameToTake(req, outFull);
+            if (req.Overwrite && target == outFull)
             {
-                File.Delete(outFull);
+                File.Delete(target);
             }
 
-            File.Move(tempOut, outFull);
+            File.Move(tempOut, target);
 
             progress?.Report(1.0);
             status?.Report(new OperationStatus("Done", null, 1.0));
-            return JoinResult.Ok(outFull);
+            return JoinResult.Ok(target);
         }
         catch (OperationCanceledException)
         {
@@ -253,6 +255,25 @@ public sealed class JoinEngine : IJoinEngine
         {
             TryDeleteFile(listFile);
         }
+    }
+
+    /// <summary>
+    /// The name the finished join takes (T-303): <paramref name="outFull"/>, unless it is by now a listed video's, or a
+    /// file has appeared there and the request does not overwrite; then the next numbered name that is neither. The list
+    /// is asked here, not when the run started, so a video added during the join counts.
+    /// </summary>
+    private static string NameToTake(JoinRequest req, string outFull)
+    {
+        var listed = req.ListedNow?.Invoke() ?? Array.Empty<string>();
+        bool IsListed(string path) => listed.Any(video => FileIdentity.SameFile(Path.GetFullPath(video), path));
+
+        if (!IsListed(outFull) && (req.Overwrite || !File.Exists(outFull)))
+        {
+            return outFull;
+        }
+
+        return NumberedName.FirstFree(outFull, path => File.Exists(path) || IsListed(path))
+            ?? throw new IOException($"Could not find a free output name near '{outFull}' after 10000 attempts.");
     }
 
     private async Task<TimeSpan?> SumDurationsAsync(IReadOnlyList<string> inputPaths, CancellationToken ct)

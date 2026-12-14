@@ -21,6 +21,10 @@ goal; `0.1.0` is the first end-to-end, shippable cut.
   starting from 0:00 each time. A video with no intro-end still opens at the start.
 
 ### Fixed
+- **Join no longer writes over a video you add while a join is running.** With **Overwrite** ticked, adding a video that
+  had the output's name let the finished join replace it. The join now takes a numbered name (`_2`), says so on the
+  result line, and your video stays as it was. With Overwrite off, a file that appears at the output name during a join
+  is left alone the same way.
 - **Bulk Cut no longer writes over a video you add while a run is going.** With **Overwrite** ticked, dropping an existing
   `…_trimmed` video into the list during a batch let a later trim replace it. That trim now takes a numbered name
   (`_trimmed_2`) and your video stays as it was. Each new output is now written under a temporary `.vsj-new-…` name in its

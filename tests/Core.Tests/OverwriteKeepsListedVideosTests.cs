@@ -7,6 +7,8 @@ using System.Threading.Tasks;
 using FluentAssertions;
 using VideoSplitJoiner.Core.Bulk;
 using VideoSplitJoiner.Core.Errors;
+using VideoSplitJoiner.Core.Ffmpeg;
+using VideoSplitJoiner.Core.Io;
 using VideoSplitJoiner.Core.Join;
 using VideoSplitJoiner.Core.Media;
 using VideoSplitJoiner.Core.Split;
@@ -529,6 +531,82 @@ public sealed class OverwriteKeepsListedVideosTests
             result.Refusal!.Mismatches.Should().ContainSingle().Which.Field.Should().Be("output_is_clip");
         }
         finally { Cleanup(dir); }
+    }
+
+    // T-303: the list is asked just before the joined file takes its name. A candidate is skipped when a file has it or a
+    // listed video does, and a listed video is known by the file it names, so another spelling of it counts.
+    [Trait("serves-spec", "SPEC-003")]
+    [Fact]
+    public async Task Join_TakesTheFirstNumberedNameThatIsNeitherOnDiskNorListed()
+    {
+        var dir = NewDir();
+        try
+        {
+            var one = Write(dir, "one.mp4", "CLIP-ONE");
+            var two = Write(dir, "two.mp4", "CLIP-TWO");
+            var theirs = Write(dir, "joined.mp4", "THEIR-VIDEO");
+            Write(dir, "joined_2.mp4", "ANOTHER-FILE");
+            var listed = new[] { @"\\?\" + theirs, Path.Combine(dir, "JOINED_3.MP4") };
+            var engine = new JoinEngine(new WritingJoinRunner(), new CompatibleProbe());
+
+            var result = await engine.JoinAsync(new JoinRequest(
+                new[] { one, two }, theirs, Overwrite: true, ListedNow: () => listed));
+
+            result.OutputPath.Should().Be(Path.Combine(dir, "joined_4.mp4"));
+            File.ReadAllText(result.OutputPath!).Should().Be("JOINED");
+            File.ReadAllText(theirs).Should().Be("THEIR-VIDEO");
+            NamesIn(dir).Should().BeEquivalentTo(
+                "one.mp4", "two.mp4", "joined.mp4", "joined_2.mp4", "joined_4.mp4");
+        }
+        finally { Cleanup(dir); }
+    }
+
+    // A folder that happens to have a numbered name is no free name for a file.
+    [Trait("serves-spec", "SPEC-003")]
+    [Fact]
+    public async Task Join_PassesOverAFolderThatHasTheNumberedName()
+    {
+        var dir = NewDir();
+        try
+        {
+            var one = Write(dir, "one.mp4", "CLIP-ONE");
+            var two = Write(dir, "two.mp4", "CLIP-TWO");
+            var theirs = Write(dir, "joined.mp4", "THEIR-VIDEO");
+            Directory.CreateDirectory(Path.Combine(dir, "joined_2.mp4"));
+            var engine = new JoinEngine(new WritingJoinRunner(), new CompatibleProbe());
+
+            var result = await engine.JoinAsync(new JoinRequest(
+                new[] { one, two }, theirs, Overwrite: true, ListedNow: () => new[] { theirs }));
+
+            result.OutputPath.Should().Be(Path.Combine(dir, "joined_3.mp4"));
+            File.ReadAllText(theirs).Should().Be("THEIR-VIDEO");
+        }
+        finally { Cleanup(dir); }
+    }
+
+    [Trait("serves-spec", "SPEC-003")]
+    [Fact]
+    public void NumberedName_GivesNothingWhenEveryNameIsTaken()
+    {
+        var asked = 0;
+
+        var name = NumberedName.FirstFree(@"C:\v\a.mp4", _ => ++asked > 0);
+
+        name.Should().BeNull();
+        asked.Should().Be(10_000, "the name itself and its forms _2 to _10000");
+    }
+
+    private sealed class WritingJoinRunner : IFfmpegRunner
+    {
+        public Task<FfmpegResult> RunAsync(
+            FfmpegArgs args,
+            TimeSpan? totalDuration = null,
+            IProgress<double>? progress = null,
+            CancellationToken ct = default)
+        {
+            File.WriteAllText(args.ToList()[^1], "JOINED");
+            return Task.FromResult(new FfmpegResult(0, new List<string>().AsReadOnly()));
+        }
     }
 
     private sealed class CompatibleProbe : IMediaProbe

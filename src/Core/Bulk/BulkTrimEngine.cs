@@ -519,30 +519,13 @@ public sealed class BulkTrimEngine : IBulkTrimEngine
     private static string ResolveAutoSuffix(
         string desiredPath, ListedVideos listed, IReadOnlyCollection<string>? planned = null)
     {
-        bool Free(string path) =>
-            !File.Exists(path) && !listed.Contains(path)
-            && planned?.Contains(path, StringComparer.OrdinalIgnoreCase) != true;
+        bool Taken(string path) =>
+            File.Exists(path) || listed.Contains(path)
+            || planned?.Contains(path, StringComparer.OrdinalIgnoreCase) == true;
 
-        var full = Path.GetFullPath(desiredPath);
-        if (Free(full))
-        {
-            return full;
-        }
-
-        var dir = Path.GetDirectoryName(full) ?? string.Empty;
-        var stem = Path.GetFileNameWithoutExtension(full);
-        var ext = Path.GetExtension(full);
-
-        for (var suffix = 2; suffix <= 10_000; suffix++)
-        {
-            var candidate = Path.GetFullPath(Path.Combine(dir, $"{stem}_{suffix}{ext}"));
-            if (Free(candidate))
-            {
-                return candidate;
-            }
-        }
-
-        throw new SplitException($"Could not find a free output name near '{full}' after 10000 attempts.");
+        return NumberedName.FirstFree(desiredPath, Taken)
+            ?? throw new SplitException(
+                $"Could not find a free output name near '{Path.GetFullPath(desiredPath)}' after 10000 attempts.");
     }
 
     /// <summary>
