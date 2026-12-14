@@ -33,6 +33,12 @@ public interface IMediaPlayer
     /// <summary>True while playback is running.</summary>
     bool IsPlaying { get; }
 
+    /// <summary>
+    /// True while the player stands at the end of the source, where <see cref="Play"/> can do nothing and raises no
+    /// <see cref="Ended"/> again (T-299). False from the moment a seek, a step or a stop is asked for.
+    /// </summary>
+    bool HasEnded => false;
+
     /// <summary>Output volume in 0..1 (0 = silent, 1 = full). Setting it applies immediately.</summary>
     double Volume { get; set; }
 

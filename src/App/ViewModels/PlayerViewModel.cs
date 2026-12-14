@@ -443,12 +443,13 @@ public sealed class PlayerViewModel : ObservableObject
     }
 
     /// <summary>
-    /// Toggle transport: play when paused, pause when playing. No-op until ready, and with the playhead parked past
-    /// the picture (T-284): nothing there can play, and the player would raise no end to clear the button again.
+    /// Toggle transport: play when paused, pause when playing. No-op until ready. Play also does nothing where nothing
+    /// can play and the player would raise no end to clear the button again: at the end of the file (T-299), and with the
+    /// playhead parked past the picture (T-284).
     /// </summary>
     public void PlayPause()
     {
-        if (!IsReady || (!IsPlaying && _pictureEnd is { } end && _position > end))
+        if (!IsReady || (!IsPlaying && (_player.HasEnded || (_pictureEnd is { } end && _position > end))))
         {
             return;
         }

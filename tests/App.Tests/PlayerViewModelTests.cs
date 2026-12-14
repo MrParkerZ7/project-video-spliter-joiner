@@ -42,6 +42,9 @@ public sealed class PlayerViewModelTests
         /// <summary>Set by a test for a file whose sound runs past its picture (T-284).</summary>
         public TimeSpan? PictureEnd { get; set; }
 
+        /// <summary>Set by a test for a player that stands at the end of its file (T-299).</summary>
+        public bool HasEnded { get; set; }
+
         public bool IsPlaying { get; private set; }
 
         public double Volume { get; set; } = 1.0;
@@ -206,6 +209,57 @@ public sealed class PlayerViewModelTests
         vm.PlayPauseLabel.Should().Be("Play");
 
         player.Calls.Should().ContainInOrder("Play", "Pause");
+    }
+
+    [Fact]
+    public void Play_does_nothing_at_the_end_of_the_file()
+    {
+        var (vm, player) = BuildReady();
+        player.RaisePositionChanged(TimeSpan.FromSeconds(60));
+        player.HasEnded = true;
+
+        vm.PlayPause();
+
+        // T-299: nothing is left to play, and FFME raises no end a second time, so "Pause" would stay on the button.
+        player.Calls.Should().NotContain("Play");
+        vm.IsPlaying.Should().BeFalse();
+        vm.PlayPauseLabel.Should().Be("Play");
+        vm.Position.Should().Be(TimeSpan.FromSeconds(60), "the playhead stays where it was put");
+    }
+
+    [Fact]
+    public void Play_plays_again_once_the_player_has_left_the_end()
+    {
+        var (vm, player) = BuildReady();
+        player.HasEnded = true;
+        vm.PlayPause();
+
+        player.HasEnded = false;
+        vm.PlayPause();
+
+        player.Calls.Should().ContainSingle(c => c == "Play");
+        vm.IsPlaying.Should().BeTrue();
+    }
+
+    [Fact]
+    public void Pause_still_works_when_the_player_already_reports_the_end()
+    {
+        var (vm, player) = BuildReady();
+        vm.PlayPause();
+        player.HasEnded = true;
+
+        vm.PlayPause();
+
+        player.Calls.Should().ContainInOrder("Play", "Pause");
+        vm.IsPlaying.Should().BeFalse();
+    }
+
+    [Fact]
+    public void A_player_that_cannot_tell_reports_that_it_has_not_ended()
+    {
+        IMediaPlayer player = new NullMediaPlayer();
+
+        player.HasEnded.Should().BeFalse();
     }
 
     [Theory]

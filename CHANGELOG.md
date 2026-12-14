@@ -21,6 +21,8 @@ goal; `0.1.0` is the first end-to-end, shippable cut.
   starting from 0:00 each time. A video with no intro-end still opens at the start.
 
 ### Fixed
+- **Play at the very end of a video no longer leaves the button stuck on "Pause".** Nothing is left to play there,
+  so the button stays "Play".
 - **A frame step pressed during playback now steps.** The first press only paused, and the button went on reading
   "Pause". Play or Pause pressed right after a jump, a jog or Stop is no longer lost either, which could leave the
   button on "Pause" with the video still; nor is anything pressed right after Play, which could leave the video running

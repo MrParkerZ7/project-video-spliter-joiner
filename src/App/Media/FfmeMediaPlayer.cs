@@ -156,6 +156,9 @@ public sealed class FfmeMediaPlayer : IMediaPlayer, IReopenTarget
 
     public bool IsPlaying => _isPlaying;
 
+    /// <summary>FFME's own end-of-media flag, ignored while a command that moves away from the end has not run (T-299).</summary>
+    public bool HasEnded => _element?.HasMediaEnded == true && !_order.IsPending;
+
     /// <summary>
     /// Output volume 0..1, mapped to FFME's <see cref="MediaElement.Volume"/> (a double
     /// DependencyProperty). Unlike the transport calls, this is a plain synchronous property set on
