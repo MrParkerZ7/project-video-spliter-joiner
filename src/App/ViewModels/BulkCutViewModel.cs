@@ -9,16 +9,16 @@ using System.Linq;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
+using VideoSplitJoiner.App.Io;
 using VideoSplitJoiner.App.Media;
 using VideoSplitJoiner.App.Settings;
 using VideoSplitJoiner.Core.Bulk;
 using VideoSplitJoiner.Core.Errors;
+using VideoSplitJoiner.Core.Io;
 using VideoSplitJoiner.Core.Media;
 using VideoSplitJoiner.Core.Profiles;
 using VideoSplitJoiner.Core.Split;
 using VideoSplitJoiner.Core.Thumbnails;
-using VideoSplitJoiner.App.Io;
-using VideoSplitJoiner.Core.Io;
 
 namespace VideoSplitJoiner.App.ViewModels;
 
@@ -249,6 +249,9 @@ public sealed class BulkCutViewModel : ObservableObject
     private bool _suspendRunStateRefresh;
 
     private readonly object _progressLock = new();
+
+    // T-298: the listed videos as of the list's last change, for a run that asks from its own thread. Replaced, never edited.
+    private volatile string[] _listedNow = Array.Empty<string>();
     private double _lastOverall;
 
     private BulkBatchState _batchState = BulkBatchState.Idle;
@@ -3183,7 +3186,8 @@ public sealed class BulkCutViewModel : ObservableObject
             Overwrite ? CollisionPolicy.Overwrite : CollisionPolicy,
             _replaceOriginal ? OutputMode.ReplaceOriginal : OutputMode.NewFile,
             _exactCut ? CutPrecision.Exact : CutPrecision.Lossless,
-            ListedInputs: ListedOutside(rows));
+            ListedInputs: ListedOutside(rows),
+            ListedNow: () => _listedNow);
         BatchResult? batch = null;
 
         await Operation.RunWithResultAsync(
@@ -3344,7 +3348,8 @@ public sealed class BulkCutViewModel : ObservableObject
                             Overwrite ? CollisionPolicy.Overwrite : CollisionPolicy,
                             _replaceOriginal ? OutputMode.ReplaceOriginal : OutputMode.NewFile,
                             _exactCut ? CutPrecision.Exact : CutPrecision.Lossless,
-                            ListedInputs: ListedOutside(rows));
+                            ListedInputs: ListedOutside(rows),
+                            ListedNow: () => _listedNow);
 
                         BatchState = BulkBatchState.Running;
                         var engineProgress = new Progress<BulkTrimProgress>(p => OnBatchProgress(p, weights, rows, overallProgress));
@@ -3593,6 +3598,8 @@ public sealed class BulkCutViewModel : ObservableObject
 
     private void OnItemsChanged(object? sender, NotifyCollectionChangedEventArgs e)
     {
+        _listedNow = Items.Select(i => i.Path).ToArray();
+
         // T-253: a row removed while a run waits leaves that run's scope (SPEC-011); a row added never joins it.
         if (_runScope is { } scope)
         {

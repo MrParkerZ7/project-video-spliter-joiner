@@ -155,6 +155,357 @@ public sealed class OverwriteKeepsListedVideosTests
         finally { Cleanup(dir); }
     }
 
+    // ---- A list that changes during the run (T-298) ---------------------------------------------
+
+    /// <summary>An Exact cut that writes "exact" where it is told to, after running <see cref="DuringCut"/>.</summary>
+    private sealed class WritingSmartCut : ISmartCutEngine
+    {
+        public Action? DuringCut { get; set; }
+
+        public List<string> Targets { get; } = new();
+
+        public Task<SmartCutResult> CutAsync(
+            string inputPath, TimeSpan start, TimeSpan? end, string outputPath,
+            IProgress<double>? progress = null, CancellationToken ct = default)
+        {
+            DuringCut?.Invoke();
+            Targets.Add(outputPath);
+            File.WriteAllText(outputPath, "exact");
+            return Task.FromResult(new SmartCutResult(outputPath, SmartCutStrategy.HeadReencode, false, null, TimeSpan.Zero));
+        }
+    }
+
+    private static BulkTrimEngine NewExactBulk(WritingSmartCut smart)
+    {
+        var probe = new FakeProbe(TimeSpan.FromSeconds(10), Keyframes);
+        var split = new SplitEngine(
+            new RecordingFakeRunner(), probe, new ErrorLogWriter(), new FakeDiskSpaceProbe(long.MaxValue));
+        return new BulkTrimEngine(
+            split, new KeptMiddleRequestBuilder(probe), new FakeDiskSpaceProbe(long.MaxValue), smart);
+    }
+
+    private static string[] NamesIn(string dir) =>
+        Directory.GetFiles(dir).Select(f => Path.GetFileName(f)!).OrderBy(n => n, StringComparer.Ordinal).ToArray();
+
+    [Trait("serves-spec", "SPEC-002")]
+    [Theory]
+    [InlineData(CollisionPolicy.Overwrite)]
+    [InlineData(CollisionPolicy.AutoSuffix)]
+    [InlineData(CollisionPolicy.Skip)]
+    public async Task ExactCut_NeverWritesOverAVideoListedWhileItRuns(CollisionPolicy policy)
+    {
+        var dir = NewDir();
+        try
+        {
+            var a = Write(dir, "a.mp4", "FIRST");
+            var theirs = Path.Combine(dir, "a_trimmed.mp4");
+            var listed = new List<string> { a };
+            var smart = new WritingSmartCut
+            {
+                DuringCut = () =>
+                {
+                    Write(dir, "a_trimmed.mp4", "THEIRS"); // appears, and is listed, after the run chose its names
+                    listed.Add(theirs);
+                },
+            };
+
+            var result = await NewExactBulk(smart).RunAsync(
+                new[] { Row(a) },
+                new BulkTrimOptions(policy, Precision: CutPrecision.Exact, ListedNow: () => listed.ToArray()));
+
+            File.ReadAllText(theirs).Should().Be("THEIRS");
+            result.Items.Single().OutputPath.Should().Be(Path.Combine(dir, "a_trimmed_2.mp4"));
+            File.ReadAllText(Path.Combine(dir, "a_trimmed_2.mp4")).Should().Be("exact");
+            NamesIn(dir).Should().Equal("a.mp4", "a_trimmed.mp4", "a_trimmed_2.mp4");
+        }
+        finally { Cleanup(dir); }
+    }
+
+    // Row 2 already holds a_trimmed_2 (its own name was taken), so row 1's numbered name is the next one.
+    [Trait("serves-spec", "SPEC-002")]
+    [Fact]
+    public async Task ANumberedNameTakenLateSkipsTheNamesOtherRowsHold()
+    {
+        var dir = NewDir();
+        try
+        {
+            var a = Write(dir, "a.mp4", "FIRST");
+            var other = Write(dir, "other.mp4", "OTHER");
+            var theirs = Path.Combine(dir, "a_trimmed.mp4");
+            var listed = new List<string> { a, other };
+            var smart = new WritingSmartCut();
+            smart.DuringCut = () =>
+            {
+                if (smart.Targets.Count == 0)
+                {
+                    Write(dir, "a_trimmed.mp4", "THEIRS");
+                    listed.Add(theirs);
+                }
+            };
+            var second = Row(other) with { DesiredOutputPath = Path.Combine(dir, "a_trimmed_2.mp4") };
+
+            var result = await NewExactBulk(smart).RunAsync(
+                new[] { Row(a), second },
+                new BulkTrimOptions(
+                    CollisionPolicy.Overwrite, Precision: CutPrecision.Exact, ListedNow: () => listed.ToArray()));
+
+            result.Items.Select(r => Path.GetFileName(r.OutputPath)).Should().Equal("a_trimmed_3.mp4", "a_trimmed_2.mp4");
+            File.ReadAllText(theirs).Should().Be("THEIRS");
+        }
+        finally { Cleanup(dir); }
+    }
+
+    // NTFS takes 255 characters in one name: the working name must not be the output's with more on it.
+    [Trait("serves-spec", "SPEC-002")]
+    [Fact]
+    public async Task AVeryLongVideoNameStillCutsWhenTheListCanChange()
+    {
+        var dir = NewDir();
+        try
+        {
+            var a = Write(dir, new string('a', 240) + ".mp4", "FIRST");
+
+            var result = await NewBulk().RunAsync(
+                new[] { Row(a) }, new BulkTrimOptions(CollisionPolicy.Overwrite, ListedNow: () => new[] { a }));
+
+            result.Items.Single().Outcome.Should().Be(ItemOutcome.Done);
+            File.ReadAllText(Path.Combine(dir, new string('a', 240) + "_trimmed.mp4")).Should().Be("seg");
+            NamesIn(dir).Should().HaveCount(2);
+        }
+        finally { Cleanup(dir); }
+    }
+
+    // The name cannot be taken (another program holds it): the row fails, the file stays and no working file is left.
+    [Trait("serves-spec", "SPEC-002")]
+    [Fact]
+    public async Task ACutThatCannotTakeItsNameFailsTheRowAndLeavesNoWorkingFile()
+    {
+        var dir = NewDir();
+        try
+        {
+            var a = Write(dir, "a.mp4", "FIRST");
+            var held = Write(dir, "a_trimmed.mp4", "AN-EARLIER-OUTPUT");
+
+            BatchResult result;
+            using (new FileStream(held, FileMode.Open, FileAccess.Read, FileShare.Read))
+            {
+                result = await NewBulk().RunAsync(
+                    new[] { Row(a) },
+                    new BulkTrimOptions(CollisionPolicy.Overwrite, ListedNow: () => new[] { a }));
+            }
+
+            result.Items.Single().Outcome.Should().Be(ItemOutcome.Failed);
+            result.Items.Single().Error!.Message.Should().Contain(held, "the row says which file it could not write");
+            File.ReadAllText(held).Should().Be("AN-EARLIER-OUTPUT");
+            NamesIn(dir).Should().Equal("a.mp4", "a_trimmed.mp4");
+        }
+        finally { Cleanup(dir); }
+    }
+
+    // A sync client or an indexer holds a file but lets it be deleted: the earlier output was replaced before, and still is.
+    [Trait("serves-spec", "SPEC-002")]
+    [Theory]
+    [InlineData("a")]
+    [InlineData("long")] // a name near the file system's limit leaves no room for a longer one beside it
+    public async Task AnEarlierOutputHeldWithDeleteSharingIsStillReplaced(string stem)
+    {
+        var dir = NewDir();
+        try
+        {
+            stem = stem == "long" ? new string('a', 240) : stem;
+            var a = Write(dir, stem + ".mp4", "FIRST");
+            var earlier = Write(dir, stem + "_trimmed.mp4", "AN-EARLIER-OUTPUT");
+
+            BatchResult result;
+            using (new FileStream(earlier, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+            {
+                result = await NewBulk().RunAsync(
+                    new[] { Row(a) },
+                    new BulkTrimOptions(CollisionPolicy.Overwrite, ListedNow: () => new[] { a }));
+            }
+
+            result.Items.Single().Outcome.Should().Be(ItemOutcome.Done);
+            File.ReadAllText(earlier).Should().Be("seg");
+            NamesIn(dir).Should().HaveCount(2);
+        }
+        finally { Cleanup(dir); }
+    }
+
+    [Trait("serves-spec", "SPEC-002")]
+    [Fact]
+    public async Task AReadOnlyEarlierOutputIsLeftAsItIs()
+    {
+        var dir = NewDir();
+        try
+        {
+            var a = Write(dir, "a.mp4", "FIRST");
+            var earlier = Write(dir, "a_trimmed.mp4", "AN-EARLIER-OUTPUT");
+            File.SetAttributes(earlier, FileAttributes.ReadOnly);
+
+            var result = await NewBulk().RunAsync(
+                new[] { Row(a) }, new BulkTrimOptions(CollisionPolicy.Overwrite, ListedNow: () => new[] { a }));
+
+            result.Items.Single().Outcome.Should().Be(ItemOutcome.Failed);
+            File.ReadAllText(earlier).Should().Be("AN-EARLIER-OUTPUT");
+            NamesIn(dir).Should().Equal("a.mp4", "a_trimmed.mp4");
+            File.SetAttributes(earlier, FileAttributes.Normal);
+        }
+        finally { Cleanup(dir); }
+    }
+
+    // A scanner opening the working file for a moment just before it takes its name is waited out.
+    [Trait("serves-spec", "SPEC-002")]
+    [Fact]
+    public async Task AWorkingFileHeldForAMomentStillTakesItsName()
+    {
+        var dir = NewDir();
+        try
+        {
+            var a = Write(dir, "a.mp4", "FIRST");
+            Task? release = null;
+
+            var result = await NewBulk().RunAsync(
+                new[] { Row(a) },
+                new BulkTrimOptions(CollisionPolicy.Overwrite, ListedNow: () =>
+                {
+                    if (release is null)
+                    {
+                        var scan = new FileStream(
+                            Directory.GetFiles(dir, ".vsj-new-*").Single(), FileMode.Open, FileAccess.Read, FileShare.Read);
+                        release = Task.Delay(150).ContinueWith(_ => scan.Dispose(), TaskScheduler.Default);
+                    }
+
+                    return new[] { a };
+                }));
+            await release!;
+
+            result.Items.Single().Outcome.Should().Be(ItemOutcome.Done);
+            NamesIn(dir).Should().Equal("a.mp4", "a_trimmed.mp4");
+        }
+        finally { Cleanup(dir); }
+    }
+
+    // Held for good: the row fails, the earlier output is as it was, and the error says where the cut was left.
+    [Trait("serves-spec", "SPEC-002")]
+    [Fact]
+    public async Task AWorkingFileThatStaysHeldIsNamedAndTheEarlierOutputStays()
+    {
+        var dir = NewDir();
+        FileStream? scan = null;
+        try
+        {
+            var a = Write(dir, "a.mp4", "FIRST");
+            var earlier = Write(dir, "a_trimmed.mp4", "AN-EARLIER-OUTPUT");
+
+            var result = await NewBulk().RunAsync(
+                new[] { Row(a) },
+                new BulkTrimOptions(CollisionPolicy.Overwrite, ListedNow: () =>
+                {
+                    scan ??= new FileStream(
+                        Directory.GetFiles(dir, ".vsj-new-*").Single(), FileMode.Open, FileAccess.Read, FileShare.Read);
+                    return new[] { a };
+                }));
+
+            result.Items.Single().Outcome.Should().Be(ItemOutcome.Failed);
+            result.Items.Single().Error!.Message.Should().Contain(scan!.Name);
+            File.ReadAllText(earlier).Should().Be("AN-EARLIER-OUTPUT");
+        }
+        finally
+        {
+            scan?.Dispose();
+            Cleanup(dir);
+        }
+    }
+
+    // ---- A refused rename, forced (T-298 review round 2) ----------------------------------------
+
+    private static BulkTrimEngine NewBulkRenaming(Action<string, string> rename)
+    {
+        var probe = new FakeProbe(TimeSpan.FromSeconds(10), Keyframes);
+        var split = new SplitEngine(
+            new RecordingFakeRunner(), probe, new ErrorLogWriter(), new FakeDiskSpaceProbe(long.MaxValue));
+        return new BulkTrimEngine(split, new KeptMiddleRequestBuilder(probe), new FakeDiskSpaceProbe(long.MaxValue))
+        {
+            Rename = rename,
+        };
+    }
+
+    // The cut is refused its name, and so is the earlier output on its way back, for a moment or for good.
+    [Trait("serves-spec", "SPEC-002")]
+    [Theory]
+    [InlineData(1)]
+    [InlineData(int.MaxValue)]
+    public async Task AnEarlierOutputThatCannotGoBackIsNeverLostOrUnnamed(int refusals)
+    {
+        var dir = NewDir();
+        try
+        {
+            var a = Write(dir, "a.mp4", "FIRST");
+            var earlier = Write(dir, "a_trimmed.mp4", "AN-EARLIER-OUTPUT");
+            var refused = 0;
+
+            var result = await NewBulkRenaming((from, to) =>
+            {
+                // Every move ONTO the output's name: the cut's and the earlier output's way back.
+                if (to == earlier && refused < 2L * refusals)
+                {
+                    refused++;
+                    throw new IOException("refused");
+                }
+
+                File.Move(from, to);
+            }).RunAsync(new[] { Row(a) }, new BulkTrimOptions(CollisionPolicy.Overwrite, ListedNow: () => new[] { a }));
+
+            var row = result.Items.Single();
+            if (refusals == 1)
+            {
+                row.Outcome.Should().Be(ItemOutcome.Done);
+                File.ReadAllText(earlier).Should().Be("seg");
+                NamesIn(dir).Should().Equal("a.mp4", "a_trimmed.mp4");
+                return;
+            }
+
+            row.Outcome.Should().Be(ItemOutcome.Failed);
+            var aside = Directory.GetFiles(dir, ".vsj-new-*").Single();
+            File.ReadAllText(aside).Should().Be("AN-EARLIER-OUTPUT");
+            row.Error!.Message.Should().Contain(aside);
+        }
+        finally { Cleanup(dir); }
+    }
+
+    // The earlier output is grabbed as it steps aside and cannot be deleted: the row says where it is.
+    [Trait("serves-spec", "SPEC-002")]
+    [Fact]
+    public async Task AnEarlierOutputThatCannotBeDeletedIsNamedOnTheRow()
+    {
+        var dir = NewDir();
+        FileStream? scan = null;
+        try
+        {
+            var a = Write(dir, "a.mp4", "FIRST");
+            var earlier = Write(dir, "a_trimmed.mp4", "AN-EARLIER-OUTPUT");
+
+            var result = await NewBulkRenaming((from, to) =>
+            {
+                File.Move(from, to);
+                if (from == earlier)
+                {
+                    scan = new FileStream(to, FileMode.Open, FileAccess.Read, FileShare.Read);
+                }
+            }).RunAsync(new[] { Row(a) }, new BulkTrimOptions(CollisionPolicy.Overwrite, ListedNow: () => new[] { a }));
+
+            var row = result.Items.Single();
+            row.Outcome.Should().Be(ItemOutcome.Done);
+            File.ReadAllText(earlier).Should().Be("seg");
+            row.Warnings.Should().ContainSingle().Which.Should().Contain(scan!.Name);
+        }
+        finally
+        {
+            scan?.Dispose();
+            Cleanup(dir);
+        }
+    }
+
     // ---- Join ----------------------------------------------------------------------------------
 
     // Path text alone would let these through: they name clip 2 in another spelling.

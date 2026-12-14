@@ -21,6 +21,10 @@ goal; `0.1.0` is the first end-to-end, shippable cut.
   starting from 0:00 each time. A video with no intro-end still opens at the start.
 
 ### Fixed
+- **Bulk Cut no longer writes over a video you add while a run is going.** With **Overwrite** ticked, dropping an existing
+  `…_trimmed` video into the list during a batch let a later trim replace it. That trim now takes a numbered name
+  (`_trimmed_2`) and your video stays as it was. Each new output is now written under a temporary `.vsj-new-…` name in its
+  folder and takes its own name once it is complete.
 - **The preview shows the full length of a video whose sound runs past its picture** (common in screen recordings, camera
   clips and timelapses). The timeline used to stop where the picture ends, with the waveform squeezed to fit. You can now
   place the playhead anywhere up to the end of the sound; the last frame stays on screen there. The sound past the picture

@@ -677,7 +677,7 @@ public sealed class RunWhileScanningTests
             rig.Probe.ReleaseScan(PathB);
             rig.Finish(run);
 
-            rig.Engine.ReceivedOptions.Should().Be(
+            (rig.Engine.ReceivedOptions! with { ListedNow = null }).Should().Be(
                 new BulkTrimOptions(CollisionPolicy.AutoSuffix, OutputMode.NewFile, CutPrecision.Lossless),
                 "the run used the options it was pressed with");
 

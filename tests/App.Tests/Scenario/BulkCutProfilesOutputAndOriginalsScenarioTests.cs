@@ -661,7 +661,8 @@ public sealed class BulkCutProfilesOutputAndOriginalsScenarioTests : IDisposable
 
         await RunAsync(r);
 
-        r.Engine.ReceivedOptions.Should().Be(new BulkTrimOptions(CollisionPolicy.AutoSuffix, OutputMode.NewFile, CutPrecision.Lossless));
+        (r.Engine.ReceivedOptions! with { ListedNow = null }).Should().Be(new BulkTrimOptions(CollisionPolicy.AutoSuffix, OutputMode.NewFile, CutPrecision.Lossless));
+        r.Engine.ReceivedOptions!.ListedNow!().Should().Equal(r.Vm.Items.Select(i => i.Path), "T-298: the run can ask for the list as it is");
         asked.Should().Be(0, "Replace is off, so nobody is asked");
         r.Player.Calls.Should().Contain("Stop").And.NotContain("Unload");
     }
@@ -683,7 +684,8 @@ public sealed class BulkCutProfilesOutputAndOriginalsScenarioTests : IDisposable
 
         await RunAsync(r);
 
-        r.Engine.ReceivedOptions.Should().Be(new BulkTrimOptions(CollisionPolicy.Skip, OutputMode.ReplaceOriginal, CutPrecision.Exact));
+        (r.Engine.ReceivedOptions! with { ListedNow = null }).Should().Be(new BulkTrimOptions(CollisionPolicy.Skip, OutputMode.ReplaceOriginal, CutPrecision.Exact));
+        r.Engine.ReceivedOptions!.ListedNow!().Should().Equal(r.Vm.Items.Select(i => i.Path), "T-298: the run can ask for the list as it is");
         asked.Should().BeGreaterThan(0, "Replace asks for consent (how many it counts is I85, asserted in ReplaceOriginalModeTests)");
         r.Player.Calls.Should().Contain("Unload").And.NotContain("Stop");
     }
@@ -705,7 +707,8 @@ public sealed class BulkCutProfilesOutputAndOriginalsScenarioTests : IDisposable
 
         await RunAsync(r);
 
-        r.Engine.ReceivedOptions.Should().Be(new BulkTrimOptions(CollisionPolicy.Overwrite, OutputMode.NewFile, CutPrecision.Exact));
+        (r.Engine.ReceivedOptions! with { ListedNow = null }).Should().Be(new BulkTrimOptions(CollisionPolicy.Overwrite, OutputMode.NewFile, CutPrecision.Exact));
+        r.Engine.ReceivedOptions!.ListedNow!().Should().Equal(r.Vm.Items.Select(i => i.Path), "T-298: the run can ask for the list as it is");
         asked.Should().Be(0);
         r.Player.Calls.Should().Contain("Stop").And.NotContain("Unload");
     }
@@ -726,7 +729,8 @@ public sealed class BulkCutProfilesOutputAndOriginalsScenarioTests : IDisposable
 
         await RunAsync(r);
 
-        r.Engine.ReceivedOptions.Should().Be(new BulkTrimOptions(CollisionPolicy.Overwrite, OutputMode.ReplaceOriginal, CutPrecision.Lossless));
+        (r.Engine.ReceivedOptions! with { ListedNow = null }).Should().Be(new BulkTrimOptions(CollisionPolicy.Overwrite, OutputMode.ReplaceOriginal, CutPrecision.Lossless));
+        r.Engine.ReceivedOptions!.ListedNow!().Should().Equal(r.Vm.Items.Select(i => i.Path), "T-298: the run can ask for the list as it is");
         r.Player.Calls.Should().Contain("Unload");
     }
 
@@ -746,7 +750,8 @@ public sealed class BulkCutProfilesOutputAndOriginalsScenarioTests : IDisposable
 
         await RunAsync(r);
 
-        r.Engine.ReceivedOptions.Should().Be(new BulkTrimOptions(CollisionPolicy.Overwrite, OutputMode.ReplaceOriginal, CutPrecision.Exact));
+        (r.Engine.ReceivedOptions! with { ListedNow = null }).Should().Be(new BulkTrimOptions(CollisionPolicy.Overwrite, OutputMode.ReplaceOriginal, CutPrecision.Exact));
+        r.Engine.ReceivedOptions!.ListedNow!().Should().Equal(r.Vm.Items.Select(i => i.Path), "T-298: the run can ask for the list as it is");
         r.Player.Calls.Should().Contain("Unload");
     }
 

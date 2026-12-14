@@ -52,6 +52,9 @@ public sealed class BulkTrimEngine : IBulkTrimEngine
     private readonly ISmartCutEngine? _smartCut;
     private readonly IOriginalDisposer? _originalDisposer;
 
+    /// <summary>How a new output takes its name (T-298): a plain move that never writes over a file. Tests refuse one here.</summary>
+    internal Action<string, string> Rename { get; init; } = (from, to) => File.Move(from, to);
+
     /// <summary>Create the batch runner over the shared split engine and request builder (default disk probe).</summary>
     public BulkTrimEngine(ISplitEngine splitEngine, IBulkTrimRequestBuilder requestBuilder)
         : this(splitEngine, requestBuilder, new DriveInfoDiskSpaceProbe())
@@ -235,6 +238,13 @@ public sealed class BulkTrimEngine : IBulkTrimEngine
             // why it was not cut exactly (T-189) — the catch below reads it.
             IReadOnlyList<string> rowWarnings = NoWarnings;
 
+            // T-298: with a list that can change during the run, a new output is written beside its name and takes it only
+            // once it is whole, after the list is asked again. Null = the row writes its name itself.
+            var staged = opts.Output == OutputMode.NewFile && opts.ListedNow is not null
+                ? StagePathFor(effective[i])
+                : null;
+            var writeTo = staged ?? effective[i];
+
             try
             {
                 var producedExactly = false;
@@ -269,7 +279,7 @@ public sealed class BulkTrimEngine : IBulkTrimEngine
                 {
                     // Under ReplaceOriginal the resolved destination IS the input, so cut to a sibling
                     // temp first and swap afterwards.
-                    var exactTarget = replacingOriginal ? ExactTempFor(effective[i]) : effective[i];
+                    var exactTarget = replacingOriginal ? ExactTempFor(effective[i]) : writeTo;
 
                     var exact = await _smartCut
                         .CutAsync(item.InputPath, item.IntroEnd, item.OutroStart, exactTarget, rowProgress, ct)
@@ -321,11 +331,24 @@ public sealed class BulkTrimEngine : IBulkTrimEngine
 
                 if (!producedExactly)
                 {
-                    var req = await _requestBuilder.BuildAsync(item, effective[i], overwrite[i], ct).ConfigureAwait(false);
+                    var req = await _requestBuilder
+                        .BuildAsync(item, writeTo, staged is null && overwrite[i], ct)
+                        .ConfigureAwait(false);
                     var splitResult = await _splitEngine.SplitAsync(req, rowProgress, ct).ConfigureAwait(false);
                     if (splitResult?.Warnings is { Count: > 0 } w)
                     {
                         rowWarnings = rowWarnings.Count == 0 ? w : rowWarnings.Concat(w).ToList();
+                    }
+                }
+
+                if (staged is not null)
+                {
+                    var published = await PublishAsync(staged, i, items, effective, overwrite[i], opts)
+                        .ConfigureAwait(false);
+                    effective[i] = published.Name;
+                    if (published.Warning is { } leftBehind)
+                    {
+                        rowWarnings = rowWarnings.Append(leftBehind).ToList();
                     }
                 }
 
@@ -366,6 +389,14 @@ public sealed class BulkTrimEngine : IBulkTrimEngine
                 results[i] = new BulkTrimItemResult(item, ItemOutcome.Failed, null, WrapError(ex), NoWarnings);
                 runnableDone++;
                 ReportRowComplete(progress, i, n, fileName, runnableDone, runnableTotal);
+            }
+            finally
+            {
+                // A published cut has left this name; one that could not be published must not stay beside the videos.
+                if (staged is not null)
+                {
+                    TryDeleteTempFile(staged);
+                }
             }
         }
 
@@ -447,16 +478,24 @@ public sealed class BulkTrimEngine : IBulkTrimEngine
         private readonly HashSet<string> _paths = new(StringComparer.OrdinalIgnoreCase);
         private readonly HashSet<(uint, ulong, long, long)> _files = new();
 
-        public ListedVideos(IReadOnlyList<BulkTrimItem> items, BulkTrimOptions opts)
+        public ListedVideos(
+            IReadOnlyList<BulkTrimItem> items,
+            BulkTrimOptions opts,
+            IReadOnlyList<string>? addedSince = null,
+            bool? byFile = null)
         {
-            var replacesFiles = opts.Output == OutputMode.NewFile && opts.Collision == CollisionPolicy.Overwrite;
-            foreach (var path in items.Select(i => i.InputPath).Concat(opts.ListedInputs ?? Array.Empty<string>()))
+            var replacesFiles = byFile
+                ?? (opts.Output == OutputMode.NewFile && opts.Collision == CollisionPolicy.Overwrite);
+            foreach (var path in items.Select(i => i.InputPath)
+                         .Concat(opts.ListedInputs ?? Array.Empty<string>())
+                         .Concat(addedSince ?? Array.Empty<string>()))
             {
                 try
                 {
                     var full = Path.GetFullPath(path);
-                    _paths.Add(full);
-                    if (replacesFiles && FileIdentity.Of(full) is { } file)
+
+                    // A path listed twice (a run's input that is also in the list as it is now) is asked about once.
+                    if (_paths.Add(full) && replacesFiles && FileIdentity.Of(full) is { } file)
                     {
                         _files.Add(file);
                     }
@@ -474,12 +513,18 @@ public sealed class BulkTrimEngine : IBulkTrimEngine
 
     /// <summary>
     /// Return the first free path at/after <paramref name="desiredPath"/>: the base itself when free,
-    /// else <c>&lt;stem&gt;_2&lt;ext&gt;</c>, <c>_3</c>, … Never returns a listed video's path.
+    /// else <c>&lt;stem&gt;_2&lt;ext&gt;</c>, <c>_3</c>, … Never returns a listed video's path, nor one in
+    /// <paramref name="planned"/> (the names the run's other rows have been given).
     /// </summary>
-    private static string ResolveAutoSuffix(string desiredPath, ListedVideos listed)
+    private static string ResolveAutoSuffix(
+        string desiredPath, ListedVideos listed, IReadOnlyCollection<string>? planned = null)
     {
+        bool Free(string path) =>
+            !File.Exists(path) && !listed.Contains(path)
+            && planned?.Contains(path, StringComparer.OrdinalIgnoreCase) != true;
+
         var full = Path.GetFullPath(desiredPath);
-        if (!File.Exists(full) && !listed.Contains(full))
+        if (Free(full))
         {
             return full;
         }
@@ -491,13 +536,138 @@ public sealed class BulkTrimEngine : IBulkTrimEngine
         for (var suffix = 2; suffix <= 10_000; suffix++)
         {
             var candidate = Path.GetFullPath(Path.Combine(dir, $"{stem}_{suffix}{ext}"));
-            if (!File.Exists(candidate) && !listed.Contains(candidate))
+            if (Free(candidate))
             {
                 return candidate;
             }
         }
 
         throw new SplitException($"Could not find a free output name near '{full}' after 10000 attempts.");
+    }
+
+    /// <summary>
+    /// The name a new output is written under until it is whole (T-298): <c>.vsj-new-&lt;8 hex&gt;&lt;ext&gt;</c> in
+    /// <paramref name="target"/>'s folder, so taking the name is one rename and the container stays the extension's. It
+    /// does not grow with the target's name, so a name near the file system's limit still cuts.
+    /// </summary>
+    private static string StagePathFor(string target) =>
+        Path.Combine(
+            Path.GetDirectoryName(target) ?? string.Empty,
+            ".vsj-new-" + Guid.NewGuid().ToString("N")[..8] + Path.GetExtension(target));
+
+    /// <summary>
+    /// Put the whole cut at <paramref name="staged"/> under row <paramref name="row"/>'s name and give the name it took
+    /// (T-298). The list is asked now, not when the run started: a video added since is never written over, and the cut
+    /// takes a numbered name instead. Without Overwrite no file that has appeared there is written over either.
+    /// <para>An output it replaces steps aside under a working name and is deleted only once the cut is in place, so a
+    /// refused rename loses neither. A rename onto the old file is not used: Windows refuses it while another program has
+    /// that file open, even one that lets the file be deleted. A refusal is waited out; one that lasts fails the row.
+    /// <c>Warning</c> names an earlier output that could not be deleted.</para>
+    /// </summary>
+    private async Task<(string Name, string? Warning)> PublishAsync(
+        string staged,
+        int row,
+        IReadOnlyList<BulkTrimItem> items,
+        string[] effective,
+        bool overwrite,
+        BulkTrimOptions opts)
+    {
+        // The earlier output while it is stepped aside for the cut; null once it is back under its name, or deleted.
+        string? aside = null;
+
+        // Back where it was, unless that is refused too: then it stays aside and the next try begins here.
+        void PutBack()
+        {
+            try
+            {
+                Rename(aside!, effective[row]);
+                aside = null;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                // Tried again before the next try, and named in the row's error when none succeeds.
+            }
+        }
+
+        for (var attempt = 0; ; attempt++)
+        {
+            try
+            {
+                if (aside is not null)
+                {
+                    Rename(aside, effective[row]);
+                    aside = null;
+                }
+
+                // Asked on every try: a video can be added while a refusal is waited out.
+                var target = effective[row];
+                var replace = overwrite;
+                var listed = new ListedVideos(items, opts, opts.ListedNow!(), byFile: replace && File.Exists(target));
+                if (listed.Contains(target) || (!replace && File.Exists(target)))
+                {
+                    var planned = effective.Where((_, other) => other != row).ToList();
+                    target = ResolveAutoSuffix(items[row].DesiredOutputPath, listed, planned);
+                    replace = false;
+                }
+
+                if (replace && File.Exists(target))
+                {
+                    // A read-only output is left as it is, as a delete would leave it; a rename would not.
+                    if (File.GetAttributes(target).HasFlag(FileAttributes.ReadOnly))
+                    {
+                        throw new UnauthorizedAccessException($"Access to the path '{target}' is denied.");
+                    }
+
+                    var moved = StagePathFor(target);
+                    Rename(target, moved);
+                    aside = moved;
+                }
+
+                Rename(staged, target);
+                var warning = aside is not null && !await TryDeleteSoonAsync(aside).ConfigureAwait(false)
+                    ? $"The earlier output could not be deleted and is at '{aside}'."
+                    : null;
+                return (target, warning);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                if (aside is not null)
+                {
+                    PutBack();
+                }
+
+                if (attempt < SmartCutEngine.SweepBackoff.Count)
+                {
+                    await Task.Delay(SmartCutEngine.SweepBackoff[attempt]).ConfigureAwait(false);
+                    continue;
+                }
+
+                TryDeleteTempFile(staged);
+                var left = File.Exists(staged) ? $" The cut could not be removed and is at '{staged}'." : string.Empty;
+                var old = aside is null ? string.Empty : $" The earlier output is at '{aside}'.";
+                throw new IOException($"Could not write '{effective[row]}': {ex.Message}{old}{left}", ex);
+            }
+        }
+    }
+
+    /// <summary>Delete <paramref name="path"/>, waiting out a program that holds it for a moment. False when it is still there.</summary>
+    private static async Task<bool> TryDeleteSoonAsync(string path)
+    {
+        for (var attempt = 0; ; attempt++)
+        {
+            TryDeleteTempFile(path);
+            if (!File.Exists(path))
+            {
+                return true;
+            }
+
+            if (attempt == SmartCutEngine.SweepBackoff.Count)
+            {
+                return false;
+            }
+
+            await Task.Delay(SmartCutEngine.SweepBackoff[attempt]).ConfigureAwait(false);
+        }
     }
 
     /// <summary>

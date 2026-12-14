@@ -20,8 +20,14 @@ namespace VideoSplitJoiner.Core.Bulk;
 /// place of one, whatever <paramref name="Collision"/> says (T-296). The run's own inputs always count, so null
 /// is enough when the run holds the whole list.
 /// </param>
+/// <param name="ListedNow">
+/// For a list that can change while the run goes on (T-298): every video listed at the moment of asking. The run asks
+/// just before it puts each new output under its name, and a video added since is never written over. It is called on
+/// the run's own thread, so it must be safe to call from any thread. Null = the list cannot change during the run.
+/// </param>
 public sealed record BulkTrimOptions(
     CollisionPolicy Collision = CollisionPolicy.AutoSuffix,
     OutputMode Output = OutputMode.NewFile,
     CutPrecision Precision = CutPrecision.Lossless,
-    IReadOnlyList<string>? ListedInputs = null);
+    IReadOnlyList<string>? ListedInputs = null,
+    Func<IReadOnlyList<string>>? ListedNow = null);
