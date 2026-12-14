@@ -47,6 +47,9 @@ public sealed class SplitEngine : ISplitEngine
     private readonly IDiskSpaceProbe _diskProbe;
     private readonly IOriginalDisposer _originalDisposer;
 
+    /// <summary>How the temp sweep waits between tries (T-295); a test replaces it.</summary>
+    internal Func<TimeSpan, Task> SweepDelay { get; set; } = Task.Delay;
+
     /// <summary>Create the engine over the T-002 runner and T-003 probe.</summary>
     public SplitEngine(IFfmpegRunner runner, IMediaProbe probe)
         : this(runner, probe, new ErrorLogWriter())
@@ -225,7 +228,8 @@ public sealed class SplitEngine : ISplitEngine
         }
         finally
         {
-            TryDeleteDirectory(tempDir);
+            // T-295: a part can still be held for a moment after a cancel.
+            await TempSweep.DeleteAsync(tempDir, SweepDelay).ConfigureAwait(false);
         }
     }
 
@@ -798,20 +802,5 @@ public sealed class SplitEngine : ISplitEngine
         public SyncProgress(Action<T> handler) => _handler = handler;
 
         public void Report(T value) => _handler(value);
-    }
-
-    private static void TryDeleteDirectory(string dir)
-    {
-        try
-        {
-            if (Directory.Exists(dir))
-            {
-                Directory.Delete(dir, recursive: true);
-            }
-        }
-        catch
-        {
-            // Best-effort temp cleanup; a locked/racing temp dir is not a caller-facing failure.
-        }
     }
 }

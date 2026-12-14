@@ -619,9 +619,9 @@ public sealed class BulkTrimEngine : IBulkTrimEngine
                     PutBack();
                 }
 
-                if (attempt < SmartCutEngine.SweepBackoff.Count)
+                if (attempt < TempSweep.Backoff.Count)
                 {
-                    await Task.Delay(SmartCutEngine.SweepBackoff[attempt]).ConfigureAwait(false);
+                    await Task.Delay(TempSweep.Backoff[attempt]).ConfigureAwait(false);
                     continue;
                 }
 
@@ -644,12 +644,12 @@ public sealed class BulkTrimEngine : IBulkTrimEngine
                 return true;
             }
 
-            if (attempt == SmartCutEngine.SweepBackoff.Count)
+            if (attempt == TempSweep.Backoff.Count)
             {
                 return false;
             }
 
-            await Task.Delay(SmartCutEngine.SweepBackoff[attempt]).ConfigureAwait(false);
+            await Task.Delay(TempSweep.Backoff[attempt]).ConfigureAwait(false);
         }
     }
 

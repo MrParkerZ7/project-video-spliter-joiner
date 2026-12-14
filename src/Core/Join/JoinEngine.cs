@@ -45,6 +45,9 @@ public sealed class JoinEngine : IJoinEngine
     private readonly IMediaProbe _probe;
     private readonly ErrorLogWriter _logWriter;
 
+    /// <summary>How the temp sweep waits between tries (T-295); a test replaces it.</summary>
+    internal Func<TimeSpan, Task> SweepDelay { get; set; } = Task.Delay;
+
     /// <summary>Create the engine over the T-002 runner and T-003 probe.</summary>
     public JoinEngine(IFfmpegRunner runner, IMediaProbe probe)
         : this(runner, probe, new ErrorLogWriter())
@@ -208,7 +211,7 @@ public sealed class JoinEngine : IJoinEngine
             var result = await _runner.RunAsync(args, totalDuration, progress, ct).ConfigureAwait(false);
             if (!result.Success)
             {
-                TryDeleteFile(tempOut);
+                await TempSweep.DeleteAsync(tempOut, SweepDelay).ConfigureAwait(false);
 
                 var fullStdErr = result.StdErrText;
 
@@ -248,12 +251,13 @@ public sealed class JoinEngine : IJoinEngine
         }
         catch (OperationCanceledException)
         {
-            TryDeleteFile(tempOut);
+            // T-295: the killed ffmpeg, or a scanner, can still hold the output for a moment.
+            await TempSweep.DeleteAsync(tempOut, SweepDelay).ConfigureAwait(false);
             throw;
         }
         finally
         {
-            TryDeleteFile(listFile);
+            await TempSweep.DeleteAsync(listFile, SweepDelay).ConfigureAwait(false);
         }
     }
 
@@ -294,20 +298,5 @@ public sealed class JoinEngine : IJoinEngine
         }
 
         return total;
-    }
-
-    private static void TryDeleteFile(string path)
-    {
-        try
-        {
-            if (File.Exists(path))
-            {
-                File.Delete(path);
-            }
-        }
-        catch
-        {
-            // Best-effort temp cleanup; a locked/racing temp file is not a caller-facing failure.
-        }
     }
 }

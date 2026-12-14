@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Linq;
 using FluentAssertions;
 using VideoSplitJoiner.Core.Ffmpeg;
+using VideoSplitJoiner.Core.Io;
 using VideoSplitJoiner.Core.Join;
 using VideoSplitJoiner.Core.Media;
 using VideoSplitJoiner.Core.Split;
@@ -479,7 +480,7 @@ public sealed class SmartCutTests
 
             result.OutputPath.Should().Be(output);
             File.Exists(output).Should().BeTrue("a stray temp dir never fails a successful cut");
-            waits.Should().Equal(SmartCutEngine.SweepBackoff);
+            waits.Should().Equal(TempSweep.Backoff);
             waits.Sum(w => w.TotalMilliseconds).Should().BeLessThan(1500, "a cancel or a finished cut is never held up for long");
             Directory.GetDirectories(dir, ".vsj-smartcut-*").Should().HaveCount(1, "precondition: the delete really was refused");
         }

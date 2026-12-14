@@ -21,6 +21,8 @@ goal; `0.1.0` is the first end-to-end, shippable cut.
   starting from 0:00 each time. A video with no intro-end still opens at the start.
 
 ### Fixed
+- **A cancelled Split or Join no longer leaves temp files behind when something holds them for a moment** (a virus scan
+  touching a fresh file, for one). The delete is now tried again for about a second, as the Exact cut already did.
 - **Split no longer empties the Recycle Bin when it did not put your source there.** With both delete boxes ticked, a source
   that was moved, or on a drive or share that dropped, while the split ran made the app empty the whole bin although
   nothing of yours had gone into it. The bin is now emptied only when Windows confirms the source went into it. A
