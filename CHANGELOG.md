@@ -23,7 +23,8 @@ goal; `0.1.0` is the first end-to-end, shippable cut.
 ### Fixed
 - **A frame step pressed during playback now steps.** The first press only paused, and the button went on reading
   "Pause". Play or Pause pressed right after a jump, a jog or Stop is no longer lost either, which could leave the
-  button on "Pause" with the video still.
+  button on "Pause" with the video still; nor is anything pressed right after Play, which could leave the video running
+  under a "Play" button.
 - **A cancelled Split or Join no longer leaves temp files behind when something holds them for a moment** (a virus scan
   touching a fresh file, for one). The delete is now tried again for about a second, as the Exact cut already did.
 - **Split no longer empties the Recycle Bin when it did not put your source there.** With both delete boxes ticked, a source

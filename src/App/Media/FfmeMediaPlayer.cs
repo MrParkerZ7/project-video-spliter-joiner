@@ -391,7 +391,7 @@ public sealed class FfmeMediaPlayer : IMediaPlayer, IReopenTarget
 
         // T-300: after what is pending, and not at all if a pause, a step or a stop has been asked for meanwhile.
         var source = _source;
-        Run(() => _order.Play(() => _isPlaying ? Send(source, () => _element!.Play()) : Task.FromResult(false))
+        Run(() => _order.Command(() => _isPlaying ? Send(source, () => _element!.Play()) : Task.FromResult(false))
             .ConfigureAwait(true));
     }
 
@@ -409,7 +409,7 @@ public sealed class FfmeMediaPlayer : IMediaPlayer, IReopenTarget
     private ConfiguredTaskAwaitable<bool> SendPause()
     {
         var source = _source;
-        return _order.Halt(() => Send(source, () => _element!.Pause())).ConfigureAwait(true);
+        return _order.Command(() => Send(source, () => _element!.Pause())).ConfigureAwait(true);
     }
 
     /// <summary>
@@ -438,7 +438,7 @@ public sealed class FfmeMediaPlayer : IMediaPlayer, IReopenTarget
         // FFME Stop resets the position to the start; surface the position change to listeners.
         var source = _source;
         Run(
-            () => _order.Halt(() => Send(source, () => _element!.Stop())).ConfigureAwait(true),
+            () => _order.Command(() => Send(source, () => _element!.Stop())).ConfigureAwait(true),
             () => PositionChanged?.Invoke(this, EventArgs.Empty));
     }
 
