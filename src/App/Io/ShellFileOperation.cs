@@ -16,6 +16,9 @@ internal enum ShellDeleteAnswer
 
     /// <summary>It would delete the file for good, so the delete was refused.</summary>
     WouldDestroy,
+
+    /// <summary>It put the file into the Recycle Bin, and handed back the item there (T-293).</summary>
+    Recycled,
 }
 
 /// <summary>
@@ -141,7 +144,19 @@ internal static class ShellFileOperation
 
         public int PostCopyItem(uint flags, IShellItem item, IShellItem destination, string? name, int result, IShellItem? created) => 0;
 
-        public int PostDeleteItem(uint flags, IShellItem item, int result, IShellItem? created) => 0;
+        /// <summary>
+        /// The proof that the file is in the bin: the delete succeeded and the shell names the item it made there.
+        /// It gives no item for a file it destroyed.
+        /// </summary>
+        public int PostDeleteItem(uint flags, IShellItem item, int result, IShellItem? created)
+        {
+            if (result >= 0 && created is not null)
+            {
+                Answer = ShellDeleteAnswer.Recycled;
+            }
+
+            return 0;
+        }
 
         public int PreNewItem(uint flags, IShellItem destination, string? name) => 0;
 

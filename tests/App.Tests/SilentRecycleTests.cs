@@ -65,6 +65,27 @@ public sealed class SilentRecycleTests : IDisposable
         File.Exists(path).Should().BeFalse("it was not locked, so it should be gone from where it was");
     }
 
+    /// <summary>
+    /// T-293 — "binned" is the shell's own word: it handed back the item it made in the bin. A file that was already
+    /// gone is in the wanted state but was not put there, and the Split screen empties the bin on this answer alone.
+    /// </summary>
+    [Trait("serves-spec", "SPEC-010")]
+    [Fact]
+    public void ARecycleSaysItPutTheFileInTheBin_AndAMissingOrHeldFileDoesNot()
+    {
+        var path = Make("proof-of-bin.mp4");
+        new RecycleBinOriginalDisposer().DisposeAndConfirmBinned(path).Should().BeTrue("the shell recycled it");
+        File.Exists(path).Should().BeFalse();
+
+        ShellRecycleBin.TryRecycle(path, out var binnedAgain).Should().BeTrue("gone is the wanted state");
+        binnedAgain.Should().BeFalse("but this call put nothing in the bin");
+
+        var held = Make("held-proof.mp4");
+        using var hold = new FileStream(held, FileMode.Open, FileAccess.Read, FileShare.None);
+        ShellRecycleBin.TryRecycle(held, out var binnedHeld, attempts: 1, delayMs: 0).Should().BeFalse();
+        binnedHeld.Should().BeFalse();
+    }
+
     [Trait("serves-spec", "SPEC-011")]
     [Fact]
     public void RecyclingIsNotPermanentDeletion()

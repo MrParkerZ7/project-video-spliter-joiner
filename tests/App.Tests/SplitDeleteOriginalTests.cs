@@ -59,6 +59,13 @@ public sealed class SplitDeleteOriginalTests : IDisposable
         /// <summary>T-261: called first inside <see cref="DisposeOriginalBackup"/>, so a test can read what the screen had released by the time the disposer was asked.</summary>
         public Action<string>? OnAsked { get; init; }
 
+        /// <summary>T-293: binned when the file it was given is gone, as the shell would say for a real recycle.</summary>
+        public bool DisposeAndConfirmBinned(string path)
+        {
+            DisposeOriginalBackup(path);
+            return !File.Exists(path);
+        }
+
         public void DisposeOriginalBackup(string backupPath)
         {
             OnAsked?.Invoke(backupPath);
@@ -128,7 +135,7 @@ public sealed class SplitDeleteOriginalTests : IDisposable
 
         disposer.Asked.Should().ContainSingle().Which.Should().Be(source);
         File.Exists(source).Should().BeFalse("the source went to the Recycle Bin");
-        vm.StatusText.Should().Contain("Recycle Bin");
+        vm.StatusText.Should().Be("Sent source.mp4 to the Recycle Bin.");
     }
 
     [Trait("serves-spec", "SPEC-010")]

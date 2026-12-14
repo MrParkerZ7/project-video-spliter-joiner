@@ -47,8 +47,16 @@ internal static class ShellRecycleBin
     /// turn a responsive app into a hung one, and a file held for a full second is held by something that
     /// is not about to let go.</para>
     /// </summary>
-    public static bool TryRecycle(string path, int attempts = 3, int delayMs = 120)
+    public static bool TryRecycle(string path, int attempts = 3, int delayMs = 120) =>
+        TryRecycle(path, out _, attempts, delayMs);
+
+    /// <summary>
+    /// <see cref="TryRecycle(string, int, int)"/>, saying whether this call put the file into the bin (T-293). The
+    /// two differ for a file that is gone some other way: already missing, or moved away while the delete ran.
+    /// </summary>
+    public static bool TryRecycle(string path, out bool binned, int attempts = 3, int delayMs = 120)
     {
+        binned = false;
         if (string.IsNullOrWhiteSpace(path))
         {
             return false;
@@ -68,6 +76,7 @@ internal static class ShellRecycleBin
             }
 
             var answer = RecycleOnce(path);
+            binned = answer == ShellDeleteAnswer.Recycled;
             if (!File.Exists(path))
             {
                 return true;

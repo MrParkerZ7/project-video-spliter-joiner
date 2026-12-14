@@ -52,7 +52,10 @@ internal sealed class SnapPlayer : IMediaPlayer
 
     public void Seek(TimeSpan t) => Position = t;
 
-    public void Unload() { Duration = null; IsPlaying = false; Position = TimeSpan.Zero; }
+    /// <summary>What happens on disk while the player lets go of the file (T-293).</summary>
+    public Action? OnUnload { get; set; }
+
+    public void Unload() { Duration = null; IsPlaying = false; Position = TimeSpan.Zero; OnUnload?.Invoke(); }
 
     public void StepFrame(int direction) { }
 

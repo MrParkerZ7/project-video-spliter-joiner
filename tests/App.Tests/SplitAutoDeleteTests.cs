@@ -5,6 +5,7 @@ using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using FluentAssertions;
+using VideoSplitJoiner.App.Io;
 using VideoSplitJoiner.App.ViewModels;
 using VideoSplitJoiner.Core.Ffmpeg;
 using VideoSplitJoiner.Core.Io;
@@ -51,9 +52,33 @@ public sealed class SplitAutoDeleteTests : IDisposable
     {
         public List<string> Asked { get; } = new();
 
+        /// <summary>Where the file goes instead of the bin, when someone else moves it during the delete.</summary>
+        public string? MovedAwayTo { get; init; }
+
+        /// <summary>The proof the screen asks for (T-293): a file that left some other way was not binned.</summary>
+        public bool DisposeAndConfirmBinned(string path)
+        {
+            DisposeOriginalBackup(path);
+            return MovedAwayTo is null && !File.Exists(path);
+        }
+
+        /// <summary>Asked, and the file stays: a lock, or a drive whose bin cannot take it.</summary>
+        public bool KeepsFiles { get; init; }
+
         public void DisposeOriginalBackup(string backupPath)
         {
             Asked.Add(backupPath);
+            if (KeepsFiles)
+            {
+                return;
+            }
+
+            if (MovedAwayTo is not null)
+            {
+                File.Move(backupPath, MovedAwayTo);
+                return;
+            }
+
             try { File.Delete(backupPath); } catch { /* mirrors the best-effort contract */ }
         }
     }
@@ -61,28 +86,38 @@ public sealed class SplitAutoDeleteTests : IDisposable
     private sealed class ScriptedSplitEngine : ISplitEngine
     {
         private readonly IReadOnlyList<string> _outputs;
+        private readonly Action? _duringRun;
 
-        public ScriptedSplitEngine(IReadOnlyList<string> outputs) => _outputs = outputs;
+        public ScriptedSplitEngine(IReadOnlyList<string> outputs, Action? duringRun = null)
+        {
+            _outputs = outputs;
+            _duringRun = duringRun;
+        }
 
         public Task<SplitResult> SplitAsync(
             SplitRequest req, IProgress<double>? progress = null, CancellationToken ct = default,
             IProgress<OperationStatus>? status = null, IProgress<PartProgress>? partProgress = null)
-            => Task.FromResult(new SplitResult(
+        {
+            _duringRun?.Invoke();
+            return Task.FromResult(new SplitResult(
                 _outputs.Select(p => new SplitSegment(p, TimeSpan.Zero, TimeSpan.FromSeconds(1), TimeSpan.Zero, TimeSpan.Zero)).ToList(),
                 Array.Empty<string>()));
+        }
     }
 
     /// <summary>Build a VM ready to split, WITHOUT running it — so a test can arm flags first.</summary>
     private (SplitViewModel Vm, RecordingDisposer Disposer, FakeSettings Settings, string Source, string[] Parts)
-        Ready(int partCount = 2, string[]? parts = null)
+        Ready(
+            int partCount = 2, string[]? parts = null, Func<string[], ISplitEngine>? engine = null,
+            bool disposerKeepsFiles = false, string? disposerMovesTo = null, SnapPlayer? player = null)
     {
         var source = Make("source.mp4", 4 * 1024 * 1024);
         parts ??= Enumerable.Range(1, partCount).Select(i => Make($"part{i}.mp4")).ToArray();
 
-        var disposer = new RecordingDisposer();
+        var disposer = new RecordingDisposer { KeepsFiles = disposerKeepsFiles, MovedAwayTo = disposerMovesTo };
         var settings = new FakeSettings();
         var vm = new SplitViewModel(
-            new BulkFakeProbe(), new ScriptedSplitEngine(parts), player: null, settings,
+            new BulkFakeProbe(), engine?.Invoke(parts) ?? new ScriptedSplitEngine(parts), player, settings,
             originalDisposer: disposer);
 
         return (vm, disposer, settings, source, parts);
@@ -311,6 +346,117 @@ public sealed class SplitAutoDeleteTests : IDisposable
 
         File.Exists(source).Should().BeTrue("the delete was refused");
         emptied.Should().Be(0, "so there is nothing of ours in the bin to free, and other files would pay");
+    }
+
+    [Trait("serves-spec", "SPEC-010")]
+    [Fact]
+    public async Task ASourceThatVanishedBeforeTheDelete_LeavesTheBinAlone()
+    {
+        // T-293: moved away by the user, or a share or USB drive that dropped. The file is gone, so nothing was
+        // binned - and the bin holds only other programs' files.
+        var source = Path.Combine(_dir, "source.mp4");
+        var moved = Path.Combine(_dir, "moved-elsewhere.mp4");
+        var (vm, disposer, _, _, _) = Ready(engine: parts => new ScriptedSplitEngine(parts, () => File.Move(source, moved)));
+        var emptied = 0;
+        vm.EmptyRecycleBinAction = () => emptied++;
+        vm.ConfirmPermanentDeletion = () => true;
+        vm.AutoDeleteSource = true;
+        vm.AutoEmptyRecycleBin = true;
+
+        await RunSplit(vm, source, _dir);
+
+        File.Exists(moved).Should().BeTrue("precondition - the engine run moved the source away");
+        disposer.Asked.Should().BeEmpty("there was nothing left to bin");
+        emptied.Should().Be(0, "a file that is merely missing is not one this app put in the bin");
+    }
+
+    [Trait("serves-spec", "SPEC-010")]
+    [Fact]
+    public async Task ADeleteOfOurOwnThatFails_LeavesTheBinAlone()
+    {
+        // The disposer is asked and leaves the file: a lock, or a drive the bin cannot take.
+        var (vm, _, _, source, _) = Ready(disposerKeepsFiles: true);
+        var emptied = 0;
+        vm.EmptyRecycleBinAction = () => emptied++;
+        vm.ConfirmPermanentDeletion = () => true;
+        vm.AutoDeleteSource = true;
+        vm.AutoEmptyRecycleBin = true;
+
+        await RunSplit(vm, source, _dir);
+
+        File.Exists(source).Should().BeTrue("precondition - the disposer left it");
+        emptied.Should().Be(0);
+    }
+
+    [Trait("serves-spec", "SPEC-010")]
+    [Fact]
+    public async Task ASourceThatLeavesDuringTheDelete_IsNotCalledBinned_AndTheBinIsLeftAlone()
+    {
+        // T-293 (review): a drive pulled, or the program that held the file moving it, while the delete runs. The file
+        // is gone afterwards, yet nothing went into the bin.
+        var moved = Path.Combine(_dir, "moved-elsewhere.mp4");
+        var (vm, _, _, source, _) = Ready(disposerMovesTo: moved);
+        var emptied = 0;
+        vm.EmptyRecycleBinAction = () => emptied++;
+        vm.ConfirmPermanentDeletion = () => true;
+        vm.AutoDeleteSource = true;
+        vm.AutoEmptyRecycleBin = true;
+
+        await RunSplit(vm, source, _dir);
+
+        File.Exists(moved).Should().BeTrue("precondition - the delete found the file taken away");
+        emptied.Should().Be(0);
+        vm.StatusText.Should().Be("source.mp4 is no longer there — nothing was moved to the Recycle Bin.");
+    }
+
+    [Trait("serves-spec", "SPEC-010")]
+    [Fact]
+    public async Task ASourceThatLeavesWhileThePlayerLetsGo_IsNotAskedOfTheDisposer_AndTheBinIsLeftAlone()
+    {
+        var moved = Path.Combine(_dir, "moved-elsewhere.mp4");
+        var player = new SnapPlayer();
+        var (vm, disposer, _, source, _) = Ready(player: player);
+        var emptied = 0;
+        vm.EmptyRecycleBinAction = () => emptied++;
+        vm.ConfirmPermanentDeletion = () => true;
+        vm.AutoDeleteSource = true;
+        vm.AutoEmptyRecycleBin = true;
+        await vm.LoadAsync(source);
+        vm.AddCutAtCommand.Execute(TimeSpan.FromSeconds(10));
+        vm.OutputDir = _dir;
+        player.OnUnload = () => File.Move(source, moved);   // armed after the load, which unloads too
+
+        await vm.RunSplitAsync();
+
+        File.Exists(moved).Should().BeTrue("precondition - the source left while the player let go");
+        disposer.Asked.Should().BeEmpty();
+        emptied.Should().Be(0);
+    }
+
+    // T-293 - the two conditions that make "binned" mean binned, with no real delete in either.
+    [Trait("serves-spec", "SPEC-010")]
+    [Fact]
+    public void TheRecycleBinDisposer_DoesNotCallAMissingFileBinned() =>
+        new RecycleBinOriginalDisposer().DisposeAndConfirmBinned(Path.Combine(_dir, "never-there.mp4"))
+            .Should().BeFalse("gone is not the same as binned");
+
+    private sealed class BinItem : ShellFileOperation.IShellItem
+    {
+    }
+
+    [Trait("serves-spec", "SPEC-010")]
+    [Fact]
+    public void TheShellGate_SaysRecycledOnlyForASuccessThatNamesTheBinItem()
+    {
+        var gate = new ShellFileOperation.RecycleOnlyGate(askOnly: false);
+        gate.PreDeleteItem(0x80, null!);
+
+        gate.PostDeleteItem(0, null!, 0, null);
+        gate.Answer.Should().Be(ShellDeleteAnswer.WouldRecycle, "no bin item: the file was destroyed or never moved");
+        gate.PostDeleteItem(0, null!, -1, new BinItem());
+        gate.Answer.Should().Be(ShellDeleteAnswer.WouldRecycle, "the delete failed");
+        gate.PostDeleteItem(0, null!, 0, new BinItem());
+        gate.Answer.Should().Be(ShellDeleteAnswer.Recycled);
     }
 
     [Trait("serves-spec", "SPEC-010")]

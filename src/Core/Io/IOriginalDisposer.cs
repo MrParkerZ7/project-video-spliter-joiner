@@ -24,6 +24,18 @@ public interface IOriginalDisposer
     /// then taken to be in use. Asking changes nothing.
     /// </summary>
     string? WhyItStays(string path) => null;
+
+    /// <summary>
+    /// <see cref="DisposeOriginalBackup"/>, saying whether THIS call put the file into the Recycle Bin (T-293): the
+    /// proof a caller needs before it empties the bin, which is not this app's own. A file that is merely gone may
+    /// have been moved away by someone else, so the default, which has no proof, answers false: only a disposer
+    /// that can show the file went into the bin says true.
+    /// </summary>
+    bool DisposeAndConfirmBinned(string path)
+    {
+        DisposeOriginalBackup(path);
+        return false;
+    }
 }
 
 /// <summary>

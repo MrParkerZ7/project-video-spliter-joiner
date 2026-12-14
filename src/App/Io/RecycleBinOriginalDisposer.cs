@@ -26,19 +26,23 @@ namespace VideoSplitJoiner.App.Io;
 /// </summary>
 public sealed class RecycleBinOriginalDisposer : IOriginalDisposer
 {
-    public void DisposeOriginalBackup(string backupPath)
+    public void DisposeOriginalBackup(string backupPath) => _ = DisposeAndConfirmBinned(backupPath);
+
+    public bool DisposeAndConfirmBinned(string path)
     {
         try
         {
             // Best-effort by contract: the user's trimmed output is already safely in place, so a failure
             // to bin the backup must never fail the run — it only leaves a recoverable file. The caller
             // re-checks existence and reports the file as still in use.
-            ShellRecycleBin.TryRecycle(backupPath);
+            ShellRecycleBin.TryRecycle(path, out var binned);
+            return binned;
         }
         catch (Exception)
         {
             // TryRecycle already swallows its own failures; this is belt-and-braces so a future change
             // to it can never turn a stray backup into a failed run.
+            return false;
         }
     }
 

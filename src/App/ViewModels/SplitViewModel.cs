@@ -347,17 +347,21 @@ public sealed class SplitViewModel : ObservableObject
     /// <summary>
     /// T-162 — send the source to the Recycle Bin, never a permanent delete.
     /// </summary>
-    public void DeleteOriginal()
+    /// <returns>
+    /// True when this call put the source into the Recycle Bin (T-293). False when nothing was binned: the call
+    /// did not run, the file was left on disk, or it was already gone before the delete.
+    /// </returns>
+    public bool DeleteOriginal()
     {
         var source = DeletableSource();
         if (source is null || _originalDisposer is null)
         {
-            return;
+            return false;
         }
 
         if (!ConfirmDeleteOriginal(System.IO.Path.GetFileName(source), _inputSizeBytes))
         {
-            return;
+            return false;
         }
 
         // T-145's lesson, on this screen: the preview player holds the source open, so without releasing
@@ -371,12 +375,13 @@ public sealed class SplitViewModel : ObservableObject
         {
             StatusText = "Nothing was deleted — the parts are no longer all on disk.";
             RaiseDeleteOriginalState();
-            return;
+            return false;
         }
 
+        var binned = false;
         try
         {
-            _originalDisposer.DisposeOriginalBackup(source);
+            binned = _originalDisposer.DisposeAndConfirmBinned(source);
         }
         catch
         {
@@ -384,13 +389,14 @@ public sealed class SplitViewModel : ObservableObject
         }
 
         var name = System.IO.Path.GetFileName(source);
+        var gone = !FileFacts.Exists(source);
 
-        if (FileFacts.Exists(source) && WhyTheBinCannotTake(source) is { } why)
+        if (!gone && WhyTheBinCannotTake(source) is { } why)
         {
             // T-292: not "in use" - the bin cannot take this file at all, so it was left alone.
             StatusText = $"{name} was not moved to the Recycle Bin and is still on disk: {why}.";
         }
-        else if (FileFacts.Exists(source))
+        else if (!gone)
         {
             // T-155's lesson: name who is holding it. If the holder is ours that is a bug with an
             // address; if it is a scanner or the shell's thumbnail cache, no self-release would ever
@@ -400,12 +406,17 @@ public sealed class SplitViewModel : ObservableObject
                 ? $"Could not remove {name} — it is still in use."
                 : $"Could not remove {name} — still in use: {string.Join(", ", holders)}.";
         }
-        else
+        else if (binned)
         {
             StatusText = $"Sent {name} to the Recycle Bin.";
         }
+        else
+        {
+            StatusText = $"{name} is no longer there — nothing was moved to the Recycle Bin.";
+        }
 
         RaiseDeleteOriginalState();
+        return binned;
     }
 
     /// <summary>
@@ -573,19 +584,21 @@ public sealed class SplitViewModel : ObservableObject
         }
 
         var previousConfirm = ConfirmDeleteOriginal;
+        bool binned;
         try
         {
             ConfirmDeleteOriginal = (_, _) => true;   // consent was given by ticking the box
-            DeleteOriginal();
+            binned = DeleteOriginal();
         }
         finally
         {
             ConfirmDeleteOriginal = previousConfirm;
         }
 
-        // Only empty the bin if the source actually went into it. Emptying after a refused delete would
-        // destroy unrelated files for no gain.
-        if (AutoEmptyRecycleBin && InputPath is { } src && !FileFacts.Exists(src))
+        // Only empty the bin if the source actually went into it (T-293). A file that is merely missing - moved
+        // by the user, or on a share or USB drive that dropped - was never binned, and emptying then would only
+        // destroy unrelated files.
+        if (binned && AutoEmptyRecycleBin)
         {
             EmptyRecycleBinAction();
         }

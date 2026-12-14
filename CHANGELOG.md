@@ -21,6 +21,10 @@ goal; `0.1.0` is the first end-to-end, shippable cut.
   starting from 0:00 each time. A video with no intro-end still opens at the start.
 
 ### Fixed
+- **Split no longer empties the Recycle Bin when it did not put your source there.** With both delete boxes ticked, a source
+  that was moved, or on a drive or share that dropped, while the split ran made the app empty the whole bin although
+  nothing of yours had gone into it. The bin is now emptied only when Windows confirms the source went into it. A
+  source that leaves while it is being deleted is reported as no longer there instead of "Sent … to the Recycle Bin".
 - **Times on a `.ts` video now count from the start of the video.** The preview opened at 00:01.4 and showed a length
   shorter or longer than its timeline; a click on the timeline could cut a second early, the part list named the wrong
   times, and a cut placed in the last 1.4 s was silently dropped. The preview, markers, parts and profiles now all start
