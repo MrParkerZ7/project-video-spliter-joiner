@@ -285,6 +285,11 @@ public sealed class BulkCutViewModel : ObservableObject
     private BulkItemViewModel? _selectedItem;
     private CutProfile? _selectedProfile;
 
+    // T-313: the Edit popup's pinned profile and the offsets it opened with (what Revert restores).
+    private CutProfile? _editedProfile;
+    private TimeSpan _editOpenedIntro;
+    private TimeSpan? _editOpenedOutro;
+
     // T-129: the LAST failure this VM reported for an explicit thumbnail upload, remembered only so a
     // later successful upload retracts ITS OWN message and never a batch failure sharing the surface.
     private UserFacingError? _thumbnailUploadError;
@@ -385,6 +390,14 @@ public sealed class BulkCutViewModel : ObservableObject
         ImportProfilesCommand = new RelayCommand(_ => ImportProfiles());
         SnapshotProfileThumbnailCommand = new RelayCommand(
             _ => _ = SnapshotProfileThumbnailAsync(), _ => CanSnapshotProfileThumbnail);
+
+        // T-313: the Edit popup (move a saved profile's intro / outro by a few seconds).
+        EditProfileCommand = new RelayCommand(_ => BeginProfileEdit(), _ => CanBeginProfileEdit);
+        EndProfileEditCommand = new RelayCommand(_ => EndProfileEdit(), _ => IsEditingProfile);
+        NudgeIntroCommand = new RelayCommand(p => NudgeIntro(p), p => CanNudgeIntro(p));
+        NudgeOutroCommand = new RelayCommand(p => NudgeOutro(p), p => CanNudgeOutro(p));
+        RevertProfileEditCommand = new RelayCommand(_ => RevertProfileEdit(), _ => CanRevertProfileEdit);
+
         RefreshProfiles(); // project the persisted CutProfiles into the observable list on construct
 
         // T-101: the two "set at playhead" gestures enable only with a selected row AND a ready
@@ -472,6 +485,16 @@ public sealed class BulkCutViewModel : ObservableObject
         {
             if (SetProperty(ref _selectedProfile, value))
             {
+                // T-313 (D2): a selection that becomes ANOTHER profile ends the edit (another chip was clicked, a new
+                // profile was saved, a picture landed for another profile). A null never does: the bar's two-way
+                // binding pushes one in the middle of every re-projection, which the popup's own saves cause.
+                if (_editedProfile is { } edited
+                    && value is not null
+                    && !string.Equals(value.Name, edited.Name, StringComparison.OrdinalIgnoreCase))
+                {
+                    EndProfileEdit();
+                }
+
                 RaiseProfileCommandStates();
             }
         }
@@ -492,6 +515,38 @@ public sealed class BulkCutViewModel : ObservableObject
     public string? SnapshotUnavailableReason =>
         _selectedProfile is null ? "Pick a cut profile first"
         : _selectedItem is null || !Player.IsReady ? "Play a video in the preview first"
+        : null;
+
+    // ---- Edit a saved profile (T-313) ---------------------------------------------------------
+
+    /// <summary>
+    /// T-313 (D2) — the persisted profile the Edit popup is moving, or null when no edit is open. Captured when the
+    /// edit begins and re-pointed at the persisted profile of the same name (case-insensitive) after every
+    /// re-projection of the bar, so the popup's readouts follow each save; the edit ends when there is none.
+    /// </summary>
+    public CutProfile? EditedProfile
+    {
+        get => _editedProfile;
+        private set
+        {
+            if (SetProperty(ref _editedProfile, value))
+            {
+                OnPropertyChanged(nameof(IsEditingProfile));
+                RaiseProfileEditCommandStates();
+            }
+        }
+    }
+
+    /// <summary>True while the Edit popup is open (<see cref="EditedProfile"/> is set); its <c>IsOpen</c> binds to this, one way.</summary>
+    public bool IsEditingProfile => _editedProfile is not null;
+
+    /// <summary>
+    /// T-313 (D1) — why the Edit button is unavailable, or null when it is available: with no profile saved, or none
+    /// picked. The button is shown disabled with this as its tooltip, never hidden (SPEC-011 I110).
+    /// </summary>
+    public string? EditProfileUnavailableReason =>
+        Profiles.Count == 0 ? "Save a cut profile first"
+        : _selectedProfile is null ? "Pick a cut profile first"
         : null;
 
     /// <summary>Save-current-as is enabled only with a selected source row to capture the cut from.</summary>
@@ -1374,7 +1429,8 @@ public sealed class BulkCutViewModel : ObservableObject
     ///
     /// <para>The getter reads the setting, so constructing a view-model writes nothing and a key that is absent
     /// stays absent until the user folds. Only the user's toggle sets this: no profile, selection, run or apply
-    /// state touches it. View state only, so it touches no command gate and a fold mid-run is harmless.</para>
+    /// state touches it. View state only, so it touches no command gate and a fold mid-run is harmless. One thing
+    /// follows the fold: going to false ends an open Edit popup (T-313, D2), whose anchor is in the body that folds.</para>
     /// </summary>
     public bool ProfilesExpanded
     {
@@ -1387,6 +1443,15 @@ public sealed class BulkCutViewModel : ObservableObject
             }
 
             _settings.BulkProfilesExpanded = value;
+
+            // T-313 (D2): folding the card ends the Edit popup. After the fold is written, so the view that hears the
+            // edit end already reads the card as folded and returns focus to the caption toggle, not to the Edit
+            // button that is about to collapse. The fold itself stays view state: it gates no command.
+            if (!value)
+            {
+                EndProfileEdit();
+            }
+
             OnPropertyChanged();
         }
     }
@@ -1580,6 +1645,21 @@ public sealed class BulkCutViewModel : ObservableObject
 
     /// <summary>T-135 — capture the frame on screen as the selected profile's thumbnail.</summary>
     public RelayCommand SnapshotProfileThumbnailCommand { get; }
+
+    /// <summary>T-313 — open the Edit popup on the selected profile (snapshots its intro and outro for Revert).</summary>
+    public RelayCommand EditProfileCommand { get; }
+
+    /// <summary>T-313 — Done / Escape: end the edit. Every move was already saved, so this writes nothing.</summary>
+    public RelayCommand EndProfileEditCommand { get; }
+
+    /// <summary>T-313 — move the edited profile's intro by the parameter's signed whole seconds (±1, ±5, ±10).</summary>
+    public RelayCommand NudgeIntroCommand { get; }
+
+    /// <summary>T-313 — move the edited profile's outro by the parameter's signed whole seconds (±1, ±5, ±10).</summary>
+    public RelayCommand NudgeOutroCommand { get; }
+
+    /// <summary>T-313 (D7) — put back the intro and the outro the popup opened with, keeping the name and the picture as they are now.</summary>
+    public RelayCommand RevertProfileEditCommand { get; }
 
     // ---- Add / remove / clear ---------------------------------------------------------------
 
@@ -2886,6 +2966,150 @@ public sealed class BulkCutViewModel : ObservableObject
         SelectedProfile = Profiles.FirstOrDefault();
     }
 
+    // ---- T-313: edit a saved profile's intro and outro ---------------------------------------------
+
+    /// <summary>The seconds a nudge button may carry: the six amounts of the Edit popup, and nothing else.</summary>
+    private static readonly double[] NudgeAmounts = { -10, -5, -1, 1, 5, 10 };
+
+    /// <summary>
+    /// The amount a nudge parameter carries, or null for no amount. The shared parser also reads NaN, infinity and
+    /// fractions, so only a parsed value that is one of the six button amounts counts (a parameter that is not one
+    /// is no amount, and the nudge does nothing).
+    /// </summary>
+    private static double? NudgeAmount(object? parameter)
+    {
+        var seconds = SecondsParameter.Parse(parameter);
+        return Array.IndexOf(NudgeAmounts, seconds) >= 0 ? seconds : null;
+    }
+
+    private bool CanBeginProfileEdit => _selectedProfile is not null && _editedProfile is null;
+
+    /// <summary>
+    /// Open the Edit popup on the selected profile: capture the persisted profile as <see cref="EditedProfile"/> and
+    /// snapshot its intro and outro, which <see cref="RevertProfileEditCommand"/> puts back. Nothing is written.
+    /// No-op with nothing selected, or while an edit is already open (a second click would reset the snapshot).
+    /// </summary>
+    private void BeginProfileEdit()
+    {
+        if (!CanBeginProfileEdit || FindPersistedProfile(_selectedProfile!.Name) is not { } persisted)
+        {
+            return;
+        }
+
+        _editOpenedIntro = persisted.IntroFromStart;
+        _editOpenedOutro = persisted.OutroFromEnd;
+        EditedProfile = persisted;
+    }
+
+    /// <summary>End the edit (Done, Escape, another chip, a delete, a new profile, the fold). Writes nothing.</summary>
+    private void EndProfileEdit() => EditedProfile = null;
+
+    private bool CanNudgeIntro(object? parameter) =>
+        _editedProfile is { } edited
+        && NudgeAmount(parameter) is { } seconds
+        && (seconds > 0 || edited.IntroFromStart > TimeSpan.Zero); // D4: a minus is disabled at 0
+
+    private bool CanNudgeOutro(object? parameter) =>
+        _editedProfile is { } edited
+        && NudgeAmount(parameter) is { } seconds
+        && (seconds > 0 || edited.OutroFromEnd is not null); // D5: no outro, no minus
+
+    /// <summary>D4 — the intro plus the amount, floored at 0 ("keeps from the start"). No-op when the nudge cannot execute.</summary>
+    private void NudgeIntro(object? parameter)
+    {
+        if (!CanNudgeIntro(parameter))
+        {
+            return;
+        }
+
+        var amount = TimeSpan.FromSeconds(NudgeAmount(parameter)!.Value);
+        CommitEditedOffsets(current =>
+        {
+            var intro = SaturatingAdd(current.IntroFromStart, amount);
+            return (intro < TimeSpan.Zero ? TimeSpan.Zero : intro, current.OutroFromEnd);
+        });
+    }
+
+    /// <summary>
+    /// D5 — with an outro, the outro plus the amount, where a result of 0 or less removes it (<c>null</c>, the
+    /// profile's own no-trim shape); with none, a plus creates one of that many seconds. No-op when the nudge cannot execute.
+    /// </summary>
+    private void NudgeOutro(object? parameter)
+    {
+        if (!CanNudgeOutro(parameter))
+        {
+            return;
+        }
+
+        var amount = TimeSpan.FromSeconds(NudgeAmount(parameter)!.Value);
+        CommitEditedOffsets(current =>
+        {
+            TimeSpan? outro = current.OutroFromEnd is { } existing ? SaturatingAdd(existing, amount) : amount;
+            return (current.IntroFromStart, outro > TimeSpan.Zero ? outro : null);
+        });
+    }
+
+    /// <summary>
+    /// <paramref name="value"/> plus <paramref name="amount"/>, held at the ends of the range instead of throwing: the model
+    /// has no upper bound (a restored profile can hold <see cref="TimeSpan.MaxValue"/>, SPEC-007 I12), so a plus on it must
+    /// not end in the crash dialog. An apply clamps whatever is saved to the file (I20, I21).
+    /// </summary>
+    private static TimeSpan SaturatingAdd(TimeSpan value, TimeSpan amount)
+    {
+        if (amount > TimeSpan.Zero && value > TimeSpan.MaxValue - amount)
+        {
+            return TimeSpan.MaxValue;
+        }
+
+        if (amount < TimeSpan.Zero && value < TimeSpan.MinValue - amount)
+        {
+            return TimeSpan.MinValue;
+        }
+
+        return value + amount;
+    }
+
+    private bool CanRevertProfileEdit =>
+        _editedProfile is { } edited
+        && (edited.IntroFromStart != _editOpenedIntro || edited.OutroFromEnd != _editOpenedOutro);
+
+    /// <summary>D7 — put back the offsets the popup opened with; the name and the picture stay as they are now.</summary>
+    private void RevertProfileEdit()
+    {
+        if (!CanRevertProfileEdit)
+        {
+            return;
+        }
+
+        var intro = _editOpenedIntro;
+        var outro = _editOpenedOutro;
+        CommitEditedOffsets(_ => (intro, outro));
+    }
+
+    /// <summary>
+    /// D3 — a move commits at once. Builds the new profile from the CURRENT persisted one (its name and picture as they
+    /// are now, only the offsets moved), through the constructor so its validation runs, saves it in place (upsert,
+    /// I9), bumps the profile's picture generation so a re-take in flight is discarded (D9), re-projects the bar
+    /// (which re-points <see cref="EditedProfile"/>) and selects the profile again, as every profile mutation does:
+    /// without that the refresh leaves the bar on null and Apply goes dead after one click.
+    /// </summary>
+    private void CommitEditedOffsets(Func<CutProfile, (TimeSpan Intro, TimeSpan? Outro)> move)
+    {
+        if (_editedProfile is not { } edited || FindPersistedProfile(edited.Name) is not { } current)
+        {
+            return;
+        }
+
+        var (intro, outro) = move(current);
+        _settings.SaveProfile(new CutProfile(current.Name, intro, outro, current.ThumbnailPath));
+        BumpPictureGeneration(current.Name);
+        RefreshProfiles();
+        if (_editedProfile is { } stillEditing)
+        {
+            SelectedProfile = FindBarProfile(stillEditing.Name);
+        }
+    }
+
     // ---- T-181: re-take a small picture on apply ----------------------------------------------------
 
     /// <summary>
@@ -3066,9 +3290,25 @@ public sealed class BulkCutViewModel : ObservableObject
             Profiles.Add(profile);
         }
 
+        // T-313 (D2): the edit follows its profile by name across the re-projection, and ends when there is none (a delete).
+        if (_editedProfile is { } edited)
+        {
+            EditedProfile = FindBarProfile(edited.Name);
+        }
+
         OnPropertyChanged(nameof(HasProfiles));
         OnPropertyChanged(nameof(ProfilesSummary));
         RaiseProfileCommandStates();
+    }
+
+    /// <summary>T-313 — every command of the Edit popup tells its bound button to ask again.</summary>
+    private void RaiseProfileEditCommandStates()
+    {
+        EditProfileCommand.RaiseCanExecuteChanged();
+        EndProfileEditCommand.RaiseCanExecuteChanged();
+        NudgeIntroCommand.RaiseCanExecuteChanged();
+        NudgeOutroCommand.RaiseCanExecuteChanged();
+        RevertProfileEditCommand.RaiseCanExecuteChanged();
     }
 
     private void RaiseProfileCommandStates()
@@ -3093,6 +3333,10 @@ public sealed class BulkCutViewModel : ObservableObject
         OnPropertyChanged(nameof(CanSnapshotProfileThumbnail));
         OnPropertyChanged(nameof(SnapshotUnavailableReason));
         SnapshotProfileThumbnailCommand.RaiseCanExecuteChanged();
+
+        // T-313: the Edit gate depends on the selection, and its reason on both the list and the selection.
+        OnPropertyChanged(nameof(EditProfileUnavailableReason));
+        RaiseProfileEditCommandStates();
     }
 
     // ---- Run batch (§4 — DELEGATES to T-095) ------------------------------------------------

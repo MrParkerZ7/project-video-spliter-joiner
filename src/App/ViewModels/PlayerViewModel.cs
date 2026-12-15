@@ -139,7 +139,7 @@ public sealed class PlayerViewModel : ObservableObject
 
         // Relative jog: the command parameter is a number of SECONDS (a double, or a string XAML
         // supplies as CommandParameter="10" / "-5"). All jog/step/jump commands are gated on IsReady.
-        SkipCommand = new RelayCommand(p => SkipBy(TimeSpan.FromSeconds(ParseSeconds(p))), _ => IsReady);
+        SkipCommand = new RelayCommand(p => SkipBy(TimeSpan.FromSeconds(SecondsParameter.Parse(p))), _ => IsReady);
         JumpToStartCommand = new RelayCommand(_ => Scrub(TimeSpan.Zero), _ => IsReady);
         JumpToEndCommand = new RelayCommand(_ => JumpToEnd(), _ => IsReady);
         StepForwardCommand = new RelayCommand(_ => StepFrame(+1), _ => IsReady);
@@ -841,18 +841,6 @@ public sealed class PlayerViewModel : ObservableObject
 
         return t > hi ? hi : t;
     }
-
-    /// <summary>
-    /// Parse a <see cref="SkipCommand"/> parameter (a <see cref="double"/>, an <see cref="int"/>,
-    /// or a string such as <c>"10"</c> / <c>"-5"</c>) into a seconds value. Unparseable = 0 (no-op).
-    /// </summary>
-    private static double ParseSeconds(object? parameter) => parameter switch
-    {
-        double d => d,
-        int i => i,
-        string s when double.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture, out var v) => v,
-        _ => 0d,
-    };
 
     /// <summary>A monotonic millisecond clock backed by a process-lifetime <see cref="Stopwatch"/>.</summary>
     private static Func<long> DefaultClock()

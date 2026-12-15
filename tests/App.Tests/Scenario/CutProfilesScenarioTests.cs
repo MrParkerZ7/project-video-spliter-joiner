@@ -9,6 +9,7 @@ using FluentAssertions;
 using VideoSplitJoiner.App.Io;
 using VideoSplitJoiner.App.Settings;
 using VideoSplitJoiner.App.ViewModels;
+using VideoSplitJoiner.App.Views;
 using VideoSplitJoiner.Core.Profiles;
 using Xunit;
 
@@ -617,5 +618,440 @@ public sealed class CutProfilesScenarioTests : IDisposable
         stored.Should().NotBeNullOrEmpty();
         File.ReadAllBytes(stored!).Should().Equal(bytes, "the original is stored byte for byte, not only under the same extension");
         vm.Operation.Error.Should().BeNull("a best-effort step that fails is not a failure the user is told about");
+    }
+    // ---- SPEC-007 I119-I128 (T-313): moving a saved profile's intro and outro from the Edit popup -----------------
+
+    /// <summary>A real settings file holding <paramref name="profiles"/>, and a view model over it with its Edit popup begun on <paramref name="edit"/>.</summary>
+    private (AppSettings Settings, BulkCutViewModel Vm, string Path) EditScenario(string edit, params CutProfile[] profiles)
+    {
+        var path = SettingsFile();
+        var settings = new AppSettings(path);
+        foreach (var profile in profiles)
+        {
+            settings.SaveProfile(profile);
+        }
+
+        var vm = NewVm(settings);
+        vm.SelectedProfile = vm.Profiles.Single(p => p.Name == edit);
+        vm.EditProfileCommand.Execute(null);
+        vm.IsEditingProfile.Should().BeTrue("precondition: the edit began");
+        return (settings, vm, path);
+    }
+
+    private static CutProfile Saved(string path, string name) =>
+        new AppSettings(path).CutProfiles.Single(p => p.Name == name);
+
+    /// <summary>Removes the settings file so that any write brings it back: its absence afterwards proves nothing was written.</summary>
+    private static void NothingMayBeWritten(string path)
+    {
+        File.Exists(path).Should().BeTrue("precondition: an earlier save wrote the file, so its absence below can only mean no rewrite happened");
+        File.Delete(path);
+    }
+
+    [Fact]
+    [Trait("case", "SC-cut-profiles-R119-S1")]
+    [Trait("serves-spec", "SPEC-007")]
+    public void SC_cut_profiles_R119_S1_TheEditStaysOnItsProfile_AcrossItsOwnSaves_AndANullSelection()
+    {
+        var (_, vm, path) = EditScenario("Series", new CutProfile("First", Sec(1), null), new CutProfile("Series", Sec(32), Sec(20)));
+
+        vm.NudgeIntroCommand.Execute("5");
+        vm.SelectedProfile = null; // what the bar's two-way binding pushes while it is re-projected
+        vm.NudgeIntroCommand.Execute("5");
+
+        vm.IsEditingProfile.Should().BeTrue();
+        vm.SelectedProfile!.Name.Should().Be("Series", "a move re-selects the profile it saved");
+        Saved(path, "Series").IntroFromStart.Should().Be(Sec(42));
+        new AppSettings(path).CutProfiles.Select(p => p.Name).Should().Equal("First", "Series");
+    }
+
+    [Fact]
+    [Trait("case", "SC-cut-profiles-R119-F1")]
+    [Trait("serves-spec", "SPEC-007")]
+    public void SC_cut_profiles_R119_F1_OpeningAndClosingTheEdit_WritesNothing_AndEditWithNothingSelectedBeginsNothing()
+    {
+        var (_, vm, path) = EditScenario("Series", new CutProfile("Series", Sec(32), Sec(20)));
+        NothingMayBeWritten(path);
+
+        vm.EndProfileEditCommand.Execute(null);
+        vm.SelectedProfile = null;
+        vm.EditProfileCommand.Execute(null);
+
+        File.Exists(path).Should().BeFalse("opening and closing the popup is not a write");
+        vm.IsEditingProfile.Should().BeFalse("with nothing selected the Edit command begins nothing");
+    }
+
+    [Fact]
+    [Trait("case", "SC-cut-profiles-R119-B1")]
+    [Trait("serves-spec", "SPEC-007")]
+    public void SC_cut_profiles_R119_B1_AnotherChip_AndADelete_EndTheEdit()
+    {
+        var (_, vm, _) = EditScenario("Series", new CutProfile("Series", Sec(32), Sec(20)), new CutProfile("Other", Sec(5), null));
+
+        vm.SelectedProfile = vm.Profiles.Single(p => p.Name == "Other");
+        vm.IsEditingProfile.Should().BeFalse("another chip was clicked");
+
+        vm.SelectedProfile = vm.Profiles.Single(p => p.Name == "Series");
+        vm.EditProfileCommand.Execute(null);
+        vm.DeleteSelectedProfile();
+        vm.IsEditingProfile.Should().BeFalse("the profile is gone");
+    }
+
+    [Fact]
+    [Trait("case", "SC-cut-profiles-R120-S1")]
+    [Trait("serves-spec", "SPEC-007")]
+    public void SC_cut_profiles_R120_S1_AMoveIsOnDiskAtOnce_InTheSameListPosition_WithTheNameAndThePictureKept()
+    {
+        var (_, vm, path) = EditScenario(
+            "Series",
+            new CutProfile("First", Sec(1), null),
+            new CutProfile("Series", Sec(32), Sec(20), @"C:\pics\series.png"),
+            new CutProfile("Last", Sec(2), null));
+
+        vm.NudgeOutroCommand.Execute("-10");
+
+        var reloaded = new AppSettings(path).CutProfiles;
+        reloaded.Select(p => p.Name).Should().Equal("First", "Series", "Last");
+        reloaded[1].Should().Be(new CutProfile("Series", Sec(32), Sec(10), @"C:\pics\series.png"), "only the outro moved");
+    }
+
+    [Fact]
+    [Trait("case", "SC-cut-profiles-R120-F1")]
+    [Trait("serves-spec", "SPEC-007")]
+    public void SC_cut_profiles_R120_F1_ARefusedAmount_WritesNothing_NotEvenAnIdenticalResave()
+    {
+        var (_, vm, path) = EditScenario("Series", new CutProfile("Series", Sec(32), Sec(20)));
+        NothingMayBeWritten(path);
+
+        foreach (var refused in new[] { "2", "0.5", "NaN", "1e400", "-20", "abc", "" })
+        {
+            vm.NudgeIntroCommand.Execute(refused);
+            vm.NudgeOutroCommand.Execute(refused);
+        }
+
+        File.Exists(path).Should().BeFalse("an amount that is none of the six buttons is no amount");
+        vm.EditedProfile.Should().Be(new CutProfile("Series", Sec(32), Sec(20)));
+    }
+
+    [Fact]
+    [Trait("case", "SC-cut-profiles-R121-S1")]
+    [Trait("serves-spec", "SPEC-007")]
+    public void SC_cut_profiles_R121_S1_TheIntroMovesBySeconds_AndNeverBelowZero()
+    {
+        var (_, vm, path) = EditScenario("Series", new CutProfile("Series", Sec(3.5), null));
+
+        vm.NudgeIntroCommand.Execute("1");
+        Saved(path, "Series").IntroFromStart.Should().Be(Sec(4.5));
+
+        vm.NudgeIntroCommand.Execute("-10");
+        Saved(path, "Series").IntroFromStart.Should().Be(TimeSpan.Zero, "floored: 0 means keeps from the start");
+    }
+
+    [Fact]
+    [Trait("case", "SC-cut-profiles-R121-B1")]
+    [Trait("serves-spec", "SPEC-007")]
+    public void SC_cut_profiles_R121_B1_AnIntroOfZero_HasNoMinus_AndPlusOneGivesOneSecond()
+    {
+        var (_, vm, path) = EditScenario("Series", new CutProfile("Series", TimeSpan.Zero, null));
+        NothingMayBeWritten(path);
+
+        vm.NudgeIntroCommand.CanExecute("-1").Should().BeFalse();
+        vm.NudgeIntroCommand.Execute("-1");
+        File.Exists(path).Should().BeFalse("a minus at 0 is disabled, and a direct execute writes nothing");
+
+        vm.NudgeIntroCommand.Execute("1");
+        Saved(path, "Series").IntroFromStart.Should().Be(Sec(1));
+    }
+
+    [Fact]
+    [Trait("case", "SC-cut-profiles-R122-S1")]
+    [Trait("serves-spec", "SPEC-007")]
+    public void SC_cut_profiles_R122_S1_AnOutroIsCreatedByAPlus_AndRemovedWhenItReachesZero()
+    {
+        var (_, vm, path) = EditScenario("Series", new CutProfile("Series", Sec(32), null));
+
+        vm.NudgeOutroCommand.Execute("5");
+        Saved(path, "Series").OutroFromEnd.Should().Be(Sec(5), "a plus creates an outro of that many seconds");
+
+        vm.NudgeOutroCommand.Execute("-5");
+        Saved(path, "Series").OutroFromEnd.Should().BeNull("an outro that reaches 0 is the profile's own no-trim shape");
+    }
+
+    [Fact]
+    [Trait("case", "SC-cut-profiles-R122-F1")]
+    [Trait("serves-spec", "SPEC-007")]
+    public void SC_cut_profiles_R122_F1_WithNoOutro_AMinusIsDisabled_AndWritesNothing()
+    {
+        var (_, vm, path) = EditScenario("Series", new CutProfile("Series", Sec(32), null));
+        NothingMayBeWritten(path);
+
+        foreach (var minus in new[] { "-10", "-5", "-1" })
+        {
+            vm.NudgeOutroCommand.CanExecute(minus).Should().BeFalse(minus);
+            vm.NudgeOutroCommand.Execute(minus);
+        }
+
+        File.Exists(path).Should().BeFalse();
+    }
+
+    [Fact]
+    [Trait("case", "SC-cut-profiles-R122-B1")]
+    [Trait("serves-spec", "SPEC-007")]
+    public void SC_cut_profiles_R122_B1_AnOutroOfFortyMilliseconds_BecomesNoneAtMinusOne_AndAStoredZeroCountsAsPresent()
+    {
+        var (_, vm, path) = EditScenario("Short", new CutProfile("Short", Sec(32), Sec(0.04)), new CutProfile("Zero", Sec(32), TimeSpan.Zero));
+        vm.NudgeOutroCommand.Execute("-1");
+        Saved(path, "Short").OutroFromEnd.Should().BeNull();
+
+        vm.EndProfileEditCommand.Execute(null);
+        vm.SelectedProfile = vm.Profiles.Single(p => p.Name == "Zero");
+        vm.EditProfileCommand.Execute(null);
+        vm.NudgeOutroCommand.CanExecute("-1").Should().BeTrue("a stored 0 is an outro, so its minus is enabled");
+        vm.NudgeOutroCommand.Execute("-1");
+        Saved(path, "Zero").OutroFromEnd.Should().BeNull();
+    }
+
+    [Fact]
+    [Trait("case", "SC-cut-profiles-R123-S1")]
+    [Trait("serves-spec", "SPEC-007")]
+    public void SC_cut_profiles_R123_S1_APlusCutsMoreOnBothRows_SoTheNumberTheUserReadsGoesUp()
+    {
+        var (_, vm, _) = EditScenario("Series", new CutProfile("Series", Sec(32), Sec(20)));
+        var before = (ProfileCutReadout.Intro(vm.EditedProfile!.IntroFromStart).ToString(), ProfileCutReadout.Outro(vm.EditedProfile.OutroFromEnd).ToString());
+
+        vm.NudgeIntroCommand.Execute("5");
+        vm.NudgeOutroCommand.Execute("5");
+
+        before.Should().Be(("cuts at 00:32.0", "cuts 00:20.0 before the end"));
+        ProfileCutReadout.Intro(vm.EditedProfile!.IntroFromStart).ToString().Should().Be("cuts at 00:37.0", "+ moves the intro cut later");
+        ProfileCutReadout.Outro(vm.EditedProfile.OutroFromEnd).ToString().Should().Be("cuts 00:25.0 before the end", "+ makes the outro longer, on the same terms");
+    }
+
+    [Fact]
+    [Trait("case", "SC-cut-profiles-R124-S1")]
+    [Trait("serves-spec", "SPEC-007")]
+    public void SC_cut_profiles_R124_S1_RevertRestoresTheOffsetsThePopupOpenedWith_AndKeepsThePicture()
+    {
+        var (_, vm, path) = EditScenario("Series", new CutProfile("Series", Sec(32), Sec(3), @"C:\pics\a.png"));
+        vm.NudgeIntroCommand.Execute("10");
+        vm.NudgeOutroCommand.Execute("-5"); // the outro is removed
+
+        vm.RevertProfileEditCommand.Execute(null);
+
+        Saved(path, "Series").Should().Be(new CutProfile("Series", Sec(32), Sec(3), @"C:\pics\a.png"));
+        vm.IsEditingProfile.Should().BeTrue("Revert keeps the popup open");
+    }
+
+    [Fact]
+    [Trait("case", "SC-cut-profiles-R124-F1")]
+    [Trait("serves-spec", "SPEC-007")]
+    public void SC_cut_profiles_R124_F1_RevertWithNothingChanged_IsDisabled_AndWritesNothing()
+    {
+        var (_, vm, path) = EditScenario("Series", new CutProfile("Series", Sec(32), Sec(20)));
+        NothingMayBeWritten(path);
+
+        vm.RevertProfileEditCommand.CanExecute(null).Should().BeFalse();
+        vm.RevertProfileEditCommand.Execute(null);
+
+        File.Exists(path).Should().BeFalse();
+    }
+
+    [Fact]
+    [Trait("case", "SC-cut-profiles-R125-S1")]
+    [Trait("serves-spec", "SPEC-007")]
+    public async Task SC_cut_profiles_R125_S1_AMoveChangesTheSavedProfileOnly_ARowThatTookItKeepsItsCut_UntilApplyIsPressedAgain()
+    {
+        var (_, vm, _) = EditScenario("Series", new CutProfile("Series", Sec(32), null));
+        var row = await AddRowAsync(vm, "C:/v/ep01.mp4", 100, 2);
+        vm.SelectedItem = row;
+        vm.ApplyProfileToSelected();
+        await SettledAsync(vm);
+        row.IntroEnd.Requested.Should().Be(Sec(32), "precondition: the row took the profile");
+
+        vm.NudgeIntroCommand.Execute("5");
+        row.IntroEnd.Requested.Should().Be(Sec(32), "a row records no link to the profile it took");
+
+        vm.ApplyProfileToSelected();
+        await SettledAsync(vm);
+        row.IntroEnd.Requested.Should().Be(Sec(37), "the next apply uses the moved values");
+    }
+
+    [Fact]
+    [Trait("case", "SC-cut-profiles-R126-S1")]
+    [Trait("serves-spec", "SPEC-007")]
+    public void SC_cut_profiles_R126_S1_AMoveBumpsThePictureGeneration_AndARefusedAmountDoesNot()
+    {
+        var (_, vm, _) = EditScenario("Series", new CutProfile("Series", Sec(32), Sec(20)));
+        var before = vm.PictureGeneration("Series");
+
+        vm.NudgeIntroCommand.Execute("2");
+        vm.PictureGeneration("Series").Should().Be(before, "a refused amount is not a change");
+
+        vm.NudgeIntroCommand.Execute("1");
+        vm.PictureGeneration("Series").Should().BeGreaterThan(before, "a re-take grabbed at the old intro is discarded when it lands");
+    }
+
+    /// <summary>
+    /// The profile's picture is a MISSING file, which is exactly what an apply re-takes (I110), and a loaded row longer than
+    /// the intro is selected: so a move that started a re-take on that row would reach the thumbnail service. T-313's review
+    /// found the first version of this case (no row at all) could not fail.
+    /// </summary>
+    private async Task<(BulkCutViewModel Vm, FakeThumbnailService Thumbs, AppSettings Settings)> RetakeScenarioAsync()
+    {
+        var settings = new AppSettings(SettingsFile());
+        settings.SaveProfile(new CutProfile("Series", Sec(32), Sec(20), Path.Combine(_dir, "no-such-picture.png")));
+        var thumbs = new FakeThumbnailService();
+        var vm = new BulkCutViewModel(
+            _probe, new ThrowingFakeSplitEngine(), thumbs, settings, new FakeBulkTrimEngine(),
+            thumbnailStore: new ProfileThumbnailStore(Path.Combine(_dir, "store")), thumbnailDelay: NeverSettles);
+        vm.SelectedItem = await AddRowAsync(vm, "C:/v/ep01.mp4", 100, 2);
+        vm.SelectedProfile = vm.Profiles.Single();
+        PictureNeedsReTakeOnApply(vm).Should().BeTrue("precondition: an APPLY of this profile would re-take its picture");
+        vm.EditProfileCommand.Execute(null);
+        return (vm, thumbs, settings);
+    }
+
+    private static bool PictureNeedsReTakeOnApply(BulkCutViewModel vm) =>
+        vm.SelectedProfile is { ThumbnailPath: { } path } && !File.Exists(path);
+
+    [Fact]
+    [Trait("case", "SC-cut-profiles-R127-S1")]
+    [Trait("serves-spec", "SPEC-007")]
+    public async Task SC_cut_profiles_R127_S1_MovingTheIntro_NeverGrabsANewPicture_ThePictureKeepsTheOldFrame()
+    {
+        var (vm, thumbs, settings) = await RetakeScenarioAsync();
+
+        vm.NudgeIntroCommand.Execute("10");
+        vm.NudgeIntroCommand.Execute("5");
+        vm.NudgeOutroCommand.Execute("1");
+        await SettledAsync(vm);
+
+        thumbs.GetThumbnailCallCount.Should().Be(0, "a profile records no source video, so nothing can be grabbed at rest, even with a row loaded");
+        settings.CutProfiles.Single().ThumbnailPath.Should().Be(Path.Combine(_dir, "no-such-picture.png"));
+    }
+
+    [Fact]
+    [Trait("case", "SC-cut-profiles-R127-F1")]
+    [Trait("serves-spec", "SPEC-007")]
+    public async Task SC_cut_profiles_R127_F1_Revert_NeverGrabsAPictureEither_AndAnApplyStillDoes()
+    {
+        var (vm, thumbs, _) = await RetakeScenarioAsync();
+        vm.NudgeIntroCommand.Execute("5");
+
+        vm.RevertProfileEditCommand.Execute(null);
+        await SettledAsync(vm);
+        thumbs.GetThumbnailCallCount.Should().Be(0, "Revert saves like a move and grabs nothing");
+
+        vm.EndProfileEditCommand.Execute(null);
+        vm.ApplyProfileToSelected();
+        await SettledAsync(vm);
+        thumbs.GetThumbnailCallCount.Should().Be(1, "the same row and profile DO re-take on an apply: the test above is not vacuous");
+    }
+
+    [Fact]
+    [Trait("case", "SC-cut-profiles-R121-F1")]
+    [Trait("serves-spec", "SPEC-007")]
+    public void SC_cut_profiles_R121_F1_AnIntroNudgeWithAnAmountNoButtonCarries_WritesNothing()
+    {
+        var (_, vm, path) = EditScenario("Series", new CutProfile("Series", Sec(32), Sec(20)));
+        NothingMayBeWritten(path);
+
+        vm.NudgeIntroCommand.Execute("-20");
+        vm.NudgeIntroCommand.Execute("0.5");
+        vm.NudgeIntroCommand.Execute(null);
+
+        File.Exists(path).Should().BeFalse();
+        vm.EditedProfile!.IntroFromStart.Should().Be(Sec(32));
+    }
+
+    [Fact]
+    [Trait("case", "SC-cut-profiles-R123-F1")]
+    [Trait("serves-spec", "SPEC-007")]
+    public void SC_cut_profiles_R123_F1_AMinusCutsLess_SoTheNumberTheUserReadsGoesDown_ToNoneAtTheEnd()
+    {
+        var (_, vm, _) = EditScenario("Series", new CutProfile("Series", Sec(32), Sec(20)));
+
+        vm.NudgeIntroCommand.Execute("-5");
+        vm.NudgeOutroCommand.Execute("-10");
+        ProfileCutReadout.Intro(vm.EditedProfile!.IntroFromStart).ToString().Should().Be("cuts at 00:27.0");
+        ProfileCutReadout.Outro(vm.EditedProfile.OutroFromEnd).ToString().Should().Be("cuts 00:10.0 before the end");
+
+        vm.NudgeOutroCommand.Execute("-10");
+        ProfileCutReadout.Outro(vm.EditedProfile.OutroFromEnd).ToString().Should().Be("none — keeps to the end", "cutting nothing off the end reads as none");
+    }
+
+    [Fact]
+    [Trait("case", "SC-cut-profiles-R125-F1")]
+    [Trait("serves-spec", "SPEC-007")]
+    public void SC_cut_profiles_R125_F1_AMoveWritesOnlyTheEditedProfile_TheOthersAreByteForByteTheSame()
+    {
+        var other = new CutProfile("Other", Sec(5), null, @"C:\pics\other.png");
+        var (_, vm, path) = EditScenario("Series", new CutProfile("Series", Sec(32), Sec(20)), other, new CutProfile("Third", Sec(1), Sec(2)));
+
+        vm.NudgeIntroCommand.Execute("5");
+        vm.NudgeOutroCommand.Execute("-1");
+        vm.RevertProfileEditCommand.Execute(null);
+
+        var reloaded = new AppSettings(path).CutProfiles;
+        reloaded.Select(p => p.Name).Should().Equal("Series", "Other", "Third");
+        reloaded[1].Should().Be(other);
+        reloaded[2].Should().Be(new CutProfile("Third", Sec(1), Sec(2)));
+    }
+
+    [Fact]
+    [Trait("case", "SC-cut-profiles-R126-F1")]
+    [Trait("serves-spec", "SPEC-007")]
+    public void SC_cut_profiles_R126_F1_RevertWithNothingChanged_AndANudgeWhenNotEditing_BumpNothing()
+    {
+        var (_, vm, _) = EditScenario("Series", new CutProfile("Series", Sec(32), Sec(20)));
+        var before = vm.PictureGeneration("Series");
+
+        vm.RevertProfileEditCommand.Execute(null);
+        vm.EndProfileEditCommand.Execute(null);
+        vm.NudgeIntroCommand.Execute("5");
+        vm.NudgeOutroCommand.Execute("5");
+
+        vm.PictureGeneration("Series").Should().Be(before);
+    }
+
+    [Theory]
+    [InlineData("-10", 22)]
+    [InlineData("-5", 27)]
+    [InlineData("-1", 31)]
+    [InlineData("1", 33)]
+    [InlineData("5", 37)]
+    [InlineData("10", 42)]
+    [Trait("case", "SC-cut-profiles-R128-S1")]
+    [Trait("serves-spec", "SPEC-007")]
+    public void SC_cut_profiles_R128_S1_EachOfTheSixAmounts_MovesTheSavedIntro_OnARealSettingsFile(string amount, double expectedIntro)
+    {
+        var (_, vm, path) = EditScenario("Series", new CutProfile("Series", Sec(32), Sec(20)));
+
+        vm.NudgeIntroCommand.Execute(amount);
+
+        Saved(path, "Series").IntroFromStart.Should().Be(Sec(expectedIntro));
+        Saved(path, "Series").OutroFromEnd.Should().Be(Sec(20), "the other end is untouched");
+    }
+
+    [Fact]
+    [Trait("case", "SC-cut-profiles-R128-F1")]
+    [Trait("serves-spec", "SPEC-007")]
+    public void SC_cut_profiles_R128_F1_NotEditing_EveryNudgeAndRevertIsDisabled_AndAnExecuteWritesNothing()
+    {
+        var (_, vm, path) = EditScenario("Series", new CutProfile("Series", Sec(32), Sec(20)));
+        vm.EndProfileEditCommand.Execute(null);
+        NothingMayBeWritten(path);
+
+        foreach (var amount in new[] { "-10", "-5", "-1", "1", "5", "10" })
+        {
+            vm.NudgeIntroCommand.CanExecute(amount).Should().BeFalse(amount);
+            vm.NudgeOutroCommand.CanExecute(amount).Should().BeFalse(amount);
+            vm.NudgeIntroCommand.Execute(amount);
+            vm.NudgeOutroCommand.Execute(amount);
+        }
+
+        vm.RevertProfileEditCommand.Execute(null);
+
+        File.Exists(path).Should().BeFalse("with no edit open there is nothing a button may write");
     }
 }

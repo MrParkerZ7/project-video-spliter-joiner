@@ -54,6 +54,8 @@ public sealed class ProfilePictureRefreshTests : IDisposable
         ReSave,
         Delete,
         DeleteAndRecreate,
+        NudgeIntro,
+        NudgeOutro,
     }
 
     public void Dispose()
@@ -435,6 +437,8 @@ public sealed class ProfilePictureRefreshTests : IDisposable
     [InlineData(Change.ReSave)]
     [InlineData(Change.Delete)]
     [InlineData(Change.DeleteAndRecreate)]
+    [InlineData(Change.NudgeIntro)]
+    [InlineData(Change.NudgeOutro)]
     public async Task AChangeWhileTheGrabIsInFlight_DiscardsTheRefresh(Change change)
     {
         var player = new SnapPlayer();
@@ -970,6 +974,12 @@ public sealed class ProfilePictureRefreshTests : IDisposable
             case Change.Delete:
                 rig.Vm.DeleteSelectedProfile();
                 return null;
+            case Change.NudgeIntro:
+            case Change.NudgeOutro:
+                // T-313: the Edit popup's move keeps the name and the picture, so the picture the user has stands.
+                rig.Vm.EditProfileCommand.Execute(null);
+                (change == Change.NudgeIntro ? rig.Vm.NudgeIntroCommand : rig.Vm.NudgeOutroCommand).Execute("5");
+                return Persisted(rig).ThumbnailPath;
             default:
                 rig.Vm.DeleteSelectedProfile();
                 rig.Vm.SelectedItem = row;

@@ -348,6 +348,13 @@
             </Setter>
         </Style>
 
+        <!-- T-313: one amount button of the Edit popup (-10 ... +10 seconds). The segment style, with the mono token
+             so the signs and digits line up across the row, and a narrower padding so six fit a 300-wide popup. -->
+        <Style x:Key="ProfileNudgeButton" TargetType="Button" BasedOn="{StaticResource ProfileSegmentButton}">
+            <Setter Property="FontFamily" Value="{StaticResource MonoFontFamily}" />
+            <Setter Property="Padding" Value="0,6" />
+        </Style>
+
         <!-- T-252: the Profiles card's caption as a disclosure toggle. Flat, tokens only, content-sized (not
              full card width), the same look the plain caption had (small, SemiBold, TextSecondary) plus a
              chevron that points down while the card is open and right while it is folded. Hover lifts both to
@@ -647,6 +654,20 @@
                                 </StackPanel>
                             </Border>
 
+                            <!-- T-313: move the selected profile's intro and outro by a few seconds (SPEC-011 I154: Save
+                                 stays first, Delete last, so Edit sits right after Apply). Shown and disabled with its
+                                 reason, never hidden (I110): WPF shows no tooltip on a disabled control unless
+                                 ShowOnDisabled is set, so it is set here, and on the 📷 button below for the same reason.
+                                 No Visibility gate: the row itself is never gated (G-044). -->
+                            <Button x:Name="EditProfileButton"
+                                    Style="{StaticResource ProfileSegmentButton}"
+                                    Content="✎ Edit…"
+                                    Margin="0,0,8,6"
+                                    VerticalAlignment="Center"
+                                    Command="{Binding EditProfileCommand}"
+                                    ToolTipService.ShowOnDisabled="True"
+                                    ToolTip="{Binding EditProfileUnavailableReason, TargetNullValue='Move this profile''s intro and outro by a few seconds'}" />
+
                             <!-- T-129: change the selected profile's picture from the ALWAYS-VISIBLE profile
                                  bar. The upload/clear pair also lives inside the "Save current as…" popup, but
                                  that popup only opens when saving a NEW profile (and is itself gated on
@@ -661,6 +682,7 @@
                                     Margin="0,0,8,6"
                                     VerticalAlignment="Center"
                                     Command="{Binding SnapshotProfileThumbnailCommand}"
+                                    ToolTipService.ShowOnDisabled="True"
                                     ToolTip="{Binding SnapshotUnavailableReason, TargetNullValue='Make the frame showing in the preview this profile''s thumbnail'}" />
 
                             <Button Style="{StaticResource ProfileSegmentButton}"
@@ -773,6 +795,132 @@
                                                 Margin="6,0,0,0"
                                                 Padding="12,4"
                                                 Click="OnConfirmSaveProfileClicked" />
+                                    </StackPanel>
+                                </StackPanel>
+                            </Border>
+                        </Popup>
+
+                        <!-- T-313: the Edit popup - move the selected profile's intro and outro by 1, 5 or 10 seconds.
+                             Built like the Save popup above and for the same reason (T-138): StaysOpen="True", and no
+                             AllowsTransparency or PopupAnimation, since either can leave an invisible window
+                             swallowing clicks. IsOpen follows the view-model (one way): the edit ends in the view-model
+                             (Done, Escape, another chip, a delete, a new profile, the fold) and this closes with it.
+
+                             Every button saves AT ONCE; there is no pending state, and Done only closes. The popup edits
+                             the ONE profile it opened on (EditedProfile), whatever the selection does meanwhile.
+                             Tokens only: no hex, no Colors.*. CommandParameter is written BEFORE Command, so the first
+                             CanExecute already sees the amount. + cuts more and - cuts less on BOTH rows (D6). -->
+                        <Popup x:Name="EditProfilePopup"
+                               PlacementTarget="{Binding ElementName=EditProfileButton}"
+                               Placement="Bottom"
+                               StaysOpen="True"
+                               IsOpen="{Binding IsEditingProfile, Mode=OneWay}"
+                               Opened="OnEditProfilePopupOpened"
+                               Closed="OnEditProfilePopupClosed">
+                            <Border x:Name="EditProfilePanel"
+                                    Margin="0,4,0,0"
+                                    Padding="10"
+                                    Focusable="True"
+                                    FocusVisualStyle="{x:Null}"
+                                    Background="{StaticResource SurfaceBrush}"
+                                    BorderBrush="{StaticResource BorderStrongBrush}"
+                                    BorderThickness="1"
+                                    CornerRadius="{StaticResource RadiusMd}"
+                                    KeyDown="OnEditProfileKeyDown">
+                                <StackPanel Width="300">
+                                    <TextBlock x:Name="EditProfileCaption"
+                                               Text="{Binding EditedProfile.Name}"
+                                               TextTrimming="CharacterEllipsis"
+                                               FontSize="{StaticResource FontSizeSmall}"
+                                               Foreground="{StaticResource TextSecondaryBrush}" />
+
+                                    <!-- INTRO: the label says which end is cut, the readout is the hover card's own words. -->
+                                    <TextBlock Margin="0,10,0,0"
+                                               Text="Intro - cut from the start"
+                                               FontSize="{StaticResource FontSizeSmall}"
+                                               FontWeight="SemiBold"
+                                               Foreground="{StaticResource TextPrimaryBrush}" />
+                                    <TextBlock x:Name="EditIntroReadout"
+                                               Margin="0,2,0,0"
+                                               TextWrapping="Wrap"
+                                               FontSize="{StaticResource FontSizeBody}"
+                                               Foreground="{StaticResource TextSecondaryBrush}">
+                                        <Run Text="{Binding EditedProfile.IntroFromStart, Mode=OneWay, Converter={StaticResource ProfileCutReadout}, ConverterParameter=intro-prefix}" /><Run Text="{Binding EditedProfile.IntroFromStart, Mode=OneWay, Converter={StaticResource ProfileCutReadout}, ConverterParameter=intro-time}"
+                                             Foreground="{StaticResource AccentBrush}"
+                                             FontWeight="SemiBold" /><Run Text="{Binding EditedProfile.IntroFromStart, Mode=OneWay, Converter={StaticResource ProfileCutReadout}, ConverterParameter=intro-suffix}" />
+                                    </TextBlock>
+                                    <Border Margin="0,4,0,0"
+                                            Background="{StaticResource Surface2Brush}"
+                                            BorderBrush="{StaticResource BorderBrush}"
+                                            BorderThickness="1"
+                                            CornerRadius="{StaticResource RadiusSm}"
+                                            SnapsToDevicePixels="True">
+                                        <UniformGrid x:Name="EditIntroButtons" Columns="6">
+                                            <Button Style="{StaticResource ProfileNudgeButton}" Content="-10" CommandParameter="-10" Command="{Binding NudgeIntroCommand}" AutomationProperties.Name="Intro minus 10 seconds" />
+                                            <Button Style="{StaticResource ProfileNudgeButton}" Content="-5" CommandParameter="-5" Command="{Binding NudgeIntroCommand}" AutomationProperties.Name="Intro minus 5 seconds" />
+                                            <Button Style="{StaticResource ProfileNudgeButton}" Content="-1" CommandParameter="-1" Command="{Binding NudgeIntroCommand}" AutomationProperties.Name="Intro minus 1 second" />
+                                            <Button Style="{StaticResource ProfileNudgeButton}" Content="+1" CommandParameter="+1" Command="{Binding NudgeIntroCommand}" AutomationProperties.Name="Intro plus 1 second" />
+                                            <Button Style="{StaticResource ProfileNudgeButton}" Content="+5" CommandParameter="+5" Command="{Binding NudgeIntroCommand}" AutomationProperties.Name="Intro plus 5 seconds" />
+                                            <Button Style="{StaticResource ProfileNudgeButton}" Content="+10" CommandParameter="+10" Command="{Binding NudgeIntroCommand}" AutomationProperties.Name="Intro plus 10 seconds" />
+                                        </UniformGrid>
+                                    </Border>
+
+                                    <!-- OUTRO: the same row for the other end. With no outro the minus buttons are greyed and a plus makes one. -->
+                                    <TextBlock Margin="0,10,0,0"
+                                               Text="Outro - cut from the end"
+                                               FontSize="{StaticResource FontSizeSmall}"
+                                               FontWeight="SemiBold"
+                                               Foreground="{StaticResource TextPrimaryBrush}" />
+                                    <TextBlock x:Name="EditOutroReadout"
+                                               Margin="0,2,0,0"
+                                               TextWrapping="Wrap"
+                                               FontSize="{StaticResource FontSizeBody}"
+                                               Foreground="{StaticResource TextSecondaryBrush}">
+                                        <Run Text="{Binding EditedProfile.OutroFromEnd, Mode=OneWay, Converter={StaticResource ProfileCutReadout}, ConverterParameter=outro-prefix}" /><Run Text="{Binding EditedProfile.OutroFromEnd, Mode=OneWay, Converter={StaticResource ProfileCutReadout}, ConverterParameter=outro-time}"
+                                             Foreground="{StaticResource AccentBrush}"
+                                             FontWeight="SemiBold" /><Run Text="{Binding EditedProfile.OutroFromEnd, Mode=OneWay, Converter={StaticResource ProfileCutReadout}, ConverterParameter=outro-suffix}" />
+                                    </TextBlock>
+                                    <Border Margin="0,4,0,0"
+                                            Background="{StaticResource Surface2Brush}"
+                                            BorderBrush="{StaticResource BorderBrush}"
+                                            BorderThickness="1"
+                                            CornerRadius="{StaticResource RadiusSm}"
+                                            SnapsToDevicePixels="True">
+                                        <UniformGrid x:Name="EditOutroButtons" Columns="6">
+                                            <Button Style="{StaticResource ProfileNudgeButton}" Content="-10" CommandParameter="-10" Command="{Binding NudgeOutroCommand}" AutomationProperties.Name="Outro minus 10 seconds" />
+                                            <Button Style="{StaticResource ProfileNudgeButton}" Content="-5" CommandParameter="-5" Command="{Binding NudgeOutroCommand}" AutomationProperties.Name="Outro minus 5 seconds" />
+                                            <Button Style="{StaticResource ProfileNudgeButton}" Content="-1" CommandParameter="-1" Command="{Binding NudgeOutroCommand}" AutomationProperties.Name="Outro minus 1 second" />
+                                            <Button Style="{StaticResource ProfileNudgeButton}" Content="+1" CommandParameter="+1" Command="{Binding NudgeOutroCommand}" AutomationProperties.Name="Outro plus 1 second" />
+                                            <Button Style="{StaticResource ProfileNudgeButton}" Content="+5" CommandParameter="+5" Command="{Binding NudgeOutroCommand}" AutomationProperties.Name="Outro plus 5 seconds" />
+                                            <Button Style="{StaticResource ProfileNudgeButton}" Content="+10" CommandParameter="+10" Command="{Binding NudgeOutroCommand}" AutomationProperties.Name="Outro plus 10 seconds" />
+                                        </UniformGrid>
+                                    </Border>
+
+                                    <TextBlock Margin="0,8,0,0"
+                                               Text="+ cuts more, - cuts less."
+                                               FontSize="{StaticResource FontSizeSmall}"
+                                               Foreground="{StaticResource TextMutedBrush}" />
+                                    <TextBlock Margin="0,2,0,0"
+                                               TextWrapping="Wrap"
+                                               Text="Changes the saved profile only. Apply it again to update rows already cut."
+                                               FontSize="{StaticResource FontSizeSmall}"
+                                               Foreground="{StaticResource TextMutedBrush}" />
+
+                                    <StackPanel Orientation="Horizontal"
+                                                HorizontalAlignment="Right"
+                                                Margin="0,10,0,0">
+                                        <Button x:Name="EditProfileRevertButton"
+                                                Content="Revert"
+                                                Padding="10,4"
+                                                ToolTip="Put back the intro and outro this popup opened with"
+                                                ToolTipService.ShowOnDisabled="True"
+                                                Command="{Binding RevertProfileEditCommand}" />
+                                        <Button x:Name="EditProfileDoneButton"
+                                                Style="{StaticResource AccentButton}"
+                                                Content="Done"
+                                                Margin="6,0,0,0"
+                                                Padding="12,4"
+                                                Command="{Binding EndProfileEditCommand}" />
                                     </StackPanel>
                                 </StackPanel>
                             </Border>

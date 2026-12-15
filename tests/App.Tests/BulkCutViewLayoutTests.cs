@@ -498,15 +498,16 @@ public sealed class BulkCutViewLayoutTests
 
                 // Visibility, NOT IsVisible: this harness measures and arranges without a window, so
                 // there is no PresentationSource and IsVisible is false for EVERY element. Filtering
-                // on it matched zero controls — caught only because the guard below demands 8.
+                // on it matched zero controls — caught only because the guard below demands 10 (it demanded 8 until T-313 added the Edit button).
                 var controls = Descendants<ButtonBase>(actions)
                     .Where(b => b.Visibility == Visibility.Visible)
                     .ToList();
-                if (controls.Count < 8)
+                if (controls.Count < 10)
                 {
                     failures.Add(
                         $"{w}x{h}: only {controls.Count} action controls found under ProfileActions — the " +
-                        "sweep below would prove nothing (there should be at least 8)");
+                        "sweep below would prove nothing (there should be at least 10: with profiles the row holds " +
+                        "Save, the Apply pair, Edit, the camera, Thumbnail, Picture, Back up, Restore and Delete)");
                     continue;
                 }
 

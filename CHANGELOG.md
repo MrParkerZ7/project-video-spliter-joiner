@@ -7,6 +7,15 @@ goal; `0.1.0` is the first end-to-end, shippable cut.
 
 ## [Unreleased]
 
+### Added
+- **Bulk Cut: move a saved cut profile's intro and outro by a few seconds — ✎ Edit….** Select a profile's chip and click
+  **✎ Edit…** (right after **Apply to all**): a small window opens with the intro and the outro of that profile and six buttons
+  for each, **-10 -5 -1 +1 +5 +10** seconds. **+ cuts more and - cuts less** on both rows, each click is saved at once and the
+  profile keeps its place in the list, and **Revert** puts back what the window opened with. Until now the only way to change a
+  saved profile's cut was to apply it to a row, fix the row by hand and save it again under the same name. A change moves the saved
+  profile only: videos you already applied it to keep their cuts until you press **Apply** again, and the profile's picture is not
+  re-taken at the new intro.
+
 ### Changed
 - **Bulk Cut: the scope of "set at playhead" is the button, not a tick box.** The two buttons under the preview and the
   remembered **Apply to all ticked videos** box are replaced by four buttons: **Set intro-end → this video**, **Set intro-end →

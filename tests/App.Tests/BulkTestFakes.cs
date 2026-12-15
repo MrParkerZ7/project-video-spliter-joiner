@@ -522,8 +522,15 @@ internal sealed class FakeSettings : IAppSettings
 
     public IReadOnlyList<CutProfile> CutProfiles => _cutProfiles;
 
+    /// <summary>
+    /// T-313 — how many times a profile was written or deleted. Records compare by value, so an identical re-save
+    /// would otherwise be invisible: a test that says "this writes nothing" reads this counter, not the list.
+    /// </summary>
+    public int ProfileWrites { get; private set; }
+
     public void SaveProfile(CutProfile profile)
     {
+        ProfileWrites++;
         var index = _cutProfiles.FindIndex(
             p => string.Equals(p.Name, profile.Name, StringComparison.OrdinalIgnoreCase));
         if (index >= 0)
@@ -536,8 +543,11 @@ internal sealed class FakeSettings : IAppSettings
         }
     }
 
-    public void DeleteProfile(string name) =>
+    public void DeleteProfile(string name)
+    {
+        ProfileWrites++;
         _cutProfiles.RemoveAll(p => string.Equals(p.Name, name, StringComparison.OrdinalIgnoreCase));
+    }
 }
 
 /// <summary>

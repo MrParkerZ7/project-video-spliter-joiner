@@ -451,6 +451,60 @@ public partial class BulkCutView : UserControl
         ProfilesToggle.Focus();
     }
 
+    // ---- Edit a saved profile (T-313): glue only, every rule is in the view-model -------------------
+
+    /// <summary>
+    /// T-313 — the Edit popup opened. It is a window of its own, so keyboard focus stays where it was until something
+    /// inside it takes it; moving it to the panel is what lets Escape reach <see cref="OnEditProfileKeyDown"/>.
+    /// </summary>
+    private void OnEditProfilePopupOpened(object? sender, EventArgs e) =>
+        Dispatcher.BeginInvoke(
+            new Action(() => EditProfilePanel.Focus()), System.Windows.Threading.DispatcherPriority.Input);
+
+    /// <summary>T-313 — Escape in the popup ends the edit, as Done does. Every move was already saved.</summary>
+    private void OnEditProfileKeyDown(object sender, KeyEventArgs e)
+    {
+        if (e.Key == Key.Escape && DataContext is BulkCutViewModel vm)
+        {
+            vm.EndProfileEditCommand.Execute(null);
+            e.Handled = true;
+        }
+    }
+
+    /// <summary>
+    /// T-313 — the edit ended (Done, Escape, another chip, a delete, a new profile, the fold), so the popup closed.
+    /// Focus goes back to the Edit button that opened it, or to the caption toggle when the card was folded (the Edit
+    /// button is then collapsed and cannot take it; the view-model writes the fold before it ends the edit). Only when
+    /// focus was inside the popup, or nowhere: a user who clicked another chip keeps the focus that click gave it.
+    /// A popup WPF closed by itself (a tab switch) ends the edit here, so the view-model and the popup never disagree.
+    /// </summary>
+    private void OnEditProfilePopupClosed(object? sender, EventArgs e)
+    {
+        // WPF can close the popup on its own (the tab is switched away, the control is unloaded) without the view-model
+        // having ended the edit: IsOpen is bound one way, so the edit would stay open with its button disabled and no
+        // popup to end it. Closed means ended; when the view-model closed it, this is a no-op (T-313 review).
+        if (DataContext is BulkCutViewModel { IsEditingProfile: true } editing)
+        {
+            editing.EndProfileEditCommand.Execute(null);
+        }
+
+        if (Keyboard.FocusedElement is DependencyObject focused
+            && !ReferenceEquals(focused, EditProfilePanel)
+            && !EditProfilePanel.IsAncestorOf(focused))
+        {
+            return;
+        }
+
+        if (DataContext is BulkCutViewModel { ProfilesExpanded: false })
+        {
+            ProfilesToggle.Focus();
+        }
+        else
+        {
+            EditProfileButton.Focus();
+        }
+    }
+
     // ---- Profile thumbnail: upload / clear (T-107) ------------------------------------------
 
     /// <summary>
