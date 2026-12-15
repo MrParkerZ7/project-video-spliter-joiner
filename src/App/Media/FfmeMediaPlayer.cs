@@ -526,6 +526,7 @@ public sealed class FfmeMediaPlayer : IMediaPlayer, IReopenTarget
 
         // T-284: past the picture's end the element goes to the last frame and the timeline keeps the asked position.
         _latestTarget = _timeline.Seek(clamped);
+        var lastFrame = _timeline.LastFrameSeek;   // T-310: read now, with the seek it belongs to
 
         // On completion of the async seek, surface the new position AND signal seek-completion so the
         // VM can release its seek-target hold deterministically (T-033).
@@ -539,11 +540,10 @@ public sealed class FfmeMediaPlayer : IMediaPlayer, IReopenTarget
         // T-305: on a transport or program stream a seek may be sent more than once: it runs alone, and only the newest.
         if (_head.Applies)
         {
-            Run(() => _order.SeekAlone(
-                    () => source == _source
-                        ? _head.SeekAsync(_latestTarget, new HeadElement(this, source))
-                        : Task.FromResult(false),
-                    Landed)
+            Func<Task<bool>> seek = () => source != _source ? Task.FromResult(false)
+                : lastFrame is { } inside ? _head.SeekToEndAsync(_latestTarget, inside, new HeadElement(this, source))
+                : _head.SeekAsync(_latestTarget, new HeadElement(this, source));
+            Run(() => _order.SeekAlone(seek, Landed)
                 .ConfigureAwait(true));
             return;
         }

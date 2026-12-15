@@ -83,6 +83,9 @@ public class PreviewHeadSeekTests
 
         public bool Refuses { get; set; }
 
+        /// <summary>How many of the seeks after the first are left a frame short, as FFME does when asked too soon.</summary>
+        public int LandsShort { get; set; }
+
         public bool Throws { get; set; }
 
         /// <summary>Run once, inside the next rewind, seek or wait: what the user does while it is running.</summary>
@@ -108,6 +111,12 @@ public class PreviewHeadSeekTests
             }
 
             Go(target);
+            if (Seeks.Count > 1 && LandsShort > 0)
+            {
+                LandsShort--;
+                Position -= Frames(1);
+            }
+
             Position += Drift;
             Interrupt();
             return Task.FromResult(true);
@@ -174,6 +183,79 @@ public class PreviewHeadSeekTests
             Meanwhile = null;
             meanwhile?.Invoke();
         }
+    }
+
+    // ---- The last frame (T-310) -------------------------------------------------------------
+
+    [Fact]
+    public async Task A_seek_to_the_pictures_end_asks_again_inside_the_last_frame()
+    {
+        var element = new FakeFfme();
+        var head = Opened(element);
+
+        var sent = await head.SeekToEndAsync(At(300), At(299) + Frames(0.5), element);
+
+        sent.Should().BeTrue();
+        element.Seeks.Should().Equal(At(300), At(299) + Frames(0.5));
+        element.Settles.Should().Be(1, "asked with no wait, FFME leaves the frame before the last on screen");
+    }
+
+    [Fact]
+    public async Task A_last_frame_not_yet_there_is_asked_for_again()
+    {
+        var element = new FakeFfme { LandsShort = 1 };
+        var head = Opened(element);
+
+        await head.SeekToEndAsync(At(300), At(299) + Frames(0.5), element);
+
+        element.Seeks.Should().Equal(At(300), At(299) + Frames(0.5), At(299) + Frames(0.5));
+        element.Position.Should().Be(At(299) + Frames(0.5));
+    }
+
+    [Fact]
+    public async Task A_last_frame_that_never_shows_is_given_up_after_three_asks()
+    {
+        var element = new FakeFfme { LandsShort = 100 };
+        var head = Opened(element);
+
+        await head.SeekToEndAsync(At(300), At(299) + Frames(0.5), element);
+
+        element.Seeks.Should().HaveCount(4, "the end and three asks for the last frame");
+    }
+
+    [Fact]
+    public async Task While_playing_the_pictures_end_is_asked_for_once()
+    {
+        var element = new FakeFfme { IsPlaying = true };
+        var head = Opened(element);
+
+        await head.SeekToEndAsync(At(300), At(299) + Frames(0.5), element);
+
+        element.Seeks.Should().Equal(At(300));
+    }
+
+    [Fact]
+    public async Task A_refused_seek_to_the_end_is_not_followed_by_another()
+    {
+        var element = new FakeFfme { Refuses = true };
+        var head = Opened(element);
+
+        var sent = await head.SeekToEndAsync(At(300), At(299) + Frames(0.5), element);
+
+        sent.Should().BeFalse();
+        element.Seeks.Should().Equal(At(300));
+    }
+
+    [Fact]
+    public async Task A_file_replaced_during_the_seek_to_the_end_gets_no_second_seek()
+    {
+        var element = new FakeFfme();
+        var head = Opened(element);
+        element.Meanwhile = head.Reset;
+
+        await head.SeekToEndAsync(At(300), At(299) + Frames(0.5), element);
+
+        element.Seeks.Should().Equal(At(300));
     }
 
     private static PreviewHeadSeek Opened(FakeFfme element, bool secondKnown = true)

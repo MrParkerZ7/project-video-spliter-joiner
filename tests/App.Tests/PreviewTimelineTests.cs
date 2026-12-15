@@ -303,6 +303,43 @@ public class PreviewTimelineTests
         return timeline;
     }
 
+    // T-310: FFME ends a seek before the decoder has given up its last frame, so these name where to ask again.
+    [Theory]
+    [InlineData(2.0)]     // inside the last frame
+    [InlineData(2.024)]   // the picture's end
+    [InlineData(5.0)]     // past it
+    public void A_seek_into_the_last_frame_or_past_it_names_a_time_inside_that_frame(double target)
+    {
+        var timeline = OpenStream("mpegts", 1.443, 2, 7.732, Video(1.467, 2), Audio(1.443, 7.732));
+
+        timeline.Seek(S(target));
+
+        // Half a frame before the picture's end, in the element's own timestamps (the picture ends at 3.467 s).
+        timeline.LastFrameSeek.Should().NotBeNull();
+        timeline.LastFrameSeek!.Value.Should().BeCloseTo(S(3.467 - (0.5 / 30)), TimeSpan.FromMilliseconds(1));
+    }
+
+    [Fact]
+    public void A_seek_before_the_last_frame_names_no_second_place()
+    {
+        var timeline = OpenStream("mpegts", 1.443, 2, 7.732, Video(1.467, 2), Audio(1.443, 7.732));
+        timeline.Seek(S(5));
+
+        timeline.Seek(S(1.9));
+
+        timeline.LastFrameSeek.Should().BeNull("the next seek clears it");
+    }
+
+    [Fact]
+    public void A_file_whose_sound_ends_with_its_picture_names_no_second_place()
+    {
+        var timeline = OpenStream("mpegts", 1.443, 10, 10.023, Video(1.467, 10), Audio(1.443, 9.961));
+
+        timeline.Seek(S(10.023));
+
+        timeline.LastFrameSeek.Should().BeNull();
+    }
+
     [Fact]
     public void A_transport_stream_reports_and_takes_times_from_the_start_of_the_file()
     {

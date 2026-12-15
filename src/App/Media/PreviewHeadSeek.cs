@@ -76,6 +76,9 @@ public sealed class PreviewHeadSeek
     // FFME ends a seek as soon as its own target is decoded and fills the rest of the cache afterwards.
     private const int NearTries = 4;
 
+    // T-310: how often the last frame is asked for. Asked with no wait in between, FFME leaves the frame before it on screen.
+    private const int EndTries = 3;
+
     // FFME's step jumps only where its early seek goes before the first frame: from the first 5 frames, this many frames or
     // more, to the second keyframe. A long frame of a variable frame rate is a step like any other.
     private const int JumpFrames = 3;
@@ -157,6 +160,36 @@ public sealed class PreviewHeadSeek
         {
             file.ReadFromStart(false);
         }
+    }
+
+    /// <summary>
+    /// T-310 — seek to <paramref name="target"/>, at the picture's end, then to <paramref name="inside"/> its last frame. FFME
+    /// ends a seek before the decoder has given up that frame, and on these streams asking for the same place again does not
+    /// reach it; after a short wait it is cached, and asked for until the position says it is shown. Playing, FFME runs on to
+    /// it by itself.
+    /// </summary>
+    public async Task<bool> SeekToEndAsync(TimeSpan target, TimeSpan inside, IHeadSeekElement element)
+    {
+        ArgumentNullException.ThrowIfNull(element);
+
+        var file = _file;
+        var sent = await SeekAsync(target, element).ConfigureAwait(true);
+        for (var attempt = 1; attempt <= EndTries && sent && file == _file && !element.IsPlaying; attempt++)
+        {
+            await element.Settle(attempt).ConfigureAwait(true);
+            if (file != _file || element.IsPlaying)
+            {
+                break;
+            }
+
+            sent = await SeekAsync(inside, element).ConfigureAwait(true);
+            if (element.Landed >= inside - Tolerance)
+            {
+                break;
+            }
+        }
+
+        return sent;
     }
 
     /// <summary>

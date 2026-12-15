@@ -54,6 +54,9 @@ public sealed class PreviewTimeline
 
     private TimeSpan? _held;
 
+    // T-310: one picture frame, only for a file whose sound runs past the picture.
+    private TimeSpan _frame;
+
     // T-302: what is taken off the element's timestamps (zero for every file but a transport or program stream).
     private TimeSpan _start;
 
@@ -68,6 +71,13 @@ public sealed class PreviewTimeline
 
     /// <summary>True while the playhead is held past the picture.</summary>
     public bool IsPastPicture => _held is not null;
+
+    /// <summary>
+    /// T-310 — after a <see cref="Seek"/> into the picture's last frame or past it, a time half a frame before the picture's
+    /// end, in the element's own timestamps: where to ask a second time, since FFME ends a seek before the decoder has given up
+    /// that frame. Null after every other seek, and for a file whose sound does not run past its picture.
+    /// </summary>
+    public TimeSpan? LastFrameSeek { get; private set; }
 
     /// <summary>
     /// Take the newly opened file's figures. <paramref name="writer"/> is the container's <c>encoder</c> tag,
@@ -118,6 +128,8 @@ public sealed class PreviewTimeline
         Duration = containerDuration > natural ? containerDuration : natural;
         PictureEnd = pictureEnd;
 
+        _frame = TimeSpan.FromSeconds(1 / (picture.Fps > 0 ? picture.Fps : 30));
+
         var back = picture.Fps > 0 ? TimeSpan.FromSeconds(1.5 / picture.Fps) : TimeSpan.Zero;
         var at = pictureEnd - (back > GrabGuard ? back : GrabGuard);
         LastFrameAt = at > TimeSpan.Zero ? at : TimeSpan.Zero;
@@ -129,7 +141,9 @@ public sealed class PreviewTimeline
         Duration = null;
         PictureEnd = null;
         LastFrameAt = null;
+        LastFrameSeek = null;
         _held = null;
+        _frame = TimeSpan.Zero;
         _start = TimeSpan.Zero;
     }
 
@@ -147,6 +161,8 @@ public sealed class PreviewTimeline
     /// <summary>Note a seek to <paramref name="target"/> and return where the element is to go for it, in its own timestamps.</summary>
     public TimeSpan Seek(TimeSpan target)
     {
+        LastFrameSeek = PictureEnd is { } last && target >= last - _frame ? last + _start - (_frame / 2) : null;
+
         if (PictureEnd is { } end && target > end)
         {
             _held = target;
