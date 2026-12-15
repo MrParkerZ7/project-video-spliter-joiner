@@ -767,16 +767,16 @@ public sealed class PlayerViewModel : ObservableObject
     /// fires the click-point <c>Value</c> change (→ <see cref="Position"/> setter → BeginSeek) AND a
     /// zero-distance thumb drag whose release (<see cref="EndUserScrub"/>) issues a second BeginSeek to
     /// the SAME point. If a seek to the same target is already in flight (hold still armed, not yet
-    /// released by <see cref="OnSeeked"/>) within <see cref="SeekTolerance"/>, the redundant second
-    /// seek is skipped so a click converges on exactly ONE seek. This never suppresses a distinct
-    /// target (a real drag issues converging DISTINCT targets, gated by the T-051 dead-band) — only a
-    /// duplicate of the in-flight seek is collapsed. The display re-pin is a no-op (already at target).</para>
+    /// released by <see cref="OnSeeked"/>), the redundant second seek is skipped so a click converges on
+    /// exactly ONE seek. "The same" is <see cref="ScrubDeadBand"/>, not <see cref="SeekTolerance"/>
+    /// (T-309): a release, a preview or a jump NEAR the seek in flight is where the user asked to be, and
+    /// skipping it left the preview on the earlier frame. The display re-pin is a no-op (already at target).</para>
     /// </summary>
     private void BeginSeek(TimeSpan target)
     {
-        // Dedupe: a duplicate of the seek already in flight (same target within tolerance) is the
-        // click's second (drag-completed) seek chasing its first (Value-change) seek — skip it.
-        if (_seeking && Within(target, _seekTarget, SeekTolerance))
+        // Dedupe: a duplicate of the seek already in flight is the click's second (drag-completed) seek
+        // chasing its first (Value-change) seek — skip it.
+        if (_seeking && Within(target, _seekTarget, ScrubDeadBand))
         {
             return;
         }

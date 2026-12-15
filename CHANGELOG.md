@@ -21,6 +21,9 @@ goal; `0.1.0` is the first end-to-end, shippable cut.
   starting from 0:00 each time. A video with no intro-end still opens at the start.
 
 ### Fixed
+- **Letting go of the scrub bar close to where the preview is still seeking now lands where you let go.** A release,
+  a drag or a jump within a quarter of a second of a seek still running was ignored, and the preview stayed on the
+  earlier frame.
 - **The first seconds of a `.ts` or `.mpg` video can now be previewed.** Jump to start, Stop, a click or a drag there and
   a step back one frame left the old picture on screen, landed a keyframe late or showed the wrong picture. The preview now
   reads that stretch from the start of the file. Cuts were never affected.

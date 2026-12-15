@@ -696,6 +696,61 @@ public sealed class PlayerViewModelTests
         player.Seeks[^1].Should().Be(TimeSpan.FromSeconds(20));
     }
 
+    // ---- A target NEAR the seek in flight is not the same target (T-309) ----------------------
+
+    [Fact]
+    public void EndUserScrub_ReleasedNearTheSeekInFlight_SeeksTheReleasedPosition()
+    {
+        var (vm, player) = BuildReady(60);
+
+        vm.BeginUserScrub();
+        vm.ScrubPreview(TimeSpan.FromSeconds(0.2));   // in flight
+        vm.EndUserScrub(0.1);                         // released 0.1 s from it
+
+        player.Seeks.Should().Equal(TimeSpan.FromSeconds(0.2), TimeSpan.FromSeconds(0.1));
+
+        player.RaiseSeeked(TimeSpan.FromSeconds(0.2));          // the earlier seek lands
+        player.RaisePositionChanged(TimeSpan.FromSeconds(0.1)); // then the release, reported as the player does:
+        player.RaiseSeeked(TimeSpan.FromSeconds(0.1));          // position first, then Seeked
+        vm.Position.Should().Be(TimeSpan.FromSeconds(0.1));
+    }
+
+    [Fact]
+    public void ScrubPreview_NearAClickStillInFlight_IsSought()
+    {
+        var (vm, player) = BuildReady(60);
+
+        vm.PositionSeconds = 10;                      // a click, not landed yet
+        vm.BeginUserScrub();
+        vm.ScrubPreview(TimeSpan.FromSeconds(10.1));
+
+        player.Seeks.Should().Equal(TimeSpan.FromSeconds(10), TimeSpan.FromSeconds(10.1));
+    }
+
+    [Fact]
+    public void Scrub_NearTheSeekInFlight_IsSought()
+    {
+        var (vm, player) = BuildReady(60);
+
+        vm.Scrub(TimeSpan.FromSeconds(10));
+        vm.Scrub(TimeSpan.FromSeconds(10.1));         // e.g. a marker close to the last one
+
+        player.Seeks.Should().Equal(TimeSpan.FromSeconds(10), TimeSpan.FromSeconds(10.1));
+    }
+
+    [Fact]
+    public void TrackClickToPoint_ReleaseReadsBackTheSlidersRoundedValue_SeeksOnce()
+    {
+        // The release reads the slider, which holds the position after its trip through TimeSpan ticks.
+        var (vm, player) = BuildReady(60);
+
+        vm.PositionSeconds = 45.123456789;
+        vm.BeginUserScrub();
+        vm.EndUserScrub(vm.PositionSeconds);
+
+        player.Seeks.Should().ContainSingle();
+    }
+
     // ---- User scrub (Position setter → Seek) ------------------------------------------------
 
     [Fact]
