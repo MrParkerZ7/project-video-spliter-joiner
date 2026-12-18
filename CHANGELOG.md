@@ -37,6 +37,8 @@ goal; `0.1.0` is the first end-to-end, shippable cut.
   starting from 0:00 each time. A video with no intro-end still opens at the start.
 
 ### Fixed
+- **Join: dragging a clip row now reorders the list.** Dragging a row showed the no-entry cursor and nothing moved; only
+  the ▲ ▼ buttons worked. A press on a row's ▲ ▼ or Remove button no longer starts a drag, so a shaky click stays a click.
 - **A `.ts` or `.mpg` whose sound runs past the picture now shows the picture's last frame when you go past it.** A
   jump to the end, a click past the picture or a step back from there showed the frame before the last one.
 - **Letting go of the scrub bar close to where the preview is still seeking now lands where you let go.** A release,

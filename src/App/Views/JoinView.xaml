@@ -32,6 +32,7 @@
     <Grid x:Name="RootGrid"
           Margin="8"
           AllowDrop="True"
+          PreviewDragEnter="OnClipDragEnter"
           PreviewDragOver="OnDragOver"
           DragLeave="OnDragLeave"
           Drop="OnDrop">
@@ -60,7 +61,11 @@
                      ItemsSource="{Binding Items}"
                      AllowDrop="True"
                      PreviewMouseLeftButtonDown="OnClipListPreviewMouseLeftButtonDown"
+                     PreviewMouseLeftButtonUp="OnClipListPreviewMouseLeftButtonUp"
+                     LostMouseCapture="OnClipListLostCapture"
                      PreviewMouseMove="OnClipListPreviewMouseMove"
+                     DragEnter="OnClipListDragOver"
+                     DragOver="OnClipListDragOver"
                      Drop="OnClipListDrop">
                 <ListBox.ItemTemplate>
                     <DataTemplate DataType="{x:Type vm:JoinItemViewModel}">

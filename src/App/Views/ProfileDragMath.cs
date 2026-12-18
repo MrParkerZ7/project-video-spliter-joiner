@@ -138,8 +138,9 @@ internal static class ProfileDragMath
            && (Math.Abs(now.X - pressed.X) >= minX || Math.Abs(now.Y - pressed.Y) >= minY);
 
     /// <summary>
-    /// The window's answer to a profile drag (D3). Over the bar it says nothing, so the bar's own handler answers; anywhere
-    /// else it refuses and handles, because an unhandled drag-over is answered "Move" by WPF's default.
+    /// A screen root's answer to an internal reorder drag (D3): a profile chip over Bulk Cut's bar, and since T-317 a clip
+    /// row over Join's list. Over that list it says nothing, so the list's own handler answers; anywhere else it refuses and
+    /// handles, because an unhandled drag-over is answered "Move" by WPF's default.
     /// </summary>
     public static (DragDropEffects? Effects, bool Handled) RootAnswer(bool overBar)
         => overBar ? (null, false) : (DragDropEffects.None, true);

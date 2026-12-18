@@ -1,6 +1,7 @@
 using System.Linq;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
 using System.Windows.Input;
 using System.Windows.Media;
 using Microsoft.Win32;
@@ -54,9 +55,28 @@ public partial class JoinView : UserControl
     {
         // Record the candidate row + start point; the drag itself only begins on PreviewMouseMove
         // once the pointer travels past the system threshold (so clicks / button presses still work).
-        _dragItem = ItemUnder(e.OriginalSource as DependencyObject);
+        var source = e.OriginalSource as DependencyObject;
+
+        // A press on one of the row's buttons is that button's: a drag from it would eat the click and could move the row.
+        _dragItem = IsOnButton(source) ? null : ItemUnder(source);
         _dragStart = e.GetPosition(null);
     }
+
+    // A press that ended without a drag is forgotten. Kept, a later move with the button held (pressed somewhere else)
+    // would drag a row nobody pressed, and since T-317 that drag can drop.
+    private void OnClipListPreviewMouseLeftButtonUp(object sender, MouseButtonEventArgs e) => _dragItem = null;
+
+    private void OnClipListLostCapture(object sender, MouseEventArgs e)
+    {
+        // The list's own capture ending (the release, or another window taking the mouse); not something inside it.
+        if (ReferenceEquals(e.OriginalSource, sender))
+        {
+            _dragItem = null;
+        }
+    }
+
+    /// <summary>Whether a pressed row is still waiting to become a drag.</summary>
+    internal bool HasPressedRow => _dragItem is not null;
 
     private void OnClipListPreviewMouseMove(object sender, MouseEventArgs e)
     {
@@ -84,6 +104,46 @@ public partial class JoinView : UserControl
 
         var data = new DataObject(InternalItemFormat, item);
         DragDrop.DoDragDrop(ClipList, data, DragDropEffects.Move);
+    }
+
+    /// <summary>DragEnter and DragOver on the list: a clip row is answered Move; anything else bubbles on as before.</summary>
+    private void OnClipListDragOver(object sender, DragEventArgs e)
+    {
+        if (!IsClipDrag(e.Data))
+        {
+            return;
+        }
+
+        e.Effects = DragDropEffects.Move;
+        e.Handled = true;
+    }
+
+    private static bool IsClipDrag(IDataObject data) => data.GetDataPresent(InternalItemFormat);
+
+    /// <summary>
+    /// The screen's root also hears a clip drag ENTER: on the first call over a new element WPF raises only DragEnter, and
+    /// left unanswered outside the list it says Move. Clip drags only; a file drag keeps the answer it had.
+    /// </summary>
+    private void OnClipDragEnter(object sender, DragEventArgs e)
+    {
+        if (IsClipDrag(e.Data))
+        {
+            AnswerClipDragAtRoot(e);
+        }
+    }
+
+    // By where the pointer is, the same rule as a profile chip's drag (T-316): over the list the root stays out, so the
+    // list's own handlers hear the drag; anywhere else it refuses. A preview handled here never reaches the list (T-317).
+    private void AnswerClipDragAtRoot(DragEventArgs e)
+    {
+        var (effects, handled) = ProfileDragMath.RootAnswer(
+            BulkCutView.IsWithin(e.OriginalSource as DependencyObject, ClipList));
+        if (effects is { } answer)
+        {
+            e.Effects = answer;
+        }
+
+        e.Handled = handled;
     }
 
     private void OnClipListDrop(object sender, DragEventArgs e)
@@ -127,6 +187,21 @@ public partial class JoinView : UserControl
         return (source as ListBoxItem)?.DataContext as JoinItemViewModel;
     }
 
+    private static bool IsOnButton(DependencyObject? source)
+    {
+        while (source is not null && source is not ListBoxItem)
+        {
+            if (source is ButtonBase)
+            {
+                return true;
+            }
+
+            source = VisualTreeHelper.GetParent(source);
+        }
+
+        return false;
+    }
+
     /// <summary>
     /// Open the Join multiselect file picker and add the chosen clips (T-088). Public so the shared
     /// tab-strip Load button on the MainWindow can drive the active screen's picker without a duplicate
@@ -166,8 +241,14 @@ public partial class JoinView : UserControl
 
     private void OnDragOver(object sender, DragEventArgs e)
     {
-        // Only accept EXTERNAL file drops. A future internal item-reorder drag (T-017) uses a
-        // different payload and must not be hijacked here.
+        // T-317: a clip row being dragged is answered by where the pointer is, and leaves the file-drop scrim and its trace alone.
+        if (IsClipDrag(e.Data))
+        {
+            AnswerClipDragAtRoot(e);
+            return;
+        }
+
+        // Past this point only EXTERNAL file drops are accepted.
         if (e.Data.GetDataPresent(DataFormats.FileDrop)
             && e.Data.GetData(DataFormats.FileDrop) is string[] paths
             && VideoFileFilter.HasAnyVideo(paths))
@@ -200,7 +281,7 @@ public partial class JoinView : UserControl
             return;
         }
 
-        // Only handle external FileDrop payloads; ignore non-FileDrop so a future internal
+        // Only handle external FileDrop payloads; ignore non-FileDrop so the internal
         // item-reorder drag (T-017) is not intercepted.
         if (!e.Data.GetDataPresent(DataFormats.FileDrop)
             || e.Data.GetData(DataFormats.FileDrop) is not string[] paths)

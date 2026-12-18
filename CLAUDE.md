@@ -225,6 +225,9 @@ A .NET 8 WPF app that splits and joins video **without re-encoding**. See [READM
   **Internal vs external drags are distinguished by payload type** (`typeof(JoinItemViewModel)` =
   reorder, `DataFormats.FileDrop` = external add; on Bulk Cut's profile bar `typeof(CutProfile)` = profile reorder), never by
   guessing — preserve that when touching the Join or Bulk Cut drop handlers. Do not add new drop-side business logic; wire it through the existing VM entry points.
+  A screen root that answers drags on `PreviewDragOver` must stay out of an internal drag over its own list
+  (`ProfileDragMath.RootAnswer`) and answer `PreviewDragEnter` too: a handled preview silently kills the list's drop, which is
+  why Join's row drag never worked (T-317). Test a drag through WPF's drop target (`tests/App.Tests/OleDrag.cs`), not only the VM.
 
 ## Rebuild before reporting a UI fix done
 
