@@ -239,8 +239,9 @@ so the reported bug looked untouched and had to be reported twice.
 until the app has been **rebuilt and relaunched**, and the change observed:
 
 ```
-powershell -File packaging/package.ps1     # rebuild what the user runs
-# then stop the stale instance and launch dist/publish/VideoSplitJoiner.App.exe
+# 1. close the running app: it locks dist/publish, and package.ps1 refuses to run while anything runs from there
+powershell -File packaging/package.ps1     # 2. rebuild what the user runs
+# 3. launch dist/publish/VideoSplitJoiner.App.exe
 ```
 
 Tests prove the logic; only a rebuild proves the user can reach it.

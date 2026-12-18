@@ -19,6 +19,9 @@
     The <Version> is read from Directory.Build.props. Every step echoes; the script fails
     loudly (throws) if the ffmpeg source is missing — with a pointer to the fetch script.
 
+    It refuses to run while anything runs from dist/publish/ (the app, or its ffmpeg), and deletes nothing:
+    close the app first.
+
     Note: ffmpeg binaries are NOT committed to the repo. They are copied in here at package
     time from -FfmpegSource. See THIRD-PARTY-NOTICES.md for the GPL licensing caveat.
 
@@ -63,6 +66,21 @@ if ([string]::IsNullOrWhiteSpace($FfmpegSource)) {
 }
 
 Write-Step "Repo root: $RepoRoot"
+
+# --- Refuse while anything runs from the publish folder (T-320) ---------------
+# The clean step below deletes that folder file by file. A running exe stops it only after ffmpeg/, LICENSE and
+# the notices are already gone, and the open window can then not split, join or preview. So look first, before
+# anything is deleted. An app whose path cannot be read (run as administrator) counts too.
+$PublishRoot = [System.IO.Path]::GetFullPath($PublishDir).TrimEnd('\') + '\'
+$Running = @(Get-Process | Where-Object {
+    ($_.Path -and $_.Path.StartsWith($PublishRoot, [System.StringComparison]::OrdinalIgnoreCase)) -or
+    (-not $_.Path -and $_.ProcessName -eq 'VideoSplitJoiner.App')
+})
+if ($Running.Count -gt 0) {
+    $Who = ($Running | ForEach-Object { "$($_.ProcessName) (PID $($_.Id))" }) -join ', '
+    Write-Host "Not packaged and nothing deleted: $Who is running from '$PublishDir'. Close it, then run this again." -ForegroundColor Red
+    exit 1
+}
 
 # --- Read <Version> from Directory.Build.props -------------------------------
 if (-not (Test-Path $PropsFile)) { throw "Directory.Build.props not found at '$PropsFile'." }
