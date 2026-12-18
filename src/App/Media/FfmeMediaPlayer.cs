@@ -2,7 +2,6 @@ using System;
 using System.Diagnostics;
 using System.Linq;
 using System.Runtime.CompilerServices;
-using System.Threading;
 using System.Threading.Tasks;
 using Unosquare.FFME;
 using Unosquare.FFME.Common;
@@ -26,7 +25,7 @@ namespace VideoSplitJoiner.App.Media;
 /// WPF <c>MediaElementPlayer</c> — there is no <c>DispatcherTimer</c>. This impl is thin WPF plumbing
 /// and cannot run headlessly, so it is NOT unit-tested; it only has to compile. Playback is verified
 /// live on a real desktop via <c>app-run</c>. The decisions it takes are in WPF-free classes that are
-/// tested: <see cref="MediaOpenGate"/>, <see cref="MediaOpenSender"/>, <see cref="PreviewTimeline"/>.
+/// tested: <see cref="MediaOpenGate"/>, <see cref="MediaOpenSender"/>, <see cref="MediaCloseSender"/>, <see cref="PreviewTimeline"/>.
 /// </remarks>
 public sealed class FfmeMediaPlayer : IMediaPlayer, IReopenTarget
 {
@@ -59,7 +58,7 @@ public sealed class FfmeMediaPlayer : IMediaPlayer, IReopenTarget
     private readonly IHeadKeyframeProbe? _keyframes;
     private string? _path;
 
-    // T-132: the stream backing a Uri-less open, held so Unload can release the file handle.
+    // T-132: the stream backing a Uri-less open. Once replaced or unloaded it goes to the close sender, which releases it.
     private FileMediaInputStream? _inputStream;
 
     // ---- Close→Open lifecycle guard (T-080) -------------------------------------------------
@@ -78,11 +77,11 @@ public sealed class FfmeMediaPlayer : IMediaPlayer, IReopenTarget
     // raises MediaReady). WPF-free and unit-tested as MediaOpenGate; this class feeds it the element's events.
     private readonly MediaOpenGate _openGate;
 
-    // T-289: how many MediaFailed events the element has raised, read around an open to tell a refusal from a reported failure.
-    private int _failureCount;
-
     // T-289: sends each open and sends a refused one again. WPF-free and unit-tested as MediaOpenSender.
     private readonly MediaOpenSender _openSender;
+
+    // T-290: sends each Unload's Close, sends a refused one again, and releases a stream once the element has let go of it.
+    private readonly MediaCloseSender _closeSender;
 
     /// <summary>
     /// Create an unattached player; call <see cref="Attach"/> once the element exists. <paramref name="keyframes"/> says where
@@ -97,8 +96,9 @@ public sealed class FfmeMediaPlayer : IMediaPlayer, IReopenTarget
             _openGate,
             _reopenGuard,
             delay: Task.Delay,
-            failureCount: () => Volatile.Read(ref _failureCount),
+            failureCount: () => _openGate.FailureCount,
             fail: RaiseFailed);
+        _closeSender = new MediaCloseSender(_reopenGuard, delay: Task.Delay, holdsMedia: HoldsMedia, fail: RaiseFailed);
     }
 
     /// <summary>Create a player already bound to <paramref name="element"/>.</summary>
@@ -300,6 +300,7 @@ public sealed class FfmeMediaPlayer : IMediaPlayer, IReopenTarget
                     // LoadedBehavior=Manual means Open loads + shows the first frame without playing;
                     // the MediaOpened event then supplies the duration. T-288: tell the gate which open this is
                     // first, so the late MediaOpened of a superseded one is never mistaken for it.
+                    RetireStream();
                     _openGate.Sent(gen, source);
                     SendOpen(gen, () => _element!.Open(source));
                     return;
@@ -316,7 +317,16 @@ public sealed class FfmeMediaPlayer : IMediaPlayer, IReopenTarget
     /// number of times, and reports the failure when the attempts are spent. The first send happens before this returns.
     /// </summary>
     private void SendOpen(long gen, Func<ConfiguredTaskAwaitable<bool>> open) =>
-        _ = _openSender.SendAsync(gen, async () => await open(), () => _element is not null);
+        _ = _openSender.SendAsync(gen, () => _closeSender.TrackOpen(Ask(open)), () => _element is not null);
+
+    private static async Task<bool> Ask(Func<ConfiguredTaskAwaitable<bool>> command) => await command();
+
+    // T-132/T-290: the element may still be reading the outgoing stream, so it is released later, not here.
+    private void RetireStream()
+    {
+        _closeSender.Retire(_inputStream);
+        _inputStream = null;
+    }
 
     /// <summary>
     /// Open <paramref name="path"/> through <see cref="FileMediaInputStream"/> (T-132) for files whose
@@ -341,9 +351,9 @@ public sealed class FfmeMediaPlayer : IMediaPlayer, IReopenTarget
             return false;
         }
 
-        // The element owns the stream once opened; keep the reference so Unload can release the handle
+        // The element owns the stream once opened; keep the reference so the handle is released after the element lets go
         // (a held handle on the source would also block a later cut over the same file).
-        _inputStream?.Dispose();
+        RetireStream();
         _inputStream = stream;
         _openGate.Sent(gen, stream.StreamUri);   // T-288: a stream open is told apart by its own StreamUri
         SendOpen(gen, () => _element!.Open(stream));
@@ -570,16 +580,19 @@ public sealed class FfmeMediaPlayer : IMediaPlayer, IReopenTarget
 
         // Close the media (async, like the other transport calls) so the decode stops and the
         // preview surface goes blank. FFME's Source DP is read-only (driven by Open/Close), so Close
-        // is the surface-blanking path; on completion surface a PositionChanged so listeners refresh.
-        Run(() => _element.Close(), () =>
-        {
-            // T-132: release the file handle a Uri-less open took. Holding it would keep the source
-            // locked, which would also block a later cut over the same file.
-            _inputStream?.Dispose();
-            _inputStream = null;
-            PositionChanged?.Invoke(this, EventArgs.Empty);
-        });
+        // is the surface-blanking path; once it has closed, surface a PositionChanged so listeners refresh.
+        // T-290: FFME refuses a Close while an open over a loaded file (or another close) runs, so the sender looks at the
+        // result and sends it again; a stream a Uri-less open took is released only once the element has let go (T-132).
+        RetireStream();
+        _ = _closeSender.SendAsync(
+            _reopenGuard.Generation,
+            () => Ask(() => _element!.Close()),
+            () => PositionChanged?.Invoke(this, EventArgs.Empty));
     }
+
+    // T-290: a file is open, or one is being opened or closed.
+    private bool HoldsMedia() =>
+        _element is { } element && (element.IsOpen || element.IsOpening || element.IsClosing || element.IsChanging);
 
     public void StepFrame(int direction)
     {
@@ -822,7 +835,11 @@ public sealed class FfmeMediaPlayer : IMediaPlayer, IReopenTarget
 
     private void OnMediaFailed(object? sender, MediaFailedEventArgs e)
     {
-        Interlocked.Increment(ref _failureCount);
-        RaiseFailed(e.ErrorException?.Message ?? "The video could not be played.");
+        // T-290: the failure of an earlier open's file is not this one's: it is not shown, and it does not stop this one's retry.
+        var reason = e.ErrorException?.Message;
+        if (_openGate.OnFailed(reason))
+        {
+            RaiseFailed(reason ?? string.Empty);
+        }
     }
 }

@@ -41,7 +41,7 @@ public sealed class MediaOpenSenderTests
                     OnDelay?.Invoke(Delays.Count);
                     return Task.CompletedTask;
                 },
-                failureCount: () => Failures,
+                failureCount: () => Failures + Gate.FailureCount,
                 fail: m => Reported.Add(m));
             Generation = Guard.RequestOpen();
             Gate.Sent(Generation, A);
@@ -55,7 +55,7 @@ public sealed class MediaOpenSenderTests
 
         public MediaOpenSender Sender { get; }
 
-        public long Generation { get; }
+        public long Generation { get; set; }
 
         public int Failures { get; set; }
 
@@ -169,6 +169,24 @@ public sealed class MediaOpenSenderTests
         await rig.SendWith(false, true);
 
         rig.Calls.Should().Be(1);
+        rig.Reported.Should().BeEmpty();
+    }
+
+    [Trait("serves-spec", "SPEC-013")]
+    [Fact]
+    public async Task AnEarlierOpensFailure_LandingDuringThePause_DoesNotStopTheRetry()
+    {
+        // T-290: file X failed, its event waits on a busy UI thread; the next open is refused and the event lands in its pause.
+        var rig = new Rig();
+        rig.Generation = rig.Guard.RequestOpen();
+        rig.Gate.Sent(rig.Generation, new Uri(@"file:///C:/videos/b.mp4"));
+        var shown = true;
+        rig.OnDelay = _ => shown = rig.Gate.OnFailed($"Could not open '{A.LocalPath}'. Error -2: No such file or directory");
+
+        await rig.SendWith(false, true);
+
+        rig.Calls.Should().Be(2, "the failure was the earlier file's: this refused open is still sent again");
+        shown.Should().BeFalse();
         rig.Reported.Should().BeEmpty();
     }
 

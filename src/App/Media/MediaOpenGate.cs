@@ -47,6 +47,9 @@ public sealed class MediaOpenGate
     /// </summary>
     private const int MaxSupersededTokens = 8;
 
+    /// <summary>How many earlier opens' addresses are remembered, to tell their <c>MediaFailed</c> from the newest open's (T-290).</summary>
+    private const int MaxEarlierSources = 8;
+
     /// <summary>
     /// How many times in all one open is sent to FFME when it keeps refusing it (T-289). FFME runs one direct command at a time and
     /// refuses an <c>Open</c> issued while the previous open's command is still finishing (<c>Open</c> returns <c>false</c> with no
@@ -63,6 +66,8 @@ public sealed class MediaOpenGate
     private readonly MediaReopenGuard _guard;
     private readonly object _lock = new();
     private readonly List<object> _superseded = new();
+    private readonly List<Uri> _earlierSources = new();
+    private int _failureCount;
 
     private object? _openingToken;
     private bool _openingRaised;
@@ -92,6 +97,8 @@ public sealed class MediaOpenGate
 
         lock (_lock)
         {
+            RememberSource();
+
             // The open that was in flight is replaced: its MediaOpened, if it is still to be delivered, is not this one's.
             if (_openingToken is not null)
             {
@@ -239,6 +246,7 @@ public sealed class MediaOpenGate
     {
         lock (_lock)
         {
+            RememberSource();
             _generation = 0;
             _source = null;
             _opened = false;
@@ -254,6 +262,38 @@ public sealed class MediaOpenGate
 
             _openingToken = null;
             _openingRaised = false;
+        }
+    }
+
+    /// <summary>How many <c>MediaFailed</c> events <see cref="OnFailed"/> has taken as the newest open's (T-289, T-290).</summary>
+    public int FailureCount
+    {
+        get
+        {
+            lock (_lock)
+            {
+                return _failureCount;
+            }
+        }
+    }
+
+    /// <summary>
+    /// The element raised <c>MediaFailed</c> with <paramref name="message"/> (T-290). False when it is an earlier open's: it names a
+    /// file sent before, not the newest open's (FFME's open error quotes the path: <c>Could not open '…'</c>). Such a failure can be
+    /// delivered after the next open was sent; it is then neither counted (it would stop that open's retry) nor to be shown.
+    /// A failure that names no known file is counted and shown.
+    /// </summary>
+    public bool OnFailed(string? message)
+    {
+        lock (_lock)
+        {
+            if (IsAnEarlierOpens(message))
+            {
+                return false;
+            }
+
+            _failureCount++;
+            return true;
         }
     }
 
@@ -286,6 +326,43 @@ public sealed class MediaOpenGate
 
         return false;
     }
+
+    /// <summary>Keep the address of the open about to be replaced or unloaded; called with the lock held.</summary>
+    private void RememberSource()
+    {
+        if (_source is null)
+        {
+            return;
+        }
+
+        if (_earlierSources.Count >= MaxEarlierSources)
+        {
+            _earlierSources.RemoveAt(0);
+        }
+
+        _earlierSources.Add(_source);
+    }
+
+    /// <summary>See <see cref="OnFailed"/>; called with the lock held.</summary>
+    private bool IsAnEarlierOpens(string? message)
+    {
+        if (string.IsNullOrEmpty(message))
+        {
+            return false;
+        }
+
+        if (_source is not null && _guard.IsCurrent(_generation) && Names(message, _source))
+        {
+            return false;
+        }
+
+        // The last sent counts as earlier too once a newer request or an unload has moved the guard on.
+        return (_source is not null && !_guard.IsCurrent(_generation) && Names(message, _source))
+            || _earlierSources.Exists(source => Names(message, source));
+    }
+
+    private static bool Names(string message, Uri source) =>
+        message.Contains("'" + (source.IsFile ? source.LocalPath : source.OriginalString) + "'", StringComparison.OrdinalIgnoreCase);
 
     /// <summary>Called with the lock held.</summary>
     private bool IsTheOpenSent(Uri? eventSource)

@@ -614,6 +614,113 @@ public sealed class MediaOpenGateTests
         total.Should().BeLessThan(TimeSpan.FromSeconds(5), "and a refusal that never ends is reported soon enough");
     }
 
+    // ---- MediaFailed: an earlier open's failure is not the newest open's (T-290) ---------------
+
+    private static string CouldNotOpen(Uri source) =>
+        $"Could not open '{(source.IsFile ? source.LocalPath : source.OriginalString)}'. Error -1094995529: Invalid data found when processing input";
+
+    [Trait("serves-spec", "SPEC-013")]
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData("Decoding failed.")]
+    public void AFailureNamingNoFile_IsCounted(string? message)
+    {
+        var (guard, gate) = Build();
+        Send(guard, gate, A);
+        Send(guard, gate, B);
+
+        gate.OnFailed(message).Should().BeTrue("it cannot be told apart, so it is shown");
+        gate.FailureCount.Should().Be(1);
+    }
+
+    [Trait("serves-spec", "SPEC-013")]
+    [Fact]
+    public void AFailureNamingTheNewestOpensFile_IsCounted()
+    {
+        var (guard, gate) = Build();
+        Send(guard, gate, A);
+        Send(guard, gate, B);
+
+        gate.OnFailed(CouldNotOpen(B)).Should().BeTrue();
+        gate.FailureCount.Should().Be(1);
+    }
+
+    [Trait("serves-spec", "SPEC-013")]
+    [Fact]
+    public void AFailureNamingAnEarlierOpensFile_IsNeitherCountedNorReported()
+    {
+        var (guard, gate) = Build();
+        Send(guard, gate, A);
+        Send(guard, gate, B);
+
+        gate.OnFailed(CouldNotOpen(A)).Should().BeFalse();
+        gate.FailureCount.Should().Be(0);
+    }
+
+    [Trait("serves-spec", "SPEC-013")]
+    [Fact]
+    public void AFailureOfTheLastSentFile_AfterANewerRequest_IsAnEarlierOpens()
+    {
+        var (guard, gate) = Build();
+        Send(guard, gate, A);
+        guard.RequestOpen();   // B is queued, not yet sent
+
+        gate.OnFailed(CouldNotOpen(A)).Should().BeFalse();
+    }
+
+    [Trait("serves-spec", "SPEC-013")]
+    [Fact]
+    public void AFailureOfAnUnloadedFile_IsNotReported()
+    {
+        var (guard, gate) = Build();
+        Send(guard, gate, A);
+        guard.NotifySuperseded();
+        gate.Reset();
+
+        gate.OnFailed(CouldNotOpen(A)).Should().BeFalse("the screen was cleared");
+    }
+
+    [Trait("serves-spec", "SPEC-013")]
+    [Fact]
+    public void AFailureNamingTheSameFileAsAnEarlierOpen_IsCounted()
+    {
+        var (guard, gate) = Build();
+        Send(guard, gate, A);
+        Send(guard, gate, B);
+        Send(guard, gate, A);
+
+        gate.OnFailed(CouldNotOpen(A)).Should().BeTrue();
+    }
+
+    [Trait("serves-spec", "SPEC-013")]
+    [Fact]
+    public void AStreamOpensFailure_IsToldByItsStreamAddress()
+    {
+        var (guard, gate) = Build();
+        var stream = new Uri("vsj-stream://local/0f8e");
+        Send(guard, gate, stream);
+        Send(guard, gate, B);
+
+        gate.OnFailed(CouldNotOpen(stream)).Should().BeFalse();
+    }
+
+    [Trait("serves-spec", "SPEC-013")]
+    [Fact]
+    public void OnlyTheLatestEarlierOpensAreRemembered()
+    {
+        var (guard, gate) = Build();
+        Send(guard, gate, A);
+        for (var i = 0; i < 8; i++)
+        {
+            Send(guard, gate, new Uri($@"C:\videos\{i}.mp4"));
+        }
+
+        Send(guard, gate, B);
+
+        gate.OnFailed(CouldNotOpen(A)).Should().BeTrue("too old to be told apart, so it is shown");
+    }
+
     // ---- Guards -----------------------------------------------------------------------------
 
     [Trait("serves-spec", "SPEC-013")]
