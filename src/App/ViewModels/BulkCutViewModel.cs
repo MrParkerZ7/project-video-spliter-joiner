@@ -3411,6 +3411,12 @@ public sealed class BulkCutViewModel : ObservableObject
     internal Task PendingPictureRefresh =>
         _pictureRefreshes.Count == 0 ? Task.CompletedTask : Task.WhenAll(_pictureRefreshes.Values.ToList());
 
+    /// <summary>
+    /// T-301 — why the last picture re-take changed nothing; null when it landed or none ran. The re-take is silent to
+    /// the user (I66), so this is what a failing test prints.
+    /// </summary>
+    internal string? PictureRefreshDiscard { get; private set; }
+
     /// <summary>The picture generation of <paramref name="profileName"/> (case-insensitive); 0 before its first change.</summary>
     internal long PictureGeneration(string profileName) =>
         _pictureGenerations.TryGetValue(profileName, out var generation) ? generation : 0;
@@ -3499,6 +3505,7 @@ public sealed class BulkCutViewModel : ObservableObject
     /// </summary>
     private async Task RefreshPictureAsync(string profileName, string videoPath, TimeSpan time, long generation)
     {
+        PictureRefreshDiscard = null;
         try
         {
             string? frame;
@@ -3509,8 +3516,9 @@ public sealed class BulkCutViewModel : ObservableObject
                     .GetExactThumbnailAsync(videoPath, time, ProfileThumbnailWidth, CancellationToken.None)
                     .ConfigureAwait(true);
             }
-            catch
+            catch (Exception ex)
             {
+                PictureRefreshDiscard = $"the grab threw: {ex.Message}";
                 return; // silent, like the automatic default (I66)
             }
 
@@ -3519,6 +3527,9 @@ public sealed class BulkCutViewModel : ObservableObject
                 || PictureGeneration(profileName) != generation
                 || !PictureNeedsRefresh(current.ThumbnailPath))
             {
+                PictureRefreshDiscard = string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"no frame, or the profile or its picture changed (frame '{frame}', generation {PictureGeneration(profileName)} of {generation}, picture width {ImageNormalizer.TryReadPixelWidth(FindPersistedProfile(profileName)?.ThumbnailPath)})");
                 return;
             }
 
@@ -3531,14 +3542,17 @@ public sealed class BulkCutViewModel : ObservableObject
                 {
                     kept = _thumbnailStore.KeepAside(current.Name, oldPath);
                 }
-                catch
+                catch (Exception ex)
                 {
+                    PictureRefreshDiscard = $"the old picture could not be copied aside: {ex.Message}";
                     return; // no copy, no replacement: the old picture stays exactly where it is
                 }
             }
 
-            if (TryAttachThumbnail(current.Name, frame, out _, keepSelection: true) != ThumbnailAttachOutcome.Attached)
+            var outcome = TryAttachThumbnail(current.Name, frame, out var refusal, keepSelection: true);
+            if (outcome != ThumbnailAttachOutcome.Attached)
             {
+                PictureRefreshDiscard = $"the frame could not be attached ({outcome}): {refusal}";
                 // The copy is redundant only if the old picture is verifiably back where it was: the store restores its
                 // asides best-effort, and deleting the copy after a double failure would lose the picture (T-181 review).
                 if (kept is not null && File.Exists(oldPath))

@@ -60,9 +60,12 @@ public sealed class SnapshotProfileThumbnailTests : IDisposable
         // land BETWEEN two snapshots on a loaded machine — SnapPlayer.Open clears the duration, the player stops
         // being ready, and the second snapshot is refused: MovingThePlayhead_AndSnappingAgain failed once in a full
         // suite run for exactly that reason.
+        // T-301: the rows' own chip grabs are parked, so every grab the fake records is the gesture's. Left on their 200 ms
+        // debounce they could land between a test's count and its snapshot on a loaded machine, and be counted with it.
         var vm = new BulkCutViewModel(
             probe, new ThrowingFakeSplitEngine(), thumbs, settings, new FakeBulkTrimEngine(), player,
             thumbnailStore: store,
+            thumbnailDelay: (_, ct) => Task.Delay(Timeout.InfiniteTimeSpan, ct),
             selectionOpenDelay: (_, _) => Task.CompletedTask);
         return (vm, probe, thumbs, settings, player);
     }

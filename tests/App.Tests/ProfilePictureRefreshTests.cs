@@ -773,7 +773,9 @@ public sealed class ProfilePictureRefreshTests : IDisposable
         await pending.WaitAsync(Bound);
 
         rig.Vm.ApplyToAllReport.Should().BeSameAs(second);
-        rig.Vm.ProfilePictureRefreshNote.Should().NotBeNull("the change is named under the latest apply of the profile");
+        // T-301: this failed once with only its name kept. A discard is silent, so the message says which step it was.
+        rig.Vm.ProfilePictureRefreshNote.Should().NotBeNull(
+            "the change is named under the latest apply of the profile (discarded: {0})", rig.Vm.PictureRefreshDiscard ?? "no");
         PixelWidth(Persisted(rig).ThumbnailPath!).Should().Be(640);
     }
 
