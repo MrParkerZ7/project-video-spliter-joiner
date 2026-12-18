@@ -241,7 +241,7 @@ public sealed class BulkTrimEngine : IBulkTrimEngine
             // T-298: with a list that can change during the run, a new output is written beside its name and takes it only
             // once it is whole, after the list is asked again. Null = the row writes its name itself.
             var staged = opts.Output == OutputMode.NewFile && opts.ListedNow is not null
-                ? StagePathFor(effective[i])
+                ? OutputPublisher.StagePathFor(effective[i])
                 : null;
             var writeTo = staged ?? effective[i];
 
@@ -529,59 +529,25 @@ public sealed class BulkTrimEngine : IBulkTrimEngine
     }
 
     /// <summary>
-    /// The name a new output is written under until it is whole (T-298): <c>.vsj-new-&lt;8 hex&gt;&lt;ext&gt;</c> in
-    /// <paramref name="target"/>'s folder, so taking the name is one rename and the container stays the extension's. It
-    /// does not grow with the target's name, so a name near the file system's limit still cuts.
-    /// </summary>
-    private static string StagePathFor(string target) =>
-        Path.Combine(
-            Path.GetDirectoryName(target) ?? string.Empty,
-            ".vsj-new-" + Guid.NewGuid().ToString("N")[..8] + Path.GetExtension(target));
-
-    /// <summary>
     /// Put the whole cut at <paramref name="staged"/> under row <paramref name="row"/>'s name and give the name it took
-    /// (T-298). The list is asked now, not when the run started: a video added since is never written over, and the cut
-    /// takes a numbered name instead. Without Overwrite no file that has appeared there is written over either.
-    /// <para>An output it replaces steps aside under a working name and is deleted only once the cut is in place, so a
-    /// refused rename loses neither. A rename onto the old file is not used: Windows refuses it while another program has
-    /// that file open, even one that lets the file be deleted. A refusal is waited out; one that lasts fails the row.
-    /// <c>Warning</c> names an earlier output that could not be deleted.</para>
+    /// (T-298), by <see cref="OutputPublisher"/>. The list is asked now, not when the run started: a video added since is
+    /// never written over, and the cut takes a numbered name instead. Without Overwrite no file that has appeared there is
+    /// written over either. A refusal that lasts fails the row; <c>Warning</c> names an earlier output that could not be
+    /// deleted.
     /// </summary>
-    private async Task<(string Name, string? Warning)> PublishAsync(
+    private Task<(string Name, string? Warning)> PublishAsync(
         string staged,
         int row,
         IReadOnlyList<BulkTrimItem> items,
         string[] effective,
         bool overwrite,
-        BulkTrimOptions opts)
-    {
-        // The earlier output while it is stepped aside for the cut; null once it is back under its name, or deleted.
-        string? aside = null;
-
-        // Back where it was, unless that is refused too: then it stays aside and the next try begins here.
-        void PutBack()
-        {
-            try
+        BulkTrimOptions opts) =>
+        OutputPublisher.PublishAsync(
+            staged,
+            effective[row],
+            "The cut",
+            () =>
             {
-                Rename(aside!, effective[row]);
-                aside = null;
-            }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-            {
-                // Tried again before the next try, and named in the row's error when none succeeds.
-            }
-        }
-
-        for (var attempt = 0; ; attempt++)
-        {
-            try
-            {
-                if (aside is not null)
-                {
-                    Rename(aside, effective[row]);
-                    aside = null;
-                }
-
                 // Asked on every try: a video can be added while a refusal is waited out.
                 var target = effective[row];
                 var replace = overwrite;
@@ -593,65 +559,10 @@ public sealed class BulkTrimEngine : IBulkTrimEngine
                     replace = false;
                 }
 
-                if (replace && File.Exists(target))
-                {
-                    // A read-only output is left as it is, as a delete would leave it; a rename would not.
-                    if (File.GetAttributes(target).HasFlag(FileAttributes.ReadOnly))
-                    {
-                        throw new UnauthorizedAccessException($"Access to the path '{target}' is denied.");
-                    }
-
-                    var moved = StagePathFor(target);
-                    Rename(target, moved);
-                    aside = moved;
-                }
-
-                Rename(staged, target);
-                var warning = aside is not null && !await TryDeleteSoonAsync(aside).ConfigureAwait(false)
-                    ? $"The earlier output could not be deleted and is at '{aside}'."
-                    : null;
-                return (target, warning);
-            }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-            {
-                if (aside is not null)
-                {
-                    PutBack();
-                }
-
-                if (attempt < TempSweep.Backoff.Count)
-                {
-                    await Task.Delay(TempSweep.Backoff[attempt]).ConfigureAwait(false);
-                    continue;
-                }
-
-                TryDeleteTempFile(staged);
-                var left = File.Exists(staged) ? $" The cut could not be removed and is at '{staged}'." : string.Empty;
-                var old = aside is null ? string.Empty : $" The earlier output is at '{aside}'.";
-                throw new IOException($"Could not write '{effective[row]}': {ex.Message}{old}{left}", ex);
-            }
-        }
-    }
-
-    /// <summary>Delete <paramref name="path"/>, waiting out a program that holds it for a moment. False when it is still there.</summary>
-    private static async Task<bool> TryDeleteSoonAsync(string path)
-    {
-        for (var attempt = 0; ; attempt++)
-        {
-            TryDeleteTempFile(path);
-            if (!File.Exists(path))
-            {
-                return true;
-            }
-
-            if (attempt == TempSweep.Backoff.Count)
-            {
-                return false;
-            }
-
-            await Task.Delay(TempSweep.Backoff[attempt]).ConfigureAwait(false);
-        }
-    }
+                return (target, replace);
+            },
+            Rename,
+            Task.Delay);
 
     /// <summary>
     /// The sibling temp an Exact cut writes before it is swapped onto <paramref name="original"/>:

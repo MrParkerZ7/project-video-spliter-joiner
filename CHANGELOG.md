@@ -37,6 +37,10 @@ goal; `0.1.0` is the first end-to-end, shippable cut.
   starting from 0:00 each time. A video with no intro-end still opens at the start.
 
 ### Fixed
+- **Join: an output that cannot be replaced no longer leaves a large stray file.** With **Overwrite** on and the earlier
+  output read-only or held by another program, the join failed and left the whole joined video beside yours under a long
+  working name. A short hold is now waited out; if it lasts, the join fails, your earlier output is untouched and the
+  working file is removed (or named in the error when it cannot be).
 - **Clear now clears a video that is still loading.** Pressed in the split second while a new video was replacing the one on
   screen, **Clear** left the new video loaded in the preview behind the emptied screen.
 - **A video that cannot be opened no longer has its error laid on the next one.** Choosing a good video right after a broken

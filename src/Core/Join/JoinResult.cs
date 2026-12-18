@@ -15,15 +15,17 @@ namespace VideoSplitJoiner.Core.Join;
 /// <param name="Refusal">The incompatibility report on refusal; null on success.</param>
 /// <param name="LogFilePath">Saved full-log path when an ffmpeg run failed; otherwise null.</param>
 /// <param name="FullStdErr">Complete stderr of the failed ffmpeg run; otherwise null.</param>
+/// <param name="Warning">On success, an earlier output that could not be deleted and where it is; otherwise null.</param>
 public sealed record JoinResult(
     bool Success,
     string? OutputPath,
     CompatReport? Refusal,
     string? LogFilePath = null,
-    string? FullStdErr = null)
+    string? FullStdErr = null,
+    string? Warning = null)
 {
     /// <summary>Create a success result for a written output.</summary>
-    public static JoinResult Ok(string outputPath) => new(true, outputPath, null);
+    public static JoinResult Ok(string outputPath, string? warning = null) => new(true, outputPath, null, Warning: warning);
 
     /// <summary>Create a refusal result carrying the incompatibility report (no file written).</summary>
     public static JoinResult Refused(CompatReport report) => new(false, null, report);

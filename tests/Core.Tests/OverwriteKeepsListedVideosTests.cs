@@ -596,6 +596,271 @@ public sealed class OverwriteKeepsListedVideosTests
         asked.Should().Be(10_000, "the name itself and its forms _2 to _10000");
     }
 
+    // ---- Join: the last step refused (T-304) ----------------------------------------------------
+
+    private static JoinEngine NewJoin(Action? onWait = null) =>
+        new(new WritingJoinRunner(), new CompatibleProbe())
+        {
+            SweepDelay = _ =>
+            {
+                onWait?.Invoke();
+                return Task.CompletedTask;
+            },
+        };
+
+    // The earlier output cannot be replaced: it stays as it was, and no joined file is left under a working name.
+    [Trait("serves-spec", "SPEC-003")]
+    [Theory]
+    [InlineData(true)]  // read-only
+    [InlineData(false)] // open in a program that does not share delete
+    public async Task Join_AnEarlierOutputThatCannotBeReplacedStaysAndNoWorkingFileIsLeft(bool readOnly)
+    {
+        var dir = NewDir();
+        FileStream? held = null;
+        var earlier = Path.Combine(dir, "joined.mp4");
+        try
+        {
+            var one = Write(dir, "one.mp4", "CLIP-ONE");
+            var two = Write(dir, "two.mp4", "CLIP-TWO");
+            Write(dir, "joined.mp4", "AN-EARLIER-OUTPUT");
+            if (readOnly)
+            {
+                File.SetAttributes(earlier, FileAttributes.ReadOnly);
+            }
+            else
+            {
+                held = new FileStream(earlier, FileMode.Open, FileAccess.Read, FileShare.Read);
+            }
+
+            var waits = 0;
+
+            var error = await Record.ExceptionAsync(() => NewJoin(() => waits++)
+                .JoinAsync(new JoinRequest(new[] { one, two }, earlier, Overwrite: true)));
+
+            NamesIn(dir).Should().BeEquivalentTo("one.mp4", "two.mp4", "joined.mp4");
+            error.Should().BeOfType<IOException>().Which.Message.Should().Contain(earlier)
+                .And.NotContain("could not be removed", "the working file went, so the error must not say it stayed");
+            waits.Should().BeGreaterThan(0, "a short hold is waited out before the join gives up");
+            held?.Dispose();
+            File.ReadAllText(earlier).Should().Be("AN-EARLIER-OUTPUT");
+        }
+        finally
+        {
+            held?.Dispose();
+            if (File.Exists(earlier))
+            {
+                File.SetAttributes(earlier, FileAttributes.Normal);
+            }
+
+            Cleanup(dir);
+        }
+    }
+
+    // A scanner holding the earlier output, or the joined file, for a moment is waited out.
+    [Trait("serves-spec", "SPEC-003")]
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Join_AHoldThatEndsIsWaitedOut(bool holdTheWorkingFile)
+    {
+        var dir = NewDir();
+        FileStream? scan = null;
+        try
+        {
+            var one = Write(dir, "one.mp4", "CLIP-ONE");
+            var two = Write(dir, "two.mp4", "CLIP-TWO");
+            var earlier = Write(dir, "joined.mp4", "AN-EARLIER-OUTPUT");
+            var waits = 0;
+
+            // ListedNow is asked just before the result takes its name, so the working file is whole by then.
+            var result = await NewJoin(() =>
+            {
+                waits++;
+                scan?.Dispose();
+            }).JoinAsync(new JoinRequest(new[] { one, two }, earlier, Overwrite: true, ListedNow: () =>
+            {
+                scan ??= new FileStream(
+                    holdTheWorkingFile ? Directory.GetFiles(dir, "*.vsj-join-*").Single() : earlier,
+                    FileMode.Open, FileAccess.Read, FileShare.Read);
+                return Array.Empty<string>();
+            }));
+
+            result.OutputPath.Should().Be(earlier);
+            waits.Should().Be(1);
+            File.ReadAllText(earlier).Should().Be("JOINED");
+            NamesIn(dir).Should().BeEquivalentTo("one.mp4", "two.mp4", "joined.mp4");
+        }
+        finally
+        {
+            scan?.Dispose();
+            Cleanup(dir);
+        }
+    }
+
+    // The joined file is held for good: the earlier output is back as it was, and the error says where the join was left.
+    [Trait("serves-spec", "SPEC-003")]
+    [Fact]
+    public async Task Join_AWorkingFileThatStaysHeldIsNamedAndTheEarlierOutputStays()
+    {
+        var dir = NewDir();
+        FileStream? scan = null;
+        try
+        {
+            var one = Write(dir, "one.mp4", "CLIP-ONE");
+            var two = Write(dir, "two.mp4", "CLIP-TWO");
+            var earlier = Write(dir, "joined.mp4", "AN-EARLIER-OUTPUT");
+            var waits = 0;
+
+            // The hold ends right after the join gives up: the file its error names must not be removed behind it.
+            var engine = NewJoin(() =>
+            {
+                if (++waits > TempSweep.Backoff.Count)
+                {
+                    scan!.Dispose();
+                }
+            });
+
+            var error = await Record.ExceptionAsync(() => engine.JoinAsync(new JoinRequest(
+                new[] { one, two }, earlier, Overwrite: true, ListedNow: () =>
+                {
+                    scan ??= new FileStream(
+                        Directory.GetFiles(dir, "*.vsj-join-*").Single(), FileMode.Open, FileAccess.Read, FileShare.Read);
+                    return Array.Empty<string>();
+                })));
+
+            error.Should().BeOfType<IOException>().Which.Message.Should().Contain(scan!.Name);
+            File.ReadAllText(earlier).Should().Be("AN-EARLIER-OUTPUT");
+            NamesIn(dir).Should().BeEquivalentTo("one.mp4", "two.mp4", "joined.mp4", Path.GetFileName(scan.Name));
+        }
+        finally
+        {
+            scan?.Dispose();
+            Cleanup(dir);
+        }
+    }
+
+    // A player that lets the file be deleted: stepping the old file aside replaces it, with nothing left behind.
+    [Trait("serves-spec", "SPEC-003")]
+    [Fact]
+    public async Task Join_AnEarlierOutputHeldWithDeleteSharingIsStillReplaced()
+    {
+        var dir = NewDir();
+        try
+        {
+            var one = Write(dir, "one.mp4", "CLIP-ONE");
+            var two = Write(dir, "two.mp4", "CLIP-TWO");
+            var earlier = Write(dir, "joined.mp4", "AN-EARLIER-OUTPUT");
+
+            JoinResult result;
+            using (new FileStream(earlier, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete))
+            {
+                result = await NewJoin().JoinAsync(new JoinRequest(new[] { one, two }, earlier, Overwrite: true));
+            }
+
+            result.OutputPath.Should().Be(earlier);
+            File.ReadAllText(earlier).Should().Be("JOINED");
+            NamesIn(dir).Should().BeEquivalentTo("one.mp4", "two.mp4", "joined.mp4");
+        }
+        finally { Cleanup(dir); }
+    }
+
+    // The list is asked on every try: a video added while a refusal is waited out is not written over.
+    [Trait("serves-spec", "SPEC-003")]
+    [Fact]
+    public async Task Join_AVideoListedWhileARefusalIsWaitedOutIsNotWrittenOver()
+    {
+        var dir = NewDir();
+        try
+        {
+            var one = Write(dir, "one.mp4", "CLIP-ONE");
+            var two = Write(dir, "two.mp4", "CLIP-TWO");
+            var theirs = Write(dir, "joined.mp4", "THEIR-VIDEO");
+            var listed = Array.Empty<string>();
+
+            JoinResult result;
+            using (new FileStream(theirs, FileMode.Open, FileAccess.Read, FileShare.Read))
+            {
+                result = await NewJoin(() => listed = new[] { theirs }).JoinAsync(
+                    new JoinRequest(new[] { one, two }, theirs, Overwrite: true, ListedNow: () => listed));
+            }
+
+            result.OutputPath.Should().Be(Path.Combine(dir, "joined_2.mp4"));
+            File.ReadAllText(theirs).Should().Be("THEIR-VIDEO");
+        }
+        finally { Cleanup(dir); }
+    }
+
+    // On a network share a delete that succeeds leaves the name until the last handle closes: that is waited out too.
+    [Trait("serves-spec", "SPEC-003")]
+    [SkippableFact]
+    public async Task Join_OnAShare_AnEarlierOutputStillBeingLetGoIsNotReportedAsLeftBehind()
+    {
+        var local = NewDir();
+        FileStream? scan = null;
+        try
+        {
+            var dir = @"\\localhost\" + local[0] + "$" + local[2..];
+            Skip.IfNot(Directory.Exists(dir), "this machine does not serve its own drive as a share");
+            var one = Write(dir, "one.mp4", "CLIP-ONE");
+            var two = Write(dir, "two.mp4", "CLIP-TWO");
+            var earlier = Write(dir, "joined.mp4", "AN-EARLIER-OUTPUT");
+            var engine = NewJoin(() => scan?.Dispose());
+            engine.Rename = (from, to) =>
+            {
+                File.Move(from, to);
+                if (from == earlier)
+                {
+                    scan = new FileStream(to, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
+                }
+            };
+
+            var result = await engine.JoinAsync(new JoinRequest(new[] { one, two }, earlier, Overwrite: true));
+
+            result.Warning.Should().BeNull();
+            NamesIn(dir).Should().BeEquivalentTo("one.mp4", "two.mp4", "joined.mp4");
+        }
+        finally
+        {
+            scan?.Dispose();
+            Cleanup(local);
+        }
+    }
+
+    // The earlier output is grabbed as it steps aside and cannot be deleted: the result says where it is.
+    [Trait("serves-spec", "SPEC-003")]
+    [Fact]
+    public async Task Join_AnEarlierOutputThatCannotBeDeletedIsNamedOnTheResult()
+    {
+        var dir = NewDir();
+        FileStream? held = null;
+        try
+        {
+            var one = Write(dir, "one.mp4", "CLIP-ONE");
+            var two = Write(dir, "two.mp4", "CLIP-TWO");
+            var earlier = Write(dir, "joined.mp4", "AN-EARLIER-OUTPUT");
+            var engine = NewJoin();
+            engine.Rename = (from, to) =>
+            {
+                File.Move(from, to);
+                if (from == earlier)
+                {
+                    held = new FileStream(to, FileMode.Open, FileAccess.Read, FileShare.Read);
+                }
+            };
+
+            var result = await engine.JoinAsync(new JoinRequest(new[] { one, two }, earlier, Overwrite: true));
+
+            result.Success.Should().BeTrue();
+            File.ReadAllText(earlier).Should().Be("JOINED");
+            result.Warning.Should().Contain(held!.Name);
+        }
+        finally
+        {
+            held?.Dispose();
+            Cleanup(dir);
+        }
+    }
+
     private sealed class WritingJoinRunner : IFfmpegRunner
     {
         public Task<FfmpegResult> RunAsync(

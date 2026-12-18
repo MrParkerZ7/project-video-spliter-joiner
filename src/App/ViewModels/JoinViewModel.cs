@@ -534,6 +534,12 @@ public sealed class JoinViewModel : ObservableObject
                 Operation.ResultSummary += $" ({Path.GetFileName(request.OutputPath)} was not written over)";
             }
 
+            // T-304: the file it replaced could not be deleted and is still on disk, so say where.
+            if (result.Warning is { } leftBehind)
+            {
+                Operation.ResultSummary += $". {leftBehind}";
+            }
+
             // Remember the folder we just wrote the joined file into (T-038) so it seeds next session's
             // output-save picker. Best-effort — swallowed inside the settings store.
             var outputDir = SafeGetDirectory(OutputPath);

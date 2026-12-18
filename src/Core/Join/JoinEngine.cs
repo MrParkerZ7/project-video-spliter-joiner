@@ -45,8 +45,11 @@ public sealed class JoinEngine : IJoinEngine
     private readonly IMediaProbe _probe;
     private readonly ErrorLogWriter _logWriter;
 
-    /// <summary>How the temp sweep waits between tries (T-295); a test replaces it.</summary>
+    /// <summary>How the temp sweep and a refused last step wait between tries (T-295, T-304); a test replaces it.</summary>
     internal Func<TimeSpan, Task> SweepDelay { get; set; } = Task.Delay;
+
+    /// <summary>How the result takes its name (T-304): a plain move that never writes over a file. Tests watch one here.</summary>
+    internal Action<string, string> Rename { get; set; } = (from, to) => File.Move(from, to);
 
     /// <summary>Create the engine over the T-002 runner and T-003 probe.</summary>
     public JoinEngine(IFfmpegRunner runner, IMediaProbe probe)
@@ -185,6 +188,9 @@ public sealed class JoinEngine : IJoinEngine
         var listFile = Path.Combine(Path.GetTempPath(), "vsj-join-" + Guid.NewGuid().ToString("N") + ".txt");
         var tempOut = outFull + ".vsj-join-" + Guid.NewGuid().ToString("N") + Path.GetExtension(outFull);
 
+        // Set once a refused last step has thrown: its error says whether the working file stayed.
+        var accountedFor = false;
+
         try
         {
             var listBody = JoinArgsBuilder.RenderConcatList(req.InputPaths);
@@ -211,8 +217,6 @@ public sealed class JoinEngine : IJoinEngine
             var result = await _runner.RunAsync(args, totalDuration, progress, ct).ConfigureAwait(false);
             if (!result.Success)
             {
-                await TempSweep.DeleteAsync(tempOut, SweepDelay).ConfigureAwait(false);
-
                 var fullStdErr = result.StdErrText;
 
                 // Persist the FULL stderr (+ command + exit code + timestamp) to a per-run log so the
@@ -236,27 +240,44 @@ public sealed class JoinEngine : IJoinEngine
             status?.Report(new OperationStatus("Finalizing"));
 
             // Move the temp output into place. Only the asked-for name may hold a file to replace, and only under
-            // Overwrite; the move refuses any other.
-            var target = NameToTake(req, outFull);
-            if (req.Overwrite && target == outFull)
+            // Overwrite; the move refuses any other. T-304: a short hold is waited out, the file replaced steps aside
+            // until the result is in place, and a refusal that lasts removes the working file.
+            string name;
+            string? warning;
+            try
             {
-                File.Delete(target);
+                (name, warning) = await OutputPublisher.PublishAsync(
+                    tempOut,
+                    outFull,
+                    "The joined file",
+                    () =>
+                    {
+                        var target = NameToTake(req, outFull);
+                        return (target, req.Overwrite && target == outFull);
+                    },
+                    Rename,
+                    SweepDelay).ConfigureAwait(false);
             }
-
-            File.Move(tempOut, target);
+            catch (IOException)
+            {
+                accountedFor = true;
+                throw;
+            }
 
             progress?.Report(1.0);
             status?.Report(new OperationStatus("Done", null, 1.0));
-            return JoinResult.Ok(target);
-        }
-        catch (OperationCanceledException)
-        {
-            // T-295: the killed ffmpeg, or a scanner, can still hold the output for a moment.
-            await TempSweep.DeleteAsync(tempOut, SweepDelay).ConfigureAwait(false);
-            throw;
+            return JoinResult.Ok(name, warning);
         }
         finally
         {
+            // However the run ended, no working file stays beside the videos; a published one has left this name. The
+            // killed ffmpeg, or a scanner, can still hold it for a moment (T-295). Not after a refused last step: a
+            // later delete would remove a file its error has just named.
+            if (!accountedFor)
+            {
+                await TempSweep.DeleteAsync(tempOut, SweepDelay).ConfigureAwait(false);
+            }
+
             await TempSweep.DeleteAsync(listFile, SweepDelay).ConfigureAwait(false);
         }
     }

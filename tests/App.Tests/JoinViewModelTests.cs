@@ -387,6 +387,22 @@ public sealed class JoinViewModelTests
         vm.LastResult.OutputPath.Should().Be(Output);
     }
 
+    [Trait("serves-spec", "SPEC-003")]
+    [Fact]
+    public async Task RunJoin_AFileLeftBehind_IsNamedOnTheCompletedLine()
+    {
+        var (vm, engine, _) = Build();
+        engine.CompatToReturn = CompatReport.Ok();
+        await vm.AddFilesAsync(new[] { Clip1, Clip2 });
+        vm.OutputPath = Output;
+        engine.JoinHandler = req => JoinResult.Ok(req.OutputPath, "The earlier output could not be deleted and is at 'x.mp4'.");
+
+        await vm.RunJoinAsync();
+
+        vm.Operation.State.Should().Be(OperationState.Completed);
+        vm.Operation.ResultSummary.Should().EndWith(". The earlier output could not be deleted and is at 'x.mp4'.");
+    }
+
     [Fact]
     public async Task RunJoin_Refusal_OperationFailed_ErrorNamesMismatch_NoLastResult()
     {
