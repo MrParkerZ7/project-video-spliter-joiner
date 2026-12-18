@@ -9,9 +9,11 @@ using System.Windows.Controls;
 using System.Windows.Data;
 using System.Windows.Input;
 using System.Windows.Media;
+using System.Windows.Media.Media3D;
 using Microsoft.Win32;
 using VideoSplitJoiner.App.ViewModels;
 using VideoSplitJoiner.Core.Bulk;
+using VideoSplitJoiner.Core.Profiles;
 
 namespace VideoSplitJoiner.App.Views;
 
@@ -211,6 +213,13 @@ public partial class BulkCutView : UserControl
 
     private void OnDragOver(object sender, DragEventArgs e)
     {
+        // T-316 (D3): a chip being dragged is answered by where the pointer is, and leaves the file-drop scrim and its trace alone.
+        if (IsProfileDrag(e.Data))
+        {
+            AnswerProfileDragAtRoot(e);
+            return;
+        }
+
         if (e.Data.GetDataPresent(DataFormats.FileDrop)
             && e.Data.GetData(DataFormats.FileDrop) is string[] paths
             && VideoFileFilter.HasAnyVideo(paths))
@@ -287,6 +296,290 @@ public partial class BulkCutView : UserControl
         var videos = VideoFileFilter.AcceptVideoFiles(paths);
         _ = vm.AddDroppedFilesAsync(paths);
         return videos;
+    }
+
+    // ---- Cut-profile chips: drag to reorder (T-316) -----------------------------------------
+    //
+    // The payload is the profile itself (typeof(CutProfile)), so an internal reorder and a file drag are told apart by type.
+    // Routing and hit-testing only: the move is BulkCutViewModel.MoveProfile, the arithmetic ProfileDragMath.
+
+    /// <summary>Which edge of a chip shows the insertion mark while a profile is dragged over the bar.</summary>
+    public static readonly DependencyProperty ProfileDropMarkerProperty = DependencyProperty.RegisterAttached(
+        "ProfileDropMarker", typeof(MarkSide), typeof(BulkCutView), new PropertyMetadata(MarkSide.None));
+
+    public static MarkSide GetProfileDropMarker(DependencyObject chip) => (MarkSide)chip.GetValue(ProfileDropMarkerProperty);
+
+    public static void SetProfileDropMarker(DependencyObject chip, MarkSide side) => chip.SetValue(ProfileDropMarkerProperty, side);
+
+    private CutProfile? _pressedProfile;
+    private Point _pressedAt;
+    private ListBoxItem? _markedChip;
+    private long? _scrolledAt;
+
+    /// <summary>The clock the drag's edge scroll is paced by, in milliseconds. A test moves it by hand.</summary>
+    internal Func<long> DragClock { get; set; } = () => Environment.TickCount64;
+
+    private void OnProfileBarPressed(object sender, MouseButtonEventArgs e)
+    {
+        _pressedProfile = ProfileUnder(e.OriginalSource as DependencyObject);
+        _pressedAt = e.GetPosition(null);
+    }
+
+    private void OnProfileBarReleased(object sender, MouseButtonEventArgs e) => _pressedProfile = null;
+
+    private void OnProfileBarLostCapture(object sender, MouseEventArgs e)
+    {
+        // The list's own capture ending (the release, or another window taking the mouse); not something inside it.
+        if (ReferenceEquals(e.OriginalSource, sender))
+        {
+            _pressedProfile = null;
+        }
+    }
+
+    private void OnProfileBarMouseMove(object sender, MouseEventArgs e)
+        => TryStartDrag(
+            e.GetPosition(null), e.LeftButton == MouseButtonState.Pressed,
+            data => DragDrop.DoDragDrop(ProfileBar, data, DragDropEffects.Move));
+
+    /// <summary>
+    /// Start the pressed chip's drag once the pointer at <paramref name="now"/> has travelled far enough.
+    /// <paramref name="drag"/> is <c>DoDragDrop</c>, which returns when the drag is over; a test records it instead.
+    /// </summary>
+    internal bool TryStartDrag(Point now, bool leftDown, Action<DataObject> drag)
+    {
+        if (_pressedProfile is not { } profile
+            || DataContext is not BulkCutViewModel vm
+            || !ProfileDragMath.ShouldStartDrag(
+                _pressedAt, now, vm.Profiles.Count, leftDown,
+                SystemParameters.MinimumHorizontalDragDistance, SystemParameters.MinimumVerticalDragDistance))
+        {
+            return false;
+        }
+
+        _pressedProfile = null;
+
+        // The dragged chip is the selected one: a fast move can let the list's own drag-select reach the next chip first.
+        vm.SelectedProfile = vm.Profiles.FirstOrDefault(
+            p => string.Equals(p.Name, profile.Name, StringComparison.OrdinalIgnoreCase)) ?? vm.SelectedProfile;
+        Mouse.Capture(null); // the list captured the mouse on the press, for that drag-select
+
+        drag(new DataObject(typeof(CutProfile), profile));
+        ClearProfileDropMarker(); // Esc, or a drop elsewhere
+        return true;
+    }
+
+    /// <summary>
+    /// The window's root also hears a drag ENTER: on the first call over a new element WPF raises only DragEnter, and left
+    /// unanswered outside the bar it says Move. Profile drags only; a file drag keeps the answer it had.
+    /// </summary>
+    private void OnProfileDragEnter(object sender, DragEventArgs e)
+    {
+        if (IsProfileDrag(e.Data))
+        {
+            AnswerProfileDragAtRoot(e);
+        }
+    }
+
+    private void AnswerProfileDragAtRoot(DragEventArgs e)
+    {
+        var (effects, handled) = ProfileDragMath.RootAnswer(IsWithin(e.OriginalSource as DependencyObject, ProfileBar));
+        if (effects is { } answer)
+        {
+            e.Effects = answer;
+        }
+
+        e.Handled = handled;
+    }
+
+    /// <summary>DragEnter and DragOver on the bar: answer Move, scroll at an edge, show where the drop would land.</summary>
+    private void OnProfileBarDragOver(object sender, DragEventArgs e)
+    {
+        if (!IsProfileDrag(e.Data) || DataContext is not BulkCutViewModel vm)
+        {
+            return; // a file drag is the screen's: leave it unhandled
+        }
+
+        e.Effects = DragDropEffects.Move;
+        e.Handled = true;
+
+        ScrollProfileBar(e.GetPosition(ProfileBar).Y);
+        MarkDropPlace(vm, e.Data.GetData(typeof(CutProfile)) as CutProfile, e.GetPosition(ProfileBar));
+    }
+
+    private void OnProfileBarDragLeave(object sender, DragEventArgs e)
+    {
+        if (IsProfileDrag(e.Data))
+        {
+            ClearProfileDropMarker(); // unconditionally: entering the next chip sets it again in the same OLE call
+        }
+    }
+
+    private void OnProfileBarDrop(object sender, DragEventArgs e)
+    {
+        if (!IsProfileDrag(e.Data) || DataContext is not BulkCutViewModel vm)
+        {
+            return;
+        }
+
+        e.Effects = DragDropEffects.Move;
+        e.Handled = true;
+        ClearProfileDropMarker();
+
+        if (e.Data.GetData(typeof(CutProfile)) is CutProfile dragged)
+        {
+            var hadFocus = ProfileBar.IsKeyboardFocusWithin;
+            ProfileBar.UpdateLayout();
+            if (HandleProfileDrop(vm, dragged, ChipBounds(ProfileBar), e.GetPosition(ProfileBar)) && hadFocus)
+            {
+                // Moving an entry takes its chip out of the tree, and the keyboard falls back to the list, where the
+                // arrow keys do nothing. Put it back on the selected chip.
+                ProfileBar.UpdateLayout();
+                (ProfileBar.ItemContainerGenerator.ContainerFromItem(ProfileBar.SelectedItem) as ListBoxItem)?.Focus();
+            }
+        }
+    }
+
+    /// <summary>The bar is two rows tall and WPF scrolls nothing during a drag, so a drag at an edge scrolls it.</summary>
+    private void ScrollProfileBar(double pointerY)
+    {
+        if (ScrollViewerOf(ProfileBar) is not { } viewer)
+        {
+            return;
+        }
+
+        var delta = ProfileDragMath.AutoScrollDelta(pointerY, viewer.ViewportHeight, viewer.VerticalOffset, viewer.ScrollableHeight);
+        var now = DragClock();
+        if (delta != 0 && ProfileDragMath.ScrollStepDue(now, _scrolledAt))
+        {
+            _scrolledAt = now;
+            viewer.ScrollToVerticalOffset(viewer.VerticalOffset + delta);
+            viewer.UpdateLayout(); // the chips are measured right after
+        }
+    }
+
+    private void MarkDropPlace(BulkCutViewModel vm, CutProfile? dragged, Point at)
+    {
+        var bounds = ChipBounds(ProfileBar);
+        var from = dragged is null ? -1 : IndexOfName(vm, dragged.Name);
+        if (from < 0 || bounds.Count != vm.Profiles.Count)
+        {
+            ClearProfileDropMarker();
+            return;
+        }
+
+        var (chip, side) = ProfileDragMath.MarkAt(bounds, at, from);
+        var container = chip < 0 ? null : ProfileBar.ItemContainerGenerator.ContainerFromIndex(chip) as ListBoxItem;
+        if (!ReferenceEquals(container, _markedChip))
+        {
+            ClearProfileDropMarker();
+        }
+
+        if (container is not null)
+        {
+            SetProfileDropMarker(container, side);
+            _markedChip = container;
+        }
+    }
+
+    private void ClearProfileDropMarker()
+    {
+        _markedChip?.ClearValue(ProfileDropMarkerProperty);
+        _markedChip = null;
+    }
+
+    private static int IndexOfName(BulkCutViewModel vm, string name)
+    {
+        for (var i = 0; i < vm.Profiles.Count; i++)
+        {
+            if (string.Equals(vm.Profiles[i].Name, name, StringComparison.OrdinalIgnoreCase))
+            {
+                return i;
+            }
+        }
+
+        return -1;
+    }
+
+    private static ScrollViewer? ScrollViewerOf(DependencyObject root)
+    {
+        for (var i = 0; i < VisualTreeHelper.GetChildrenCount(root); i++)
+        {
+            var child = VisualTreeHelper.GetChild(root, i);
+            if (child as ScrollViewer is { } found)
+            {
+                return found;
+            }
+
+            if (ScrollViewerOf(child) is { } deeper)
+            {
+                return deeper;
+            }
+        }
+
+        return null;
+    }
+
+    internal static bool IsProfileDrag(IDataObject data) => data.GetDataPresent(typeof(CutProfile));
+
+    /// <summary>Whether <paramref name="source"/> is <paramref name="scope"/> or inside it.</summary>
+    internal static bool IsWithin(DependencyObject? source, FrameworkElement scope)
+    {
+        for (var node = source; node is not null; node = ParentOf(node))
+        {
+            if (ReferenceEquals(node, scope))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>A visual's visual parent, anything else's (a Run) logical one: VisualTreeHelper throws on a non-visual.</summary>
+    private static DependencyObject? ParentOf(DependencyObject node)
+        => node is Visual or Visual3D ? VisualTreeHelper.GetParent(node) : LogicalTreeHelper.GetParent(node);
+
+    /// <summary>The profile of the chip the source is in; null on the scrollbar, the empty space or between chips.</summary>
+    internal static CutProfile? ProfileUnder(DependencyObject? source)
+    {
+        while (source is Visual or Visual3D && source is not ListBoxItem)
+        {
+            source = VisualTreeHelper.GetParent(source);
+        }
+
+        return (source as ListBoxItem)?.DataContext as CutProfile;
+    }
+
+    /// <summary>The chips' rectangles relative to the bar, in list order (the scroll offset is already in them).</summary>
+    internal static IReadOnlyList<Rect> ChipBounds(ListBox bar)
+    {
+        var bounds = new List<Rect>(bar.Items.Count);
+        for (var i = 0; i < bar.Items.Count; i++)
+        {
+            if (bar.ItemContainerGenerator.ContainerFromIndex(i) is not FrameworkElement chip)
+            {
+                break; // not realised: the caller sees the short count and does nothing
+            }
+
+            bounds.Add(new Rect(chip.TranslatePoint(new Point(0, 0), bar), new Size(chip.ActualWidth, chip.ActualHeight)));
+        }
+
+        return bounds;
+    }
+
+    /// <summary>
+    /// Drop <paramref name="dragged"/> at <paramref name="at"/>. The profile is found by NAME: a picture landing during the
+    /// drag replaces the record with a same-named one. <c>true</c> when the order changed.
+    /// </summary>
+    internal static bool HandleProfileDrop(BulkCutViewModel vm, CutProfile dragged, IReadOnlyList<Rect> chipBounds, Point at)
+    {
+        var from = IndexOfName(vm, dragged.Name);
+        if (from < 0 || chipBounds.Count != vm.Profiles.Count)
+        {
+            return false;
+        }
+
+        return vm.MoveProfile(dragged.Name, ProfileDragMath.ToIndex(ProfileDragMath.SlotAt(chipBounds, at), from));
     }
 
     // ---- Outro add / clear (row methods) ----------------------------------------------------

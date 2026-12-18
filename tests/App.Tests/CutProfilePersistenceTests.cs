@@ -47,6 +47,87 @@ public sealed class CutProfilePersistenceTests : IDisposable
         reloaded.CutProfiles[0].OutroFromEnd.Should().BeNull("a no-outro profile stays no-outro across the round-trip");
     }
 
+    // ---- T-316: the order is the user's -----------------------------------------------------------
+
+    private AppSettings ThreeSaved()
+    {
+        var settings = new AppSettings(_file);
+        settings.SaveProfile(Cut("First", 1));
+        settings.SaveProfile(Cut("Series", 2));
+        settings.SaveProfile(Cut("Last", 3));
+        return settings;
+    }
+
+    [Trait("serves-spec", "SPEC-009")]
+    [Theory]
+    [InlineData("Last", 0, "Last,First,Series")]
+    [InlineData("first", 2, "Series,Last,First")]     // any letter case
+    [InlineData("Series", -5, "Series,First,Last")]   // clamped to the start
+    [InlineData("Series", 99, "First,Last,Series")]   // and to the end
+    public void MoveProfile_PersistsTheNewOrder(string name, int to, string order)
+    {
+        var settings = ThreeSaved();
+
+        settings.MoveProfile(name, to).Should().BeTrue();
+
+        settings.CutProfiles.Select(p => p.Name).Should().Equal(order.Split(','));
+        new AppSettings(_file).CutProfiles.Select(p => p.Name).Should().Equal(order.Split(','));
+    }
+
+    [Trait("serves-spec", "SPEC-009")]
+    [Theory]
+    [InlineData("Nobody", 0)]
+    [InlineData(null, 0)]
+    [InlineData("   ", 0)]
+    [InlineData("First", 0)]
+    [InlineData("First", -1)]
+    [InlineData("Last", 7)]
+    public void MoveProfile_ThatChangesNothing_ReturnsFalse_AndLeavesTheFileAsItWas(string? name, int to)
+    {
+        var settings = ThreeSaved();
+        var bytes = File.ReadAllBytes(_file);
+        File.SetAttributes(_file, FileAttributes.ReadOnly); // a rewrite would fail loudly into LastWriteSucceeded
+        try
+        {
+            settings.MoveProfile(name!, to).Should().BeFalse();
+            settings.LastWriteSucceeded.Should().BeTrue("no write was attempted");
+        }
+        finally
+        {
+            File.SetAttributes(_file, FileAttributes.Normal);
+        }
+
+        File.ReadAllBytes(_file).Should().Equal(bytes);
+        settings.CutProfiles.Select(p => p.Name).Should().Equal("First", "Series", "Last");
+    }
+
+    [Trait("serves-spec", "SPEC-009")]
+    [Fact]
+    public void MoveProfile_WithTheFileHeld_KeepsTheOrderInMemory_AndThrowsNothing()
+    {
+        var settings = ThreeSaved();
+
+        using (new FileStream(_file, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            settings.MoveProfile("Last", 0).Should().BeTrue("the move stands for the session");
+            settings.LastWriteSucceeded.Should().BeFalse();
+        }
+
+        settings.CutProfiles.Select(p => p.Name).Should().Equal("Last", "First", "Series");
+    }
+
+    [Trait("serves-spec", "SPEC-009")]
+    [Fact]
+    public void MoveProfile_KeepsTheProfileRecordAsItWas()
+    {
+        var settings = ThreeSaved();
+        var series = settings.CutProfiles[1];
+
+        settings.MoveProfile("Series", 0);
+
+        settings.CutProfiles[0].Should().BeSameAs(series);
+    }
+
     // ---- T-314: rename in place -------------------------------------------------------------------
 
     private static CutProfile Cut(string name, double intro) => new(name, TimeSpan.FromSeconds(intro), null);

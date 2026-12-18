@@ -1344,4 +1344,140 @@ public sealed class CutProfilesScenarioTests : IDisposable
 
         vm.PictureGeneration("EP INTRO").Should().BeGreaterThan(before);
     }
+
+    // ---- SPEC-007 I135-I137 (T-316): the order of the profiles is the user's ----------------------
+
+    private (AppSettings Settings, BulkCutViewModel Vm, string Path) ThreeInOrder()
+    {
+        var path = SettingsFile();
+        var settings = new AppSettings(path);
+        settings.SaveProfile(new CutProfile("First", Sec(1), null));
+        settings.SaveProfile(new CutProfile("Series", Sec(32), Sec(20)));
+        settings.SaveProfile(new CutProfile("Last", Sec(5), null));
+        return (settings, NewVm(settings), path);
+    }
+
+    private static string[] Names(AppSettings settings) => settings.CutProfiles.Select(p => p.Name).ToArray();
+
+    [Fact]
+    [Trait("case", "SC-cut-profiles-R135-S1")]
+    [Trait("serves-spec", "SPEC-007")]
+    public void SC_cut_profiles_R135_S1_AMoveChangesTheSavedOrder_AndItIsThereAfterARestart()
+    {
+        var (_, vm, path) = ThreeInOrder();
+
+        vm.MoveProfile("Last", 0).Should().BeTrue();
+
+        Names(new AppSettings(path)).Should().Equal("Last", "First", "Series");
+        NewVm(new AppSettings(path)).Profiles.Select(p => p.Name).Should().Equal("Last", "First", "Series");
+    }
+
+    [Fact]
+    [Trait("case", "SC-cut-profiles-R135-F1")]
+    [Trait("serves-spec", "SPEC-007")]
+    public void SC_cut_profiles_R135_F1_AMoveThatChangesNothing_DoesNotRecreateTheFile()
+    {
+        var (_, vm, path) = ThreeInOrder();
+        File.Delete(path); // a rewrite would bring it back
+
+        vm.MoveProfile("First", 0).Should().BeFalse();
+        vm.MoveProfile("Nobody", 0).Should().BeFalse();
+
+        File.Exists(path).Should().BeFalse();
+    }
+
+    [Fact]
+    [Trait("case", "SC-cut-profiles-R135-B1")]
+    [Trait("serves-spec", "SPEC-007")]
+    public void SC_cut_profiles_R135_B1_APositionPastEitherEnd_IsClamped()
+    {
+        var (settings, vm, _) = ThreeInOrder();
+
+        vm.MoveProfile("Series", 99).Should().BeTrue();
+        Names(settings).Should().Equal("First", "Last", "Series");
+        vm.MoveProfile("Series", -99).Should().BeTrue();
+        Names(settings).Should().Equal("Series", "First", "Last");
+    }
+
+    [Fact]
+    [Trait("case", "SC-cut-profiles-R136-S1")]
+    [Trait("serves-spec", "SPEC-007")]
+    public void SC_cut_profiles_R136_S1_TheBarShowsTheSavedOrder_AndKeepsTheSelection()
+    {
+        var (settings, vm, _) = ThreeInOrder();
+        vm.SelectedProfile = vm.Profiles.Single(p => p.Name == "Series");
+
+        vm.MoveProfile("series", 2).Should().BeTrue();
+
+        vm.Profiles.Select(p => p.Name).Should().Equal(Names(settings));
+        vm.SelectedProfile!.Name.Should().Be("Series");
+    }
+
+    [Fact]
+    [Trait("case", "SC-cut-profiles-R136-F1")]
+    [Trait("serves-spec", "SPEC-007")]
+    public void SC_cut_profiles_R136_F1_ARefusedMove_LeavesTheBarAsItWas()
+    {
+        var (_, vm, _) = ThreeInOrder();
+
+        vm.MoveProfile("Nobody", 0).Should().BeFalse();
+
+        vm.Profiles.Select(p => p.Name).Should().Equal("First", "Series", "Last");
+        vm.SelectedProfile.Should().BeNull();
+    }
+
+    [Fact]
+    [Trait("case", "SC-cut-profiles-R136-B1")]
+    [Trait("serves-spec", "SPEC-007")]
+    public void SC_cut_profiles_R136_B1_TwoProfiles_SwapPlaces()
+    {
+        var path = SettingsFile();
+        var settings = new AppSettings(path);
+        settings.SaveProfile(new CutProfile("A", Sec(1), null));
+        settings.SaveProfile(new CutProfile("B", Sec(2), null));
+        var vm = NewVm(settings);
+
+        vm.MoveProfile("B", 0).Should().BeTrue();
+
+        vm.Profiles.Select(p => p.Name).Should().Equal("B", "A");
+    }
+
+    [Fact]
+    [Trait("case", "SC-cut-profiles-R137-S1")]
+    [Trait("serves-spec", "SPEC-007")]
+    public void SC_cut_profiles_R137_S1_AMoveChangesOnlyTheOrder()
+    {
+        var (settings, vm, _) = ThreeInOrder();
+        var before = settings.CutProfiles.OrderBy(p => p.Name).ToArray();
+
+        vm.MoveProfile("Last", 0);
+
+        settings.CutProfiles.OrderBy(p => p.Name).Should().Equal(before, "no profile's values changed");
+    }
+
+    [Fact]
+    [Trait("case", "SC-cut-profiles-R137-F1")]
+    [Trait("serves-spec", "SPEC-007")]
+    public void SC_cut_profiles_R137_F1_ASaveOverAMovedName_KeepsItsPlace()
+    {
+        var (settings, vm, _) = ThreeInOrder();
+        vm.MoveProfile("Last", 0);
+
+        settings.SaveProfile(new CutProfile("Last", Sec(9), null));
+
+        Names(settings).Should().Equal("Last", "First", "Series");
+    }
+
+    [Fact]
+    [Trait("case", "SC-cut-profiles-R137-B1")]
+    [Trait("serves-spec", "SPEC-007")]
+    public void SC_cut_profiles_R137_B1_ASaveOfANewName_GoesAfterTheUsersOrder()
+    {
+        var (settings, vm, _) = ThreeInOrder();
+        vm.MoveProfile("Last", 0);
+
+        settings.SaveProfile(new CutProfile("New", Sec(9), null));
+
+        Names(settings).Should().Equal("Last", "First", "Series", "New");
+    }
 }

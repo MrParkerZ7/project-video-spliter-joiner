@@ -173,10 +173,11 @@ public interface IAppSettings
 
     /// <summary>
     /// The saved reusable cut profiles (G-037 / T-102) — a named intro-from-start + optional
-    /// outro-from-end that can be applied to any Bulk Cut row/batch. Ordered by save order, deduped by
+    /// outro-from-end that can be applied to any Bulk Cut row/batch. The list order is the user's: a new name is
+    /// appended at the end and <see cref="MoveProfile"/> moves one (T-316). Deduped by
     /// <see cref="CutProfile.Name"/> (case-insensitive). Empty when none are saved / on a first launch or
     /// a legacy settings file that predates the feature. Read-only — mutate via <see cref="SaveProfile"/>
-    /// / <see cref="RenameProfile"/> / <see cref="DeleteProfile"/>.
+    /// / <see cref="RenameProfile"/> / <see cref="MoveProfile"/> / <see cref="DeleteProfile"/>.
     /// </summary>
     IReadOnlyList<CutProfile> CutProfiles { get; }
 
@@ -197,6 +198,14 @@ public interface IAppSettings
     /// </summary>
     /// <exception cref="System.ArgumentNullException"><paramref name="renamed"/> is null.</exception>
     bool RenameProfile(string currentName, CutProfile renamed);
+
+    /// <summary>
+    /// T-316 — move the cut profile named <paramref name="name"/> (case-insensitive) so that it ends at
+    /// <paramref name="toIndex"/>, clamped to the list, and persist once. The profile itself is not rebuilt. Returns
+    /// <c>false</c>, writing nothing, for a null or blank name, a name no profile has, or a position it already has.
+    /// A failed write keeps the new order in memory and still returns <c>true</c>.
+    /// </summary>
+    bool MoveProfile(string name, int toIndex);
 
     /// <summary>
     /// T-314 — whether the last write reached the file. A write is best-effort (a failure keeps the change in memory

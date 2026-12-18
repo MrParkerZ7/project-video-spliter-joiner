@@ -21,6 +21,7 @@ namespace VideoSplitJoiner.App.Tests;
 /// <see cref="BulkCutView.HandleDroppedFiles"/> being commented "extracted for testability". The seam was
 /// built for a test nobody wrote, which is exactly how three silent-refusal paths shipped.</para>
 /// </summary>
+[Collection("DropDiagnostics")]
 public sealed class DroppedFileFeedbackTests : IDisposable
 {
     private readonly string _dir;

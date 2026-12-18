@@ -195,16 +195,32 @@
                                 BorderThickness="1"
                                 CornerRadius="{StaticResource RadiusSm}"
                                 SnapsToDevicePixels="True">
-                            <StackPanel Margin="{TemplateBinding Padding}">
-                                <ContentPresenter />
-                                <Rectangle x:Name="SelectedBar"
-                                           Height="3"
-                                           Margin="0,3,0,0"
-                                           RadiusX="1.5"
-                                           RadiusY="1.5"
+                            <!-- T-316: the Grid lets the insertion mark overlay the chip's two edges without changing
+                                 its size (a Hidden element inside the StackPanel would still take its space). -->
+                            <Grid>
+                                <StackPanel Margin="{TemplateBinding Padding}">
+                                    <ContentPresenter />
+                                    <Rectangle x:Name="SelectedBar"
+                                               Height="3"
+                                               Margin="0,3,0,0"
+                                               RadiusX="1.5"
+                                               RadiusY="1.5"
+                                               Visibility="Hidden"
+                                               Fill="{StaticResource AccentBrush}" />
+                                </StackPanel>
+                                <Rectangle x:Name="DropBefore"
+                                           Width="3"
+                                           HorizontalAlignment="Left"
+                                           IsHitTestVisible="False"
                                            Visibility="Hidden"
                                            Fill="{StaticResource AccentBrush}" />
-                            </StackPanel>
+                                <Rectangle x:Name="DropAfter"
+                                           Width="3"
+                                           HorizontalAlignment="Right"
+                                           IsHitTestVisible="False"
+                                           Visibility="Hidden"
+                                           Fill="{StaticResource AccentBrush}" />
+                            </Grid>
                         </Border>
                         <ControlTemplate.Triggers>
                             <Trigger Property="IsMouseOver" Value="True">
@@ -217,6 +233,12 @@
                             </Trigger>
                             <Trigger Property="IsKeyboardFocused" Value="True">
                                 <Setter TargetName="Chip" Property="BorderBrush" Value="{StaticResource AccentBrush}" />
+                            </Trigger>
+                            <Trigger Property="views:BulkCutView.ProfileDropMarker" Value="Before">
+                                <Setter TargetName="DropBefore" Property="Visibility" Value="Visible" />
+                            </Trigger>
+                            <Trigger Property="views:BulkCutView.ProfileDropMarker" Value="After">
+                                <Setter TargetName="DropAfter" Property="Visibility" Value="Visible" />
                             </Trigger>
                         </ControlTemplate.Triggers>
                     </ControlTemplate>
@@ -437,6 +459,7 @@
     <Grid x:Name="RootGrid"
           Margin="8"
           AllowDrop="True"
+          PreviewDragEnter="OnProfileDragEnter"
           PreviewDragOver="OnDragOver"
           DragLeave="OnDragLeave"
           Drop="OnDrop">
@@ -567,7 +590,16 @@
                                  ItemContainerStyle="{StaticResource ProfileChipItem}"
                                  ScrollViewer.HorizontalScrollBarVisibility="Disabled"
                                  ScrollViewer.VerticalScrollBarVisibility="Auto"
-                                 ToolTip="Click a saved cut profile to select it, then use Apply to selected / Apply to all"
+                                 ToolTip="Click a saved cut profile to select it, then use Apply to selected / Apply to all. Drag a chip to reorder."
+                                 AllowDrop="True"
+                                 PreviewMouseLeftButtonDown="OnProfileBarPressed"
+                                 PreviewMouseLeftButtonUp="OnProfileBarReleased"
+                                 LostMouseCapture="OnProfileBarLostCapture"
+                                 PreviewMouseMove="OnProfileBarMouseMove"
+                                 DragEnter="OnProfileBarDragOver"
+                                 DragOver="OnProfileBarDragOver"
+                                 DragLeave="OnProfileBarDragLeave"
+                                 Drop="OnProfileBarDrop"
                                  Visibility="{Binding HasProfiles, Converter={StaticResource BoolToVisibility}}">
                             <ListBox.ItemsPanel>
                                 <ItemsPanelTemplate>

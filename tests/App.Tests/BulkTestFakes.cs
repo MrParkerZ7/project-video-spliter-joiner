@@ -570,6 +570,30 @@ internal sealed class FakeSettings : IAppSettings
         _cutProfiles[index] = renamed;
         return true;
     }
+
+    /// <summary>T-316 — how many moves changed the order (one per write the real settings would make).</summary>
+    public int ProfileMoves { get; private set; }
+
+    public bool MoveProfile(string name, int toIndex)
+    {
+        var from = _cutProfiles.FindIndex(p => string.Equals(p.Name, name, StringComparison.OrdinalIgnoreCase));
+        if (from < 0)
+        {
+            return false;
+        }
+
+        var to = Math.Clamp(toIndex, 0, _cutProfiles.Count - 1);
+        if (to == from)
+        {
+            return false;
+        }
+
+        var profile = _cutProfiles[from];
+        _cutProfiles.RemoveAt(from);
+        _cutProfiles.Insert(to, profile);
+        ProfileMoves++;
+        return true;
+    }
 }
 
 /// <summary>

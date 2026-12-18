@@ -376,6 +376,33 @@ public sealed class AppSettings : IAppSettings
     }
 
     /// <inheritdoc />
+    public bool MoveProfile(string name, int toIndex)
+    {
+        if (string.IsNullOrWhiteSpace(name))
+        {
+            return false;
+        }
+
+        var from = _cutProfiles.FindIndex(p => string.Equals(p.Name, name, StringComparison.OrdinalIgnoreCase));
+        if (from < 0)
+        {
+            return false;
+        }
+
+        var to = Math.Clamp(toIndex, 0, _cutProfiles.Count - 1);
+        if (to == from)
+        {
+            return false;
+        }
+
+        var profile = _cutProfiles[from];
+        _cutProfiles.RemoveAt(from);
+        _cutProfiles.Insert(to, profile);
+        Save();
+        return true;
+    }
+
+    /// <inheritdoc />
     public void DeleteProfile(string name)
     {
         if (string.IsNullOrWhiteSpace(name))

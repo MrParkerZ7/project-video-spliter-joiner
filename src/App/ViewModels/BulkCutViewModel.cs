@@ -2513,6 +2513,34 @@ public sealed class BulkCutViewModel : ObservableObject
             p => string.Equals(p.Name, profile.Name, StringComparison.OrdinalIgnoreCase));
     }
 
+    /// <summary>
+    /// T-316 — move the saved profile named <paramref name="name"/> (case-insensitive) to <paramref name="toIndex"/> in the
+    /// user's order. <c>false</c>, changing nothing, when the settings refuse it (no such name, or the place it has). The bar's
+    /// one entry is MOVED, never re-projected: clearing <see cref="Profiles"/> would reset the bar's scroll and rebuild every
+    /// chip for a change of order. A move changes neither a profile's cut times nor its picture, so no generation is bumped
+    /// and a re-take in flight still lands.
+    /// </summary>
+    public bool MoveProfile(string name, int toIndex)
+    {
+        if (!_settings.MoveProfile(name, toIndex))
+        {
+            return false;
+        }
+
+        // The destination is read back, not trusted: the settings clamp a position past either end.
+        var moved = FindBarProfile(name);
+        var to = _settings.CutProfiles.ToList().FindIndex(p => string.Equals(p.Name, name, StringComparison.OrdinalIgnoreCase));
+        var selected = _selectedProfile?.Name;
+        if (moved is not null && to >= 0)
+        {
+            Profiles.Move(Profiles.IndexOf(moved), to);
+        }
+
+        SelectedProfile = selected is null ? null : FindBarProfile(selected);
+        RaiseProfileCommandStates();
+        return true;
+    }
+
     // ---- Profile thumbnails (T-107 — thin glue over the T-106 ProfileThumbnailStore) --------
 
     /// <summary>

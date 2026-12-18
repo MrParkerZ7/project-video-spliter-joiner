@@ -120,7 +120,9 @@ internal static class StaViewHarness
             return;
         }
 
-        var app = new Application();
+        // A test that shows a window must not end the one Application with it: the default is to shut down on the last
+        // window, after which no later test in the process can lay out a window (T-316).
+        var app = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
         foreach (var relative in new[] { "Themes/Tokens.xaml", "Themes/Controls.xaml" })
         {
             app.Resources.MergedDictionaries.Add(new ResourceDictionary

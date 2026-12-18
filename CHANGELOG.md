@@ -8,6 +8,8 @@ goal; `0.1.0` is the first end-to-end, shippable cut.
 ## [Unreleased]
 
 ### Added
+- **Bulk Cut: drag a saved cut profile's chip to reorder the profiles.** A gold bar shows where it lands, the bar scrolls at its
+  edges, and the new order is kept after a restart. Until now the chips stayed in the order the profiles were first saved.
 - **Bulk Cut: rename a saved cut profile in place.** The **✎ Edit…** window now has the profile's name at the top: type a new
   one and click **Rename** (or press **Enter**). The profile keeps its place in the list, its intro and outro and its picture.
   Until now a new name meant saving the profile again under it and deleting the old one, which moved it to the end of the list

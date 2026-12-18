@@ -55,6 +55,49 @@ public sealed class ProfileBackupTests : IDisposable
 
     // ---- Export -----------------------------------------------------------------------------------
 
+    // ---- T-316: the user's order travels with a backup ---------------------------------------------
+
+    [Trait("serves-spec", "SPEC-007")]
+    [Fact]
+    public void ABackupMadeAfterAMove_RestoresTheSameOrder_IntoAnEmptyInstall()
+    {
+        var from = new AppSettings(Path_("from.json"));
+        foreach (var name in new[] { "A", "B", "C" })
+        {
+            from.SaveProfile(Profile(name));
+        }
+
+        from.MoveProfile("C", 0);
+        var dest = Path_("order.json");
+        ProfileBackup.Export(from.CutProfiles, dest);
+
+        var into = new AppSettings(Path_("into.json"));
+        ProfileBackup.Apply(ProfileBackup.Plan(dest, into.CutProfiles), into, NewStore(), includeColliding: false);
+
+        new AppSettings(Path_("into.json")).CutProfiles.Select(p => p.Name).Should().Equal("C", "A", "B");
+    }
+
+    /// <summary>A restore onto profiles already there keeps their places: the new ones go after them.</summary>
+    [Trait("serves-spec", "SPEC-007")]
+    [Fact]
+    public void ARestoreOntoAUsersOrder_AppendsTheNewOnes_AndOverwritesACollisionInPlace()
+    {
+        var dest = Path_("mix.json");
+        ProfileBackup.Export(new[] { Profile("New", 1), Profile("A", 99) }, dest);
+
+        var into = new AppSettings(Path_("into.json"));
+        foreach (var name in new[] { "A", "B", "C" })
+        {
+            into.SaveProfile(Profile(name));
+        }
+
+        into.MoveProfile("A", 1); // B, A, C
+        ProfileBackup.Apply(ProfileBackup.Plan(dest, into.CutProfiles), into, NewStore(), includeColliding: true);
+
+        into.CutProfiles.Select(p => p.Name).Should().Equal("B", "A", "C", "New");
+        into.CutProfiles[1].IntroFromStart.Should().Be(TimeSpan.FromSeconds(99), "the collision was overwritten where it stood");
+    }
+
     [Trait("serves-spec", "SPEC-007")]
     [Fact]
     public void ExportWritesEveryProfile_WithItsImageInline()

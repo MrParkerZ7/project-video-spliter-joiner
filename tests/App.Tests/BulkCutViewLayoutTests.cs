@@ -6,10 +6,13 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
 using System.Windows.Media;
+using System.Windows.Shapes;
 using FluentAssertions;
 using VideoSplitJoiner.App.ViewModels;
 using VideoSplitJoiner.App.Views;
 using Xunit;
+
+using static VideoSplitJoiner.App.Tests.ProfileBarRig;
 
 namespace VideoSplitJoiner.App.Tests;
 
@@ -1140,22 +1143,56 @@ public sealed class BulkCutViewLayoutTests
         return node;
     }
 
-    /// <summary>Builds a real BulkCutView whose view-model already holds <paramref name="count"/> profiles.</summary>
-    private static BulkCutView BuildViewWithProfiles(int count)
-    {
-        var settings = new FakeSettings();
-        for (var i = 0; i < count; i++)
-        {
-            settings.SaveProfile(new VideoSplitJoiner.Core.Profiles.CutProfile(
-                $"Season {i + 1} opener", TimeSpan.FromSeconds(12), TimeSpan.FromSeconds(30)));
-        }
+    // ---- T-316: dragging a chip -------------------------------------------------------------------
 
-        return new BulkCutView
+    [Trait("serves-spec", "SPEC-011")]
+    [Fact]
+    public void TheProfileBar_TakesDrops_AndItsTooltipSaysChipsCanBeDragged()
+    {
+        OnSta(() =>
         {
-            DataContext = new VideoSplitJoiner.App.ViewModels.BulkCutViewModel(
-                new BulkFakeProbe(), new ThrowingFakeSplitEngine(), new FakeThumbnailService(),
-                settings, new FakeBulkTrimEngine()),
-        };
+            var view = BuildViewWithProfiles(3);
+            LayOut(view, 1280, 800);
+            var bar = Find<ListBox>(view, "ProfileBar")!;
+
+            bar.AllowDrop.Should().BeTrue();
+            ((string)bar.ToolTip).Should().Contain("Drag a chip to reorder");
+        });
+    }
+
+    /// <summary>The mark is an overlay: showing either edge changes no size, so the header never grows (I153).</summary>
+    [Trait("serves-spec", "SPEC-011")]
+    [Fact]
+    public void AChipsInsertionMark_ShowsOneEdge_IsNotHitTestable_AndChangesNoSize()
+    {
+        OnSta(() =>
+        {
+            var view = BuildViewWithProfiles(3);
+            LayOut(view, 1280, 800);
+            var bar = Find<ListBox>(view, "ProfileBar")!;
+            var chip = (ListBoxItem)bar.ItemContainerGenerator.ContainerFromIndex(1);
+            var before = (Rectangle)chip.Template.FindName("DropBefore", chip);
+            var after = (Rectangle)chip.Template.FindName("DropAfter", chip);
+            var sizes = (chip.ActualWidth, chip.ActualHeight, bar.ActualWidth, bar.ActualHeight);
+
+            before.IsHitTestVisible.Should().BeFalse();
+            after.IsHitTestVisible.Should().BeFalse();
+            (before.Visibility, after.Visibility).Should().Be((Visibility.Hidden, Visibility.Hidden));
+
+            foreach (var (side, expected) in new[]
+            {
+                (MarkSide.Before, (Visibility.Visible, Visibility.Hidden)),
+                (MarkSide.After, (Visibility.Hidden, Visibility.Visible)),
+                (MarkSide.None, (Visibility.Hidden, Visibility.Hidden)),
+            })
+            {
+                BulkCutView.SetProfileDropMarker(chip, side);
+                LayOut(view, 1280, 800);
+
+                (before.Visibility, after.Visibility).Should().Be(expected, side.ToString());
+                (chip.ActualWidth, chip.ActualHeight, bar.ActualWidth, bar.ActualHeight).Should().Be(sizes, side.ToString());
+            }
+        });
     }
 
     // ---- plumbing ---------------------------------------------------------------------------------

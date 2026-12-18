@@ -154,6 +154,8 @@ public sealed class LastTabRestoreTests : IDisposable
         public void DeleteProfile(string name) { }
 
         public bool RenameProfile(string currentName, VideoSplitJoiner.Core.Profiles.CutProfile renamed) => false;
+
+        public bool MoveProfile(string name, int toIndex) => false;
     }
 
     private static MainViewModel Build(IAppSettings settings) =>
@@ -308,5 +310,7 @@ public sealed class LastTabRestoreTests : IDisposable
         public void DeleteProfile(string name) => _inner.DeleteProfile(name);
 
         public bool RenameProfile(string currentName, VideoSplitJoiner.Core.Profiles.CutProfile renamed) => _inner.RenameProfile(currentName, renamed);
+
+        public bool MoveProfile(string name, int toIndex) => _inner.MoveProfile(name, toIndex);
     }
 }

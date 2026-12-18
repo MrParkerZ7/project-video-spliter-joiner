@@ -644,4 +644,39 @@ public sealed class AppSettingsScenarioTests : IDisposable
 
         File.ReadAllText(path).Should().Be(before);
     }
+
+    // ---- SPEC-009 I34 (T-316): the user's order through a reload -----------------------------------------------------
+
+    [Fact]
+    [Trait("case", "SC-settings-R34-S1")]
+    [Trait("serves-spec", "SPEC-009")]
+    public void SC_settings_R34_S1_AMovedProfile_ReloadsInItsNewPlace()
+    {
+        var path = PathOf();
+        var settings = new AppSettings(path);
+        settings.SaveProfile(Named("First", 1));
+        settings.SaveProfile(Named("Series", 32));
+        settings.SaveProfile(Named("Last", 2));
+
+        settings.MoveProfile("Last", 0).Should().BeTrue();
+
+        new AppSettings(path).CutProfiles.Should().Equal(Named("Last", 2), Named("First", 1), Named("Series", 32));
+    }
+
+    [Fact]
+    [Trait("case", "SC-settings-R34-F1")]
+    [Trait("serves-spec", "SPEC-009")]
+    public void SC_settings_R34_F1_AMoveThatChangesNothing_LeavesTheFileAsItWas()
+    {
+        var path = PathOf();
+        var settings = new AppSettings(path);
+        settings.SaveProfile(Named("First", 1));
+        settings.SaveProfile(Named("Series", 32));
+        var before = File.ReadAllText(path);
+
+        settings.MoveProfile("Series", 9).Should().BeFalse("it is already last");
+        settings.MoveProfile("Nobody", 0).Should().BeFalse();
+
+        File.ReadAllText(path).Should().Be(before);
+    }
 }

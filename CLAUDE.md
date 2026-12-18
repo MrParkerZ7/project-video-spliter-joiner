@@ -223,8 +223,8 @@ A .NET 8 WPF app that splits and joins video **without re-encoding**. See [READM
   `HasAnyVideo`, which `OnDragOver` uses to refuse a drag holding no video) — keep it WPF-free and
   unit-tested; don't inline extension checks in code-behind.
   **Internal vs external drags are distinguished by payload type** (`typeof(JoinItemViewModel)` =
-  reorder, `DataFormats.FileDrop` = external add), never by guessing — preserve that when touching the
-  Join drop handler. Do not add new drop-side business logic; wire it through the existing VM entry points.
+  reorder, `DataFormats.FileDrop` = external add; on Bulk Cut's profile bar `typeof(CutProfile)` = profile reorder), never by
+  guessing — preserve that when touching the Join or Bulk Cut drop handlers. Do not add new drop-side business logic; wire it through the existing VM entry points.
 
 ## Rebuild before reporting a UI fix done
 

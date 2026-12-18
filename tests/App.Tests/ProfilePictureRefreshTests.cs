@@ -512,6 +512,32 @@ public sealed class ProfilePictureRefreshTests : IDisposable
         rig.Vm.Operation.Error.Should().BeNull();
     }
 
+    /// <summary>T-316 (D8) — a move changes neither the cut times nor the picture, so a re-take in flight still lands.</summary>
+    [Trait("serves-spec", "SPEC-007")]
+    [Fact]
+    public async Task AMoveWhileTheGrabIsInFlight_KeepsTheRefresh_AndTheMovedOrder()
+    {
+        var rig = Build(Profile(Series, intro: 11), Profile("Other", intro: 5));
+        var row = await AddRowAsync(rig, PathA);
+        GivePicture(rig, Series, 64);
+        Select(rig, row, Series);
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        rig.Thumbs.Gate = gate;
+        rig.Vm.ApplyProfileToSelected();
+        await rig.Thumbs.WhenCallCountReaches(1).WaitAsync(Bound);
+        var generation = rig.Vm.PictureGeneration(Series);
+
+        rig.Vm.MoveProfile(Series, 1).Should().BeTrue();
+        rig.Vm.PictureGeneration(Series).Should().Be(generation);
+        var pending = rig.Vm.PendingPictureRefresh;
+        gate.SetResult();
+        await pending.WaitAsync(Bound);
+
+        rig.Settings.CutProfiles.Select(p => p.Name).Should().Equal("Other", Series);
+        rig.Vm.Profiles.Select(p => p.Name).Should().Equal("Other", Series);
+        PixelWidth(Persisted(rig).ThumbnailPath!).Should().Be(640, "the re-take landed on the moved profile");
+    }
+
     /// <summary>
     /// T-314 — a grab in flight lands on whoever holds the name when it returns, so Rename waits for it. Both grabs
     /// that write a picture: the automatic one after a Save, and 📷 Use current frame.
