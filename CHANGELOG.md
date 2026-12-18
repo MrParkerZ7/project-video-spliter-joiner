@@ -37,6 +37,10 @@ goal; `0.1.0` is the first end-to-end, shippable cut.
   starting from 0:00 each time. A video with no intro-end still opens at the start.
 
 ### Fixed
+- **Bulk Cut: the footer and Run bulk cut stay on screen in a small window.** At the smallest window size, with saved
+  profiles on the card, the output options and **Run bulk cut** were pushed off the bottom. Now the area above the preview
+  scrolls when the window is too short for all of it, and the footer, with the message of a batch that could not run, stays
+  in view.
 - **Join: an output that cannot be replaced no longer leaves a large stray file.** With **Overwrite** on and the earlier
   output read-only or held by another program, the join failed and left the whole joined video beside yours under a long
   working name. A short hold is now waited out; if it lasts, the join fails, your earlier output is untouched and the

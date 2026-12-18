@@ -679,6 +679,29 @@ public partial class BulkCutView : UserControl
     /// <para>Releasing capture and moving focus back to the button that opened it is correct on every
     /// close path regardless — a closed popup should hold neither.</para>
     /// </summary>
+    /// <summary>
+    /// T-318: the header scrolls in a short window, and an open <c>Popup</c> does not follow its button by itself - it places
+    /// itself again only when a placement property changes. Both of the card's popups stay open over a scroll, so each is
+    /// nudged there and back.
+    /// </summary>
+    private void OnHeaderScrolled(object sender, ScrollChangedEventArgs e)
+    {
+        if (e.VerticalChange == 0)
+        {
+            return;
+        }
+
+        foreach (var popup in new[] { SaveProfilePopup, EditProfilePopup })
+        {
+            if (popup.IsOpen)
+            {
+                var offset = popup.HorizontalOffset;
+                popup.HorizontalOffset = offset + 1;
+                popup.HorizontalOffset = offset;
+            }
+        }
+    }
+
     private void CloseSaveProfilePopup()
     {
         SaveProfilePopup.IsOpen = false;

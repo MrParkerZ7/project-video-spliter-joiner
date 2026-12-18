@@ -456,21 +456,31 @@
              using one look is the promote-to-shared rule; two copies of it is how they drift apart. -->
     </UserControl.Resources>
 
-    <Grid x:Name="RootGrid"
+    <!-- T-318: the footer is never pushed off. The header below is capped at what the content's floor and the footer leave
+         and scrolls past that (SPEC-011 I198); HeaderMinimum keeps the card's caption, which folds it, in sight. -->
+    <views:CappedHeaderGrid x:Name="RootGrid"
+          HeaderMinimum="96"
           Margin="8"
           AllowDrop="True"
           PreviewDragEnter="OnProfileDragEnter"
           PreviewDragOver="OnDragOver"
           DragLeave="OnDragLeave"
           Drop="OnDrop">
-        <Grid.RowDefinitions>
+        <views:CappedHeaderGrid.RowDefinitions>
             <RowDefinition Height="Auto" />              <!-- 0: header (subtitle + legend) -->
             <RowDefinition Height="*" MinHeight="220" /> <!-- 1: axis-aware preview ‖ list split (T-112) -->
             <RowDefinition Height="Auto" />              <!-- 2: footer (output + Run + lifecycle) -->
-        </Grid.RowDefinitions>
+        </views:CappedHeaderGrid.RowDefinitions>
 
         <!-- ================= Header: subtitle + gold/blue legend + cut-profiles bar ================= -->
-        <Grid Grid.Row="0" Margin="4,0,4,8">
+        <ScrollViewer Grid.Row="0"
+                      x:Name="HeaderScroller"
+                      Margin="4,0,4,8"
+                      Focusable="False"
+                      ScrollChanged="OnHeaderScrolled"
+                      VerticalScrollBarVisibility="Auto"
+                      HorizontalScrollBarVisibility="Disabled">
+        <Grid>
             <!-- T-142: the subtitle/legend gets its OWN ROW rather than sharing one with the
                  profiles bar. Side by side, the two competed for width and the loser was crushed: an
                  Auto column measures with INFINITE width, so the bar demanded ~1130px, the subtitle's
@@ -1071,6 +1081,7 @@
                 </Border>
             </StackPanel>
         </Grid>
+        </ScrollViewer>
 
         <!-- ★ G-039 / T-112 axis-aware body: the SAME two regions — preview pane + row-list — laid out
              side-by-side (horizontal MODE) or stacked (vertical MODE) from the MainViewModel's IsVertical,
@@ -1612,7 +1623,7 @@
         </views:OrientedSplitPanel>
 
         <!-- ================= Footer: output note + overall bar + Run/Cancel + lifecycle surfaces ================= -->
-        <StackPanel Grid.Row="2" Margin="4,10,4,0">
+        <StackPanel Grid.Row="2" x:Name="BulkFooter" Margin="4,10,4,0">
             <!-- T-160: TWO rows, not one. Every ticket that added an output option added it to the
                  single footer row, which reached eight interactive controls and three conditional
                  notes. T-156's WrapPanel stopped them CLIPPING, but wrapping inside a `*` column that
@@ -2023,5 +2034,5 @@
                 BorderThickness="3"
                 Background="{StaticResource AccentMutedBrush}"
                 CornerRadius="{StaticResource RadiusSm}" />
-    </Grid>
+    </views:CappedHeaderGrid>
 </UserControl>

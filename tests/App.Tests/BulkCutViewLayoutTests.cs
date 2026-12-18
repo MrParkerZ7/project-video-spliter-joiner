@@ -10,6 +10,7 @@ using System.Windows.Shapes;
 using FluentAssertions;
 using VideoSplitJoiner.App.ViewModels;
 using VideoSplitJoiner.App.Views;
+using VideoSplitJoiner.Core.Errors;
 using Xunit;
 
 using static VideoSplitJoiner.App.Tests.ProfileBarRig;
@@ -51,6 +52,23 @@ public sealed class BulkCutViewLayoutTests
     /// <summary>The floor the middle row promises (<c>RootGrid</c> row 1 <c>MinHeight</c>).</summary>
     private const double ContentFloor = 220;
 
+    /// <summary>
+    /// The size the view gets inside a window of this size (T-318): the title bar, the app header and the tab strip take
+    /// 122 px of its height and the tab's inset 18 px of its width, measured in the real window. Laying the view out at the
+    /// window's own size hid a footer that sat off-screen at the shipped minimum.
+    /// </summary>
+    private static (double W, double H) ViewIn((double W, double H) window) => (window.W - 18, window.H - 122);
+
+    /// <summary>The view inside the shared window sizes and the shipped minimum window, 960 x 600.</summary>
+    private static (double W, double H)[] ViewSizes => Sizes.Append((960d, 600d)).Select(ViewIn).ToArray();
+
+    /// <summary>The bottom edge of a named element of the view, in the view's coordinates.</summary>
+    private static double BottomOf(FrameworkElement view, string name)
+    {
+        var element = Find<FrameworkElement>(view, name)!;
+        return element.TranslatePoint(new Point(0, 0), view).Y + element.ActualHeight;
+    }
+
     [Trait("serves-spec", "SPEC-011")]
     [Fact]
     public void TheContentAreaSurvivesAGrowingHeader_AtEveryRealisticWindowSize()
@@ -59,7 +77,7 @@ public sealed class BulkCutViewLayoutTests
 
         OnSta(() =>
         {
-            foreach (var (w, h) in Sizes)
+            foreach (var (w, h) in ViewSizes)
             {
                 var view = new BulkCutView();
 
@@ -562,7 +580,7 @@ public sealed class BulkCutViewLayoutTests
 
         OnSta(() =>
         {
-            foreach (var (w, h) in Sizes)
+            foreach (var (w, h) in ViewSizes)
             {
                 var view = BuildViewWithProfiles(40);
                 LayOut(view, w, h);
@@ -617,7 +635,7 @@ public sealed class BulkCutViewLayoutTests
 
         OnSta(() =>
         {
-            foreach (var (w, h) in Sizes)
+            foreach (var (w, h) in ViewSizes)
             {
                 var view = BuildViewWithProfiles(40);
                 LayOut(view, w, h);
@@ -634,7 +652,7 @@ public sealed class BulkCutViewLayoutTests
                 if (bottom > h + 1)
                 {
                     failures.Add(
-                        $"{w}x{h}: Run ends at y={bottom:0}, past the {h:0}px window — a full profile list " +
+                        $"{w}x{h}: Run ends at y={bottom:0}, past the view's {h:0}px — a full profile list " +
                         "pushed it off-screen");
                 }
             }
@@ -643,6 +661,127 @@ public sealed class BulkCutViewLayoutTests
         failures.Should().BeEmpty(
             "a full profile list must not push Run off-screen:" + Environment.NewLine +
             string.Join(Environment.NewLine, failures));
+    }
+
+    /// <summary>
+    /// T-318 (SPEC-011 I198) — the whole footer is on screen however much the header holds: the output options, the
+    /// destructive button's row and Run. Shipped before: at the minimum window Run ended 63 px below the view with two
+    /// profiles and 113 px with 40.
+    /// </summary>
+    [Trait("serves-spec", "SPEC-011")]
+    [Theory]
+    [InlineData(0)]
+    [InlineData(2)]
+    [InlineData(40)]
+    public void TheFooterStaysOnScreen_WhateverTheHeaderHolds(int count)
+    {
+        var failures = new List<string>();
+
+        OnSta(() =>
+        {
+            foreach (var (w, h) in ViewSizes)
+            {
+                var view = BuildViewWithProfiles(count);
+                LayOut(view, w, h);
+
+                var footerBottom = BottomOf(view, "BulkFooter");
+                var runBottom = BottomOf(view, "RunBatchButton");
+                var content = Find<FrameworkElement>(view, "BulkContentArea")!;
+
+                if (footerBottom > h + 1) failures.Add($"{w}x{h}: the footer ends at y={footerBottom:0}, past the view's {h:0}px");
+                if (runBottom > h + 1) failures.Add($"{w}x{h}: Run ends at y={runBottom:0}, past the view's {h:0}px");
+                if (content.ActualHeight < ContentFloor - 0.5) failures.Add($"{w}x{h}: the content area is {content.ActualHeight:0}, under its {ContentFloor:0} floor");
+            }
+        });
+
+        failures.Should().BeEmpty(
+            $"the footer must be on screen with {count} profiles:" + Environment.NewLine + string.Join(Environment.NewLine, failures));
+    }
+
+    /// <summary>
+    /// T-318 (SPEC-011 I198) — a failed batch's block sits under the footer, so it takes its room from the header too and
+    /// stays on screen (seen off-screen at 960 x 700 by T-314's build).
+    /// </summary>
+    [Trait("serves-spec", "SPEC-011")]
+    [Fact]
+    public void TheErrorBlockUnderTheFooter_IsOnScreen_At960x700()
+    {
+        double footerBottom = 0, viewHeight = 0, headerHeight = 0;
+
+        OnSta(() =>
+        {
+            var (view, vm, _) = BuildViewWithProfiles(new[] { "Season 1", "Season 2" });
+            vm.Operation.ReportFailure(new UserFacingError(
+                ErrorCategory.DiskFull, "Not enough disk space for this batch.", "tail", "Free some space, then press Run again."));
+            var (w, h) = ViewIn((960, 700));
+            viewHeight = h;
+            LayOut(view, w, h);
+            footerBottom = BottomOf(view, "BulkFooter");
+            headerHeight = Find<FrameworkElement>(view, "HeaderScroller")!.ActualHeight;
+        });
+
+        footerBottom.Should().BeLessThanOrEqualTo(viewHeight + 1, "the error's hint and Copy button must be on screen");
+        headerHeight.Should().BeGreaterThan(0, "the header still shows");
+    }
+
+    /// <summary>
+    /// T-318 (SPEC-011 I198) — what the window cannot hold of the header scrolls, so nothing in the card is lost, and the
+    /// caption that folds the card stays in sight. Where the header fits, there is nothing to scroll.
+    /// </summary>
+    [Trait("serves-spec", "SPEC-011")]
+    [Fact]
+    public void TheHeaderScrolls_OnlyWhereTheWindowIsTooShortForIt()
+    {
+        double squeezedScroll = 0, roomyScroll = -1, toggleBottom = 0, viewport = 0;
+
+        OnSta(() =>
+        {
+            var view = BuildViewWithProfiles(40);
+            var (w, h) = ViewIn((960, 600));
+            LayOut(view, w, h);
+            var header = Find<ScrollViewer>(view, "HeaderScroller")!;
+            squeezedScroll = header.ScrollableHeight;
+            viewport = header.ViewportHeight;
+            var toggle = Find<FrameworkElement>(view, "ProfilesToggle")!;
+            toggleBottom = toggle.TranslatePoint(new Point(0, 0), header).Y + toggle.ActualHeight;
+
+            var roomy = BuildViewWithProfiles(40);
+            var (rw, rh) = ViewIn((1280, 800));
+            LayOut(roomy, rw, rh);
+            roomyScroll = Find<ScrollViewer>(roomy, "HeaderScroller")!.ScrollableHeight;
+        });
+
+        squeezedScroll.Should().BeGreaterThan(0, "the part of the card that does not fit is reached by scrolling, not clipped");
+        toggleBottom.Should().BeLessThanOrEqualTo(viewport + 1, "the caption that folds the card is in sight without scrolling");
+        roomyScroll.Should().Be(0, "a header that fits has no scroll bar");
+    }
+
+    /// <summary>
+    /// T-318 (SPEC-011 I198) — the header's cap follows the window both ways: it closes in when the window shrinks and lets
+    /// go when it grows again. A cap worked out from the view's own height would stick at the larger one.
+    /// </summary>
+    [Trait("serves-spec", "SPEC-011")]
+    [Fact]
+    public void TheHeadersCapFollowsTheWindow_WhenItShrinksAndGrowsAgain()
+    {
+        var heights = new List<double>();
+        var footers = new List<(double Bottom, double View)>();
+
+        OnSta(() =>
+        {
+            var view = BuildViewWithProfiles(40);
+            foreach (var window in new[] { (1280d, 800d), (960d, 600d), (1280d, 800d) })
+            {
+                var (w, h) = ViewIn(window);
+                LayOut(view, w, h);
+                heights.Add(Find<FrameworkElement>(view, "HeaderScroller")!.ActualHeight);
+                footers.Add((BottomOf(view, "BulkFooter"), h));
+            }
+        });
+
+        heights[1].Should().BeLessThan(heights[0], "the shorter window caps the header");
+        heights[2].Should().BeApproximately(heights[0], 0.5, "the taller window gives the header its height back");
+        footers.Should().OnlyContain(f => f.Bottom <= f.View + 1);
     }
 
     /// <summary>
