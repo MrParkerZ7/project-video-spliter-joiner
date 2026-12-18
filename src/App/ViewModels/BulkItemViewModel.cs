@@ -1256,6 +1256,10 @@ public sealed class BulkItemViewModel : ObservableObject
 
     private bool _originalDeleted;
 
+    /// <summary>T-306 — the run that last settled this row put its old file into the Recycle Bin (Replace originals), as
+    /// the disposer showed it.</summary>
+    internal bool RunBinnedItsOriginal { get; private set; }
+
     /// <summary>True once this row's source has been binned (T-144) - it cannot be re-cut.</summary>
     public bool OriginalDeleted => _originalDeleted;
 
@@ -1275,6 +1279,7 @@ public sealed class BulkItemViewModel : ObservableObject
     internal void ApplyResult(BulkTrimItemResult result)
     {
         _ledgerWarnings = result.Warnings ?? Array.Empty<string>();
+        RunBinnedItsOriginal = result.OriginalBinned;
         if (result.OutputPath is not null)
         {
             _ledgerOutputPath = result.OutputPath;

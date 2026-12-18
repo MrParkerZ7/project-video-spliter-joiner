@@ -407,6 +407,46 @@ public sealed class ExactCutReplaceOriginalSafetyTests
         finally { smart.Dispose(); Cleanup(dir); }
     }
 
+    private sealed class BinningDisposer : IOriginalDisposer
+    {
+        public void DisposeOriginalBackup(string backupPath) => File.Delete(backupPath);
+
+        public bool DisposeAndConfirmBinned(string path)
+        {
+            DisposeOriginalBackup(path);
+            return true;
+        }
+    }
+
+    /// <summary>
+    /// T-306 — the ledger carries the disposer's answer on both routes: the exact swap's own, and the lossless pass's
+    /// (which an Exact row that fell back takes).
+    /// </summary>
+    [Trait("serves-spec", "SPEC-002")]
+    [Theory]
+    [InlineData(false, true)]
+    [InlineData(false, false)]
+    [InlineData(true, true)]
+    [InlineData(true, false)]
+    public async Task TheLedger_SaysWhetherTheOriginalWentIntoTheBin(bool fellBack, bool binned)
+    {
+        var dir = NewDir();
+        var smart = new ProducingSmartCutEngine(fellBack: fellBack);
+        try
+        {
+            var split = new FakeSplitEngine { OriginalBinned = fellBack && binned };
+            IOriginalDisposer disposer = binned && !fellBack ? new BinningDisposer() : new RecordingDisposer();
+
+            var result = await EngineWith(split, smart, disposer).RunAsync(
+                Items(dir, "a.mp4"),
+                new BulkTrimOptions(Precision: CutPrecision.Exact, Output: OutputMode.ReplaceOriginal));
+
+            result.Items[0].Outcome.Should().Be(ItemOutcome.Done);
+            result.Items[0].OriginalBinned.Should().Be(binned);
+        }
+        finally { smart.Dispose(); Cleanup(dir); }
+    }
+
     [Trait("serves-spec", "SPEC-002")]
     [Fact]
     public async Task ASuccessfulRow_LeavesNoSiblingExactTempBehind()

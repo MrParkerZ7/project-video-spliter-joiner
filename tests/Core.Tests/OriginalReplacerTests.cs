@@ -129,6 +129,46 @@ public sealed class OriginalReplacerTests
         }
     }
 
+    // ---- What the swap answers (T-306) ----------------------------------------------------------
+
+    /// <summary>A disposer that can show the backup went into the bin, as the app's Recycle Bin one can.</summary>
+    private sealed class BinningDisposer : IOriginalDisposer
+    {
+        public void DisposeOriginalBackup(string backupPath) => File.Delete(backupPath);
+
+        public bool DisposeAndConfirmBinned(string path)
+        {
+            DisposeOriginalBackup(path);
+            return true;
+        }
+    }
+
+    /// <summary>The backup leaves by another road: gone, with no proof it reached the bin.</summary>
+    private sealed class MovingAwayDisposer : IOriginalDisposer
+    {
+        public void DisposeOriginalBackup(string backupPath) => File.Move(backupPath, backupPath + ".moved-away");
+    }
+
+    [Trait("serves-spec", "SPEC-002")]
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void Replace_AnswersWhatTheDisposerCanShow_NotWhetherTheBackupIsGone(bool binned)
+    {
+        var dir = NewDir();
+        try
+        {
+            var (original, produced) = Fixture(dir);
+            IOriginalDisposer disposer = binned ? new BinningDisposer() : new MovingAwayDisposer();
+
+            var answer = new OriginalReplacer(disposer).Replace(produced, original);
+
+            answer.Should().Be(binned);
+            File.Exists(Backup(original)).Should().BeFalse("gone either way, which is why it proves nothing");
+        }
+        finally { Cleanup(dir); }
+    }
+
     // ---- The swap: produced bytes in, original kept as a backup (I42) --------------------------
 
     [Trait("serves-spec", "SPEC-002")]

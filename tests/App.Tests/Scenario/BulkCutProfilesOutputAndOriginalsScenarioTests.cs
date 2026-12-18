@@ -143,6 +143,12 @@ public sealed class BulkCutProfilesOutputAndOriginalsScenarioTests : IDisposable
 
             try { File.Delete(backupPath); } catch { /* mirrors the real disposer */ }
         }
+
+        public bool DisposeAndConfirmBinned(string path)
+        {
+            DisposeOriginalBackup(path);
+            return !File.Exists(path);
+        }
     }
 
     // ---- helpers ----------------------------------------------------------------------------------

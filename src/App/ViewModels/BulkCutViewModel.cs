@@ -1203,6 +1203,7 @@ public sealed class BulkCutViewModel : ObservableObject
 
         var binned = 0;
         var refusedPaths = new List<string>();
+        var gonePaths = new List<string>();
 
         foreach (var row in rows)
         {
@@ -1215,12 +1216,21 @@ public sealed class BulkCutViewModel : ObservableObject
 
             try
             {
-                _originalDisposer.DisposeOriginalBackup(row.Path);
+                var intoTheBin = _originalDisposer.DisposeAndConfirmBinned(row.Path);
 
                 // The disposer is best-effort BY CONTRACT, so verify rather than assume it worked.
                 if (FileFacts.Exists(row.Path))
                 {
                     refusedPaths.Add(row.Path);
+                    continue;
+                }
+
+                // T-306: gone is not binned. The drive dropped or a program moved it: nothing of ours is in the bin, so
+                // it is not counted toward emptying it, and the row does not claim its original was binned.
+                if (!intoTheBin)
+                {
+                    row.IsCheckedByUser = false;   // no source left to trim again; the user can re-tick it
+                    gonePaths.Add(row.Path);
                     continue;
                 }
 
@@ -1262,6 +1272,11 @@ public sealed class BulkCutViewModel : ObservableObject
         if (inUse.Count > 0)
         {
             left.Add($"Still in use: {DescribeRefusals(inUse)}");
+        }
+
+        if (gonePaths.Count > 0)
+        {
+            left.Add($"No longer there, so not moved to the Recycle Bin: {string.Join(", ", gonePaths.Select(System.IO.Path.GetFileName))}");
         }
 
         var line = left.Count == 0
@@ -1328,11 +1343,13 @@ public sealed class BulkCutViewModel : ObservableObject
 
     /// <summary>
     /// T-292 — under Replace originals the run bins each old file itself, as the swap's backup. One the bin cannot
-    /// take stays beside the video, and the run's report says so.
+    /// take stays beside the video, and the run's report says so. T-306: it also names one that left some other way,
+    /// which is not in the bin.
     /// </summary>
     private void ReportBackupsTheBinCouldNotTake(IReadOnlyList<BulkItemViewModel> ran)
     {
         var kept = new List<(string Kept, string Why)>();
+        var gone = new List<string>();
         foreach (var row in ran)
         {
             if (row.RowState != RowState.Done || !FileFacts.Same(row.OutputPath, row.Path))
@@ -1341,18 +1358,35 @@ public sealed class BulkCutViewModel : ObservableObject
             }
 
             var backup = row.Path + OriginalReplacer.BackupSuffix;
-            if (FileFacts.Exists(backup) && WhyTheBinCannotTake(backup) is { } why)
+            if (!FileFacts.Exists(backup))
+            {
+                if (_originalDisposer is not null && !row.RunBinnedItsOriginal)
+                {
+                    gone.Add(backup);
+                }
+            }
+            else if (WhyTheBinCannotTake(backup) is { } why)
             {
                 kept.Add((backup, why));
             }
         }
 
-        if (kept.Count == 0)
+        if (kept.Count == 0 && gone.Count == 0)
         {
             return;
         }
 
-        AppendToRunSummary($"Not moved to the Recycle Bin, still beside the video: {DescribeUnbinnable(kept)}");
+        if (kept.Count > 0)
+        {
+            AppendToRunSummary($"Not moved to the Recycle Bin, still beside the video: {DescribeUnbinnable(kept)}");
+        }
+
+        if (gone.Count > 0)
+        {
+            AppendToRunSummary(
+                $"No longer there, so not moved to the Recycle Bin: {string.Join(", ", gone.Select(System.IO.Path.GetFileName))}");
+        }
+
         if (BatchState == BulkBatchState.Completed)
         {
             _runReport = Operation.ResultSummary;   // part of what the run did
@@ -1605,14 +1639,13 @@ public sealed class BulkCutViewModel : ObservableObject
 
     /// <summary>
     /// Under Replace originals the run itself bins each original, as the backup the swap leaves beside the new
-    /// file (T-122), so the sweep finds nothing to do. That original went into the bin when the backup is gone;
-    /// one the disposer could not remove is still there.
+    /// file (T-122), so the sweep finds nothing to do. Whether it went into the bin is the disposer's own answer,
+    /// carried up in the run's ledger (T-306): a backup that is merely gone proves nothing.
     /// </summary>
     private bool ReplacedItsOriginalIntoTheBin(BulkItemViewModel row) =>
         _originalDisposer is not null
         && row.RowState == RowState.Done
-        && FileFacts.Same(row.OutputPath, row.Path)
-        && !FileFacts.Exists(row.Path + OriginalReplacer.BackupSuffix);
+        && row.RunBinnedItsOriginal;
 
     /// <summary>
     /// T-156 — empty the Recycle Bin so the space is actually freed. Injectable so the destructive step

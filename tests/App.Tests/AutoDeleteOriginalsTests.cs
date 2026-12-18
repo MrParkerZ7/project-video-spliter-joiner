@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Threading.Tasks;
@@ -7,7 +8,6 @@ using VideoSplitJoiner.App.ViewModels;
 using VideoSplitJoiner.Core.Bulk;
 using VideoSplitJoiner.Core.Errors;
 using VideoSplitJoiner.Core.Io;
-using System.Collections.Generic;
 using Xunit;
 
 namespace VideoSplitJoiner.App.Tests;
@@ -47,6 +47,12 @@ public sealed class AutoDeleteOriginalsTests
         {
             Disposed.Add(backupPath);
             try { File.Delete(backupPath); } catch { /* mirrors the real disposer */ }
+        }
+
+        public bool DisposeAndConfirmBinned(string path)
+        {
+            DisposeOriginalBackup(path);
+            return !File.Exists(path);
         }
     }
 
@@ -249,6 +255,12 @@ public sealed class AutoDeleteOriginalsTests
                 File.Delete(backupPath);
             }
         }
+
+        public bool DisposeAndConfirmBinned(string path)
+        {
+            DisposeOriginalBackup(path);
+            return !File.Exists(path);
+        }
     }
 
     /// <summary>
@@ -258,7 +270,7 @@ public sealed class AutoDeleteOriginalsTests
     /// </summary>
     private async Task<(BulkCutViewModel Vm, int Emptied)> RunArmedBatchAsync(
         IOriginalDisposer? disposer, string[] names, Func<string, string?>? outputFor = null, bool replace = false,
-        bool autoClear = false)
+        bool autoClear = false, Func<string, bool>? binnedByRun = null)
     {
         var probe = new BulkFakeProbe();
         var engine = new FakeBulkTrimEngine();
@@ -278,8 +290,12 @@ public sealed class AutoDeleteOriginalsTests
 
         engine.ResultFactory = (items, _) => new BatchResult(
             BatchOutcome.Completed,
-            items.Select(i => new BulkTrimItemResult(
-                i, ItemOutcome.Done, outputs[i.InputPath], null, Array.Empty<string>())).ToList());
+            items.Select(i => new BulkTrimItemResult(i, ItemOutcome.Done, outputs[i.InputPath], null, Array.Empty<string>())
+            {
+                // Under Replace the run's own answer (T-306): a backup left beside the video was not binned.
+                OriginalBinned = replace && (binnedByRun?.Invoke(i.InputPath)
+                    ?? !File.Exists(i.InputPath + OriginalReplacer.BackupSuffix)),
+            }).ToList());
 
         var emptied = 0;
         vm.EmptyRecycleBinAction = () => emptied++;
@@ -434,6 +450,45 @@ public sealed class AutoDeleteOriginalsTests
         emptied.Should().Be(0, "a was refused and b was never handed to the bin by this app");
     }
 
+    // ---- T-306: "it is gone" is not "it went into the bin" --------------------------------------------
+
+    /// <summary>
+    /// The file leaves during the delete by another road (the drive drops, a program moves it): gone afterwards, and no
+    /// proof it went into the bin, so the default <see cref="IOriginalDisposer.DisposeAndConfirmBinned"/> says no.
+    /// </summary>
+    private sealed class MovedAwayDisposer : IOriginalDisposer
+    {
+        public void DisposeOriginalBackup(string backupPath) => File.Move(backupPath, backupPath + ".moved-away");
+    }
+
+    [Trait("serves-spec", "SPEC-011")]
+    [Fact]
+    public async Task AnOriginalThatLeavesDuringTheDelete_IsNotCountedAsBinned()
+    {
+        var (vm, emptied) = await RunArmedBatchAsync(new MovedAwayDisposer(), new[] { "a.mp4" });
+
+        emptied.Should().Be(0, "this app put nothing into the bin, so emptying it would only destroy other files");
+        vm.Operation.ResultSummary.Should().Contain("Sent 0 to the Recycle Bin")
+            .And.Contain("No longer there, so not moved to the Recycle Bin: a.mp4");
+        var row = vm.Items.Single();
+        row.OriginalDeleted.Should().BeFalse("nothing shows its original was binned");
+        row.IsCheckedByUser.Should().BeFalse("its source is gone, so the next Run must not try to trim it again");
+    }
+
+    [Trait("serves-spec", "SPEC-011")]
+    [Fact]
+    public async Task UnderReplace_ABackupThatLeavesSomeOtherWay_DoesNotEmptyTheBin()
+    {
+        // The ledger says the run put no old file into the bin, and there is no backup beside the video either.
+        var (vm, emptied) = await RunArmedBatchAsync(
+            new RecordingDisposer(), new[] { "a.mp4" }, Replaced(), replace: true, binnedByRun: _ => false);
+
+        emptied.Should().Be(0, "a backup that is merely gone is no proof of anything in the bin");
+        vm.Operation.ResultSummary.Should().Contain(
+            "No longer there, so not moved to the Recycle Bin: a.mp4.vsj-original",
+            "the old file is not where the user would look for it, so the run says so");
+    }
+
     // Under Replace originals the run bins each old file itself, as the .vsj-original backup of the swap, and the sweep
     // finds nothing to do. A backup that is gone went into the bin; one still beside the video was refused.
 
@@ -452,10 +507,11 @@ public sealed class AutoDeleteOriginalsTests
     [Fact]
     public async Task UnderReplace_ARunThatBinnedItsOriginals_EmptiesTheBinOnce()
     {
-        var (_, emptied) = await RunArmedBatchAsync(
+        var (vm, emptied) = await RunArmedBatchAsync(
             new RecordingDisposer(), new[] { "a.mp4", "b.mp4" }, Replaced(), replace: true);
 
         emptied.Should().Be(1, "the old files are in the bin, and freeing that space is what the box was ticked for");
+        vm.Operation.ResultSummary.Should().NotContain("No longer there", "both went into the bin");
     }
 
     [Trait("serves-spec", "SPEC-011")]
@@ -509,8 +565,8 @@ public sealed class AutoDeleteOriginalsTests
         pump.DrainToEmpty();
         engine.ResultFactory = (items, _) => new BatchResult(
             BatchOutcome.Completed,
-            items.Select(i => new BulkTrimItemResult(i, ItemOutcome.Done, i.InputPath, null, Array.Empty<string>()))
-                .ToList());
+            items.Select(i => new BulkTrimItemResult(i, ItemOutcome.Done, i.InputPath, null, Array.Empty<string>())
+            { OriginalBinned = true }).ToList());
         var emptied = 0;
         vm.EmptyRecycleBinAction = () => emptied++;
         vm.ConfirmPermanentDeletion = () => true;
@@ -583,8 +639,8 @@ public sealed class AutoDeleteOriginalsTests
         var first = await AddRowAsync(vm, probe, MakeVideo("first.mp4"));
         engine.ResultFactory = (items, _) => new BatchResult(
             BatchOutcome.Completed,
-            items.Select(i => new BulkTrimItemResult(i, ItemOutcome.Done, i.InputPath, null, Array.Empty<string>()))
-                .ToList());
+            items.Select(i => new BulkTrimItemResult(i, ItemOutcome.Done, i.InputPath, null, Array.Empty<string>())
+            { OriginalBinned = !File.Exists(i.InputPath + OriginalReplacer.BackupSuffix) }).ToList());
         var emptied = 0;
         vm.EmptyRecycleBinAction = () => emptied++;
         vm.ConfirmPermanentDeletion = () => true;

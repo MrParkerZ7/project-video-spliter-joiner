@@ -161,6 +161,44 @@ public sealed class ReplaceOriginalSafetyTests
         finally { Cleanup(dir); }
     }
 
+    /// <summary>T-306 — the split result carries the disposer's answer, never an inference from the disk.</summary>
+    private sealed class AnsweringDisposer : IOriginalDisposer
+    {
+        private readonly bool _answer;
+
+        public AnsweringDisposer(bool answer) => _answer = answer;
+
+        public void DisposeOriginalBackup(string backupPath) => File.Delete(backupPath);
+
+        public bool DisposeAndConfirmBinned(string path)
+        {
+            DisposeOriginalBackup(path);
+            return _answer;
+        }
+    }
+
+    [Trait("serves-spec", "SPEC-002")]
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task AReplaceRun_ReportsWhetherTheOriginalWentIntoTheBin(bool binned)
+    {
+        var dir = NewDir();
+        try
+        {
+            var input = Path.Combine(dir, "clip.mp4");
+            File.WriteAllText(input, OriginalContent);
+            var engine = new SplitEngine(
+                new RecordingFakeRunner(), new FakeProbe(TimeSpan.FromSeconds(10), Keyframes), new ErrorLogWriter(),
+                new FakeDiskSpaceProbe(long.MaxValue), new AnsweringDisposer(binned));
+
+            var result = await engine.SplitAsync(ReplaceRequest(input));
+
+            result.OriginalBinned.Should().Be(binned);
+        }
+        finally { Cleanup(dir); }
+    }
+
     // ---- The load-bearing failure paths --------------------------------------------------------
 
     [Trait("serves-spec", "SPEC-002")]

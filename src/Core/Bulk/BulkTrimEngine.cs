@@ -248,6 +248,7 @@ public sealed class BulkTrimEngine : IBulkTrimEngine
             try
             {
                 var producedExactly = false;
+                var originalBinned = false; // T-306: the disposer's answer under ReplaceOriginal, carried into the ledger
 
                 // T-125: exact cutting honours the requested time by re-encoding ~1 GOP. A source whose
                 // codecs cannot be reproduced (an HEVC source since T-189, or a cut already on a keyframe) reports
@@ -295,7 +296,7 @@ public sealed class BulkTrimEngine : IBulkTrimEngine
                             // on the way out.
                             try
                             {
-                                new OriginalReplacer(_originalDisposer!).Replace(exactTarget, effective[i]);
+                                originalBinned = new OriginalReplacer(_originalDisposer!).Replace(exactTarget, effective[i]);
                             }
                             catch
                             {
@@ -335,6 +336,7 @@ public sealed class BulkTrimEngine : IBulkTrimEngine
                         .BuildAsync(item, writeTo, staged is null && overwrite[i], ct)
                         .ConfigureAwait(false);
                     var splitResult = await _splitEngine.SplitAsync(req, rowProgress, ct).ConfigureAwait(false);
+                    originalBinned = splitResult?.OriginalBinned == true;
                     if (splitResult?.Warnings is { Count: > 0 } w)
                     {
                         rowWarnings = rowWarnings.Count == 0 ? w : rowWarnings.Concat(w).ToList();
@@ -353,7 +355,8 @@ public sealed class BulkTrimEngine : IBulkTrimEngine
                 }
 
                 results[i] = new BulkTrimItemResult(
-                    item, ItemOutcome.Done, effective[i], null, rowWarnings);
+                    item, ItemOutcome.Done, effective[i], null, rowWarnings)
+                { OriginalBinned = originalBinned };
                 runnableDone++;
                 ReportRowComplete(progress, i, n, fileName, runnableDone, runnableTotal);
             }

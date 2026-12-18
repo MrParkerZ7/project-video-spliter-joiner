@@ -220,11 +220,11 @@ public sealed class SplitEngine : ISplitEngine
             // T-044: ffmpeg finished — entering the finalize phase (temp→move + verify each segment).
             status?.Report(new OperationStatus("Finalizing"));
 
-            var moved = MoveTempSegmentsIntoPlace(tempDir, produced, req.InputPath, ct);
+            var moved = MoveTempSegmentsIntoPlace(tempDir, produced, req.InputPath, out var originalBinned, ct);
 
             progress?.Report(1.0);
             status?.Report(new OperationStatus("Done", null, 1.0));
-            return new SplitResult(moved, warnings);
+            return new SplitResult(moved, warnings) { OriginalBinned = originalBinned };
         }
         finally
         {
@@ -640,8 +640,11 @@ public sealed class SplitEngine : ISplitEngine
         string tempDir,
         IReadOnlyList<(PlannedSegment Planned, string TempFile)> produced,
         string inputPath,
+        out bool originalBinned,
         CancellationToken ct)
     {
+        originalBinned = false;
+
         // T-122: VERIFY EVERY produced part BEFORE touching a single destination. Under
         // OutputMode.ReplaceOriginal a destination IS the user's original, so discovering a missing
         // part halfway through the loop would mean an already-clobbered master. Verify-then-replace
@@ -667,7 +670,7 @@ public sealed class SplitEngine : ISplitEngine
             if (string.Equals(Path.GetFullPath(dest), inputFull, StringComparison.OrdinalIgnoreCase))
             {
                 // Replace-in-place: never a delete-then-move (that window leaves the bytes nowhere).
-                ReplaceOriginalInPlace(tempFile, dest);
+                originalBinned = ReplaceOriginalInPlace(tempFile, dest);
             }
             else
             {
@@ -695,7 +698,7 @@ public sealed class SplitEngine : ISplitEngine
     /// (T-122). The implementation now lives in <see cref="OriginalReplacer"/> so the frame-exact cut
     /// path can reuse the SAME guarantee instead of its own delete-then-move (T-130).
     /// </summary>
-    private void ReplaceOriginalInPlace(string tempFile, string originalPath)
+    private bool ReplaceOriginalInPlace(string tempFile, string originalPath)
         => new OriginalReplacer(_originalDisposer).Replace(tempFile, originalPath);
 
     /// <summary>

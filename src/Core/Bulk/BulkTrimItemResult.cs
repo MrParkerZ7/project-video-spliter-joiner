@@ -18,4 +18,10 @@ public sealed record BulkTrimItemResult(
     ItemOutcome Outcome,
     string? OutputPath,
     UserFacingError? Error,
-    IReadOnlyList<string> Warnings);
+    IReadOnlyList<string> Warnings)
+{
+    /// <summary>A <see cref="ItemOutcome.Done"/> row under <see cref="OutputMode.ReplaceOriginal"/>: the old file went
+    /// into the Recycle Bin, as the disposer can show it (T-306). False for a kept backup and for one that left some
+    /// other way.</summary>
+    public bool OriginalBinned { get; init; }
+}

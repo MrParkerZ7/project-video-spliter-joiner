@@ -12,6 +12,10 @@ public sealed record SplitResult(
     IReadOnlyList<SplitSegment> Segments,
     IReadOnlyList<string> Warnings)
 {
+    /// <summary>Under <see cref="OutputMode.ReplaceOriginal"/>: the old file went into the Recycle Bin, as the
+    /// disposer can show it (T-306). Never inferred from the backup being gone.</summary>
+    public bool OriginalBinned { get; init; }
+
     /// <summary>An empty result carrying only warnings (no segments produced).</summary>
     public static SplitResult Empty(IReadOnlyList<string> warnings) =>
         new(Array.Empty<SplitSegment>(), warnings);

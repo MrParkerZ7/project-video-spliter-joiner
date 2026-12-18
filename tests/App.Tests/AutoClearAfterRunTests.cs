@@ -56,6 +56,12 @@ public sealed class AutoClearAfterRunTests
                 try { File.Delete(backupPath); } catch { /* mirrors the real disposer */ }
             }
         }
+
+        public bool DisposeAndConfirmBinned(string path)
+        {
+            DisposeOriginalBackup(path);
+            return !File.Exists(path);
+        }
     }
 
     private string MakeVideo(string name)
@@ -114,7 +120,8 @@ public sealed class AutoClearAfterRunTests
         => engine.ResultFactory = (items, _) => new BatchResult(
             BatchOutcome.Completed,
             items.Select((item, i) => new BulkTrimItemResult(
-                    item, ItemOutcome.Done, item.InputPath, null, warnings?.Invoke(i) ?? Array.Empty<string>()))
+                    item, ItemOutcome.Done, item.InputPath, null, warnings?.Invoke(i) ?? Array.Empty<string>())
+            { OriginalBinned = true })   // as the real replace does: the old file went into the bin (T-306)
                 .ToList());
 
     // ---- The feature ---------------------------------------------------------------------------------

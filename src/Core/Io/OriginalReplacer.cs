@@ -37,7 +37,9 @@ public sealed class OriginalReplacer
     /// a backup until the swap has committed. Throws if the replacement genuinely cannot be completed —
     /// in which case the original is left exactly as it was.
     /// </summary>
-    public void Replace(string producedFile, string originalPath)
+    /// <returns>Whether the old file went into the Recycle Bin, as the disposer can show it (T-306): false for a
+    /// backup that is kept, and for one that left some other way.</returns>
+    public bool Replace(string producedFile, string originalPath)
     {
         var backup = originalPath + BackupSuffix;
         SetAsideEarlierBackup(backup);
@@ -62,7 +64,7 @@ public sealed class OriginalReplacer
             }
         }
 
-        _disposer.DisposeOriginalBackup(backup);
+        return _disposer.DisposeAndConfirmBinned(backup);
     }
 
     /// <summary>

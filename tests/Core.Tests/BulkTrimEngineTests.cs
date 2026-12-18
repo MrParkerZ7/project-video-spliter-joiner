@@ -652,6 +652,9 @@ internal sealed class FakeSplitEngine : ISplitEngine
 
     public int CallCount => Received.Count;
 
+    /// <summary>T-306: what a successful split reports for its replaced original.</summary>
+    public bool OriginalBinned { get; set; }
+
     // --- SPEC-002#I15 sequential-run instrumentation (mirrors FakeThumbnailService.Gate/PeakConcurrent) --
 
     private readonly object _concurrencyLock = new();
@@ -745,7 +748,8 @@ internal sealed class FakeSplitEngine : ISplitEngine
                     progress?.Report(1.0);
                     return new SplitResult(
                         new[] { new SplitSegment(outputPath, TimeSpan.Zero, TimeSpan.Zero, TimeSpan.Zero, TimeSpan.Zero) },
-                        _successWarnings ?? Array.Empty<string>());
+                        _successWarnings ?? Array.Empty<string>())
+                    { OriginalBinned = OriginalBinned };
             }
         }
         finally
