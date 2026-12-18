@@ -176,7 +176,7 @@ public interface IAppSettings
     /// outro-from-end that can be applied to any Bulk Cut row/batch. Ordered by save order, deduped by
     /// <see cref="CutProfile.Name"/> (case-insensitive). Empty when none are saved / on a first launch or
     /// a legacy settings file that predates the feature. Read-only — mutate via <see cref="SaveProfile"/>
-    /// / <see cref="DeleteProfile"/>.
+    /// / <see cref="RenameProfile"/> / <see cref="DeleteProfile"/>.
     /// </summary>
     IReadOnlyList<CutProfile> CutProfiles { get; }
 
@@ -187,6 +187,22 @@ public interface IAppSettings
     /// memory for the session and never throws to the caller).
     /// </summary>
     void SaveProfile(CutProfile profile);
+
+    /// <summary>
+    /// T-314 — replace the cut profile named <paramref name="currentName"/> (case-insensitive) with
+    /// <paramref name="renamed"/> <b>at its index</b>, so it keeps its place in the list, and persist once.
+    /// <see cref="SaveProfile"/> cannot do this: a new name appends. Returns <c>false</c>, writing nothing, for a
+    /// null or blank current name, a current name no profile has, or a new name a DIFFERENT profile already has
+    /// (case-insensitive): a rename never merges into or overwrites another profile. No picture file is touched.
+    /// </summary>
+    /// <exception cref="System.ArgumentNullException"><paramref name="renamed"/> is null.</exception>
+    bool RenameProfile(string currentName, CutProfile renamed);
+
+    /// <summary>
+    /// T-314 — whether the last write reached the file. A write is best-effort (a failure keeps the change in memory
+    /// only), so a caller about to delete a file the written settings no longer name asks this first.
+    /// </summary>
+    bool LastWriteSucceeded => true;
 
     /// <summary>
     /// Delete the cut profile whose <see cref="CutProfile.Name"/> matches <paramref name="name"/>

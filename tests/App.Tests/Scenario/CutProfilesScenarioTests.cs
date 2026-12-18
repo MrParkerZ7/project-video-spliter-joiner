@@ -1054,4 +1054,294 @@ public sealed class CutProfilesScenarioTests : IDisposable
 
         File.Exists(path).Should().BeFalse("with no edit open there is nothing a button may write");
     }
+
+    // ---- SPEC-007 I129-I134 (T-314): renaming a saved profile from the Edit popup -----------------------------------
+
+    private string StoreDir => Path.Combine(_dir, "store");
+
+    private string Kept(string profile) => Path.Combine(StoreDir, ProfileThumbnailStore.SafeFileName(profile) + ".png");
+
+    /// <summary>A picture stored under <paramref name="profile"/>'s own name, as the app stores one.</summary>
+    private string StoredFor(string profile) =>
+        new ProfileThumbnailStore(StoreDir).Save(profile, Source($"{Guid.NewGuid():N}.png", PngSignature.Concat(Ascii(profile)).ToArray()));
+
+    private static void RenameTo(BulkCutViewModel vm, string name)
+    {
+        vm.EditedProfileName = name;
+        vm.RenameProfileCommand.Execute(null);
+    }
+
+    private static string[] Names(string path) => new AppSettings(path).CutProfiles.Select(p => p.Name).ToArray();
+
+    [Fact]
+    [Trait("case", "SC-cut-profiles-R129-S1")]
+    [Trait("serves-spec", "SPEC-007")]
+    public void SC_cut_profiles_R129_S1_ARename_KeepsThePlaceAndTheValuesOnDisk()
+    {
+        var (_, vm, path) = EditScenario(
+            "Season 1", new CutProfile("First", Sec(1), null), new CutProfile("Season 1", Sec(32), Sec(20)), new CutProfile("Last", Sec(2), null));
+
+        RenameTo(vm, "S1 intro");
+
+        Names(path).Should().Equal("First", "S1 intro", "Last");
+        Saved(path, "S1 intro").Should().Be(new CutProfile("S1 intro", Sec(32), Sec(20)));
+    }
+
+    [Fact]
+    [Trait("case", "SC-cut-profiles-R129-F1")]
+    [Trait("serves-spec", "SPEC-007")]
+    public void SC_cut_profiles_R129_F1_WithNoEditOpen_RenameIsDisabled_AndAnExecuteWritesNothing()
+    {
+        var (_, vm, path) = EditScenario("Series", new CutProfile("Series", Sec(32), Sec(20)));
+        vm.EndProfileEditCommand.Execute(null);
+        NothingMayBeWritten(path);
+
+        vm.EditedProfileName = "Other name";
+        vm.RenameProfileCommand.CanExecute(null).Should().BeFalse();
+        vm.RenameProfileCommand.Execute(null);
+
+        File.Exists(path).Should().BeFalse();
+    }
+
+    [Fact]
+    [Trait("case", "SC-cut-profiles-R129-B1")]
+    [Trait("serves-spec", "SPEC-007")]
+    public void SC_cut_profiles_R129_B1_SettingsRefuseAnUnknownOrBlankCurrentName_AndWriteNothing()
+    {
+        var (settings, _, path) = EditScenario("Series", new CutProfile("Series", Sec(32), Sec(20)));
+        NothingMayBeWritten(path);
+        var renamed = new CutProfile("New", Sec(32), Sec(20));
+
+        settings.RenameProfile("Nobody", renamed).Should().BeFalse();
+        settings.RenameProfile("  ", renamed).Should().BeFalse();
+        settings.RenameProfile(null!, renamed).Should().BeFalse();
+
+        File.Exists(path).Should().BeFalse();
+    }
+
+    [Fact]
+    [Trait("case", "SC-cut-profiles-R130-S1")]
+    [Trait("serves-spec", "SPEC-007")]
+    public void SC_cut_profiles_R130_S1_AChangeOfLetterCaseOnly_IsSaved()
+    {
+        var (_, vm, path) = EditScenario("ep intro", new CutProfile("ep intro", Sec(32), null));
+
+        RenameTo(vm, "Ep Intro");
+
+        Names(path).Should().Equal("Ep Intro");
+    }
+
+    [Fact]
+    [Trait("case", "SC-cut-profiles-R130-F1")]
+    [Trait("serves-spec", "SPEC-007")]
+    public void SC_cut_profiles_R130_F1_AnotherProfilesNameInAnyCase_IsRefused_AndNothingIsWritten()
+    {
+        var (_, vm, path) = EditScenario("Series", new CutProfile("Series", Sec(32), null), new CutProfile("Other", Sec(5), null));
+        NothingMayBeWritten(path);
+
+        RenameTo(vm, "oTHEr");
+
+        vm.RenameRefusal.Should().Be("Another profile is already called \"Other\".");
+        File.Exists(path).Should().BeFalse();
+    }
+
+    [Fact]
+    [Trait("case", "SC-cut-profiles-R130-B1")]
+    [Trait("serves-spec", "SPEC-007")]
+    public void SC_cut_profiles_R130_B1_BlankIsRefused_AndTheCurrentNameWithSpacesAroundIsANoOp()
+    {
+        var (_, vm, path) = EditScenario("Series", new CutProfile("Series", Sec(32), null));
+        NothingMayBeWritten(path);
+
+        RenameTo(vm, "   ");
+        vm.RenameRefusal.Should().Be("Type a name for the profile.");
+        RenameTo(vm, "  Series ");
+        vm.RenameRefusal.Should().BeNull();
+
+        File.Exists(path).Should().BeFalse();
+    }
+
+    [Fact]
+    [Trait("case", "SC-cut-profiles-R131-S1")]
+    [Trait("serves-spec", "SPEC-007")]
+    public void SC_cut_profiles_R131_S1_ThePictureMovesToTheNewNamesFile_AndSurvivesAReload()
+    {
+        var picture = StoredFor("Season 1");
+        var bytes = File.ReadAllBytes(picture);
+        var (_, vm, path) = EditScenario("Season 1", new CutProfile("Season 1", Sec(32), null, picture));
+
+        RenameTo(vm, "S1 intro");
+
+        Saved(path, "S1 intro").ThumbnailPath.Should().Be(Kept("S1 intro"));
+        File.ReadAllBytes(Kept("S1 intro")).Should().Equal(bytes);
+        File.Exists(picture).Should().BeFalse();
+    }
+
+    [Fact]
+    [Trait("case", "SC-cut-profiles-R131-F1")]
+    [Trait("serves-spec", "SPEC-007")]
+    public void SC_cut_profiles_R131_F1_APictureWhoseFileIsGone_NeverKeepsTheOldNamesPath()
+    {
+        var (_, vm, path) = EditScenario("Series", new CutProfile("Series", Sec(32), null, Kept("Series")));
+
+        RenameTo(vm, "S1");
+
+        Saved(path, "S1").ThumbnailPath.Should().Be(Kept("S1"), "its own slot, so an apply re-takes it");
+        File.Exists(Kept("S1")).Should().BeFalse("nothing is created");
+    }
+
+    [Fact]
+    [Trait("case", "SC-cut-profiles-R131-B1")]
+    [Trait("serves-spec", "SPEC-007")]
+    public void SC_cut_profiles_R131_B1_APictureOutsideTheStore_IsNeitherCopiedNorDeleted()
+    {
+        var mine = Source("holiday.png", PngSignature.Concat(Ascii("mine")).ToArray());
+        var (_, vm, path) = EditScenario("Series", new CutProfile("Series", Sec(32), null, mine));
+
+        RenameTo(vm, "S1");
+
+        Saved(path, "S1").ThumbnailPath.Should().Be(mine);
+        File.Exists(mine).Should().BeTrue();
+        File.Exists(Kept("S1")).Should().BeFalse();
+    }
+
+    [Fact]
+    [Trait("case", "SC-cut-profiles-R132-S1")]
+    [Trait("serves-spec", "SPEC-007")]
+    public void SC_cut_profiles_R132_S1_ALockedPicture_IsReported_AndTheProfileKeepsItsName()
+    {
+        var picture = StoredFor("Series");
+        var (_, vm, path) = EditScenario("Series", new CutProfile("Series", Sec(32), null, picture));
+        NothingMayBeWritten(path);
+
+        using (new FileStream(picture, FileMode.Open, FileAccess.Read, FileShare.None))
+        {
+            RenameTo(vm, "S1");
+        }
+
+        vm.Operation.Error!.Message.Should().Be("The profile's picture could not be moved, so the profile was not renamed.");
+        vm.EditedProfile!.Name.Should().Be("Series");
+        File.Exists(path).Should().BeFalse();
+    }
+
+    [Fact]
+    [Trait("case", "SC-cut-profiles-R132-F1")]
+    [Trait("serves-spec", "SPEC-007")]
+    public void SC_cut_profiles_R132_F1_TheNextSuccessfulRename_TakesTheReportDown()
+    {
+        var picture = StoredFor("Series");
+        var (_, vm, path) = EditScenario("Series", new CutProfile("Series", Sec(32), null, picture));
+        using (new FileStream(picture, FileMode.Open, FileAccess.Read, FileShare.None))
+        {
+            RenameTo(vm, "S1");
+        }
+
+        vm.RenameProfileCommand.Execute(null);
+
+        vm.Operation.Error.Should().BeNull();
+        Names(path).Should().Equal("S1");
+    }
+
+    [Fact]
+    [Trait("case", "SC-cut-profiles-R132-B1")]
+    [Trait("serves-spec", "SPEC-007")]
+    public void SC_cut_profiles_R132_B1_AFailedCarry_LeavesNoHalfWrittenFileBehind()
+    {
+        var picture = StoredFor("Series");
+        var (_, vm, _) = EditScenario("Series", new CutProfile("Series", Sec(32), null, picture));
+
+        using (new FileStream(picture, FileMode.Open, FileAccess.Read, FileShare.None))
+        {
+            RenameTo(vm, "S1");
+        }
+
+        Directory.GetFiles(StoreDir).Should().Equal(picture);
+    }
+
+    [Fact]
+    [Trait("case", "SC-cut-profiles-R133-S1")]
+    [Trait("serves-spec", "SPEC-007")]
+    public void SC_cut_profiles_R133_S1_TheEditStaysOnTheRenamedProfile_AndTheNextMoveSavesUnderTheNewName()
+    {
+        var (_, vm, path) = EditScenario("Series", new CutProfile("Series", Sec(32), Sec(20)));
+
+        RenameTo(vm, "S1");
+        vm.NudgeIntroCommand.Execute("5");
+
+        vm.IsEditingProfile.Should().BeTrue();
+        vm.SelectedProfile!.Name.Should().Be("S1");
+        Names(path).Should().Equal("S1");
+        Saved(path, "S1").IntroFromStart.Should().Be(Sec(37));
+    }
+
+    [Fact]
+    [Trait("case", "SC-cut-profiles-R133-F1")]
+    [Trait("serves-spec", "SPEC-007")]
+    public void SC_cut_profiles_R133_F1_ARefusedRename_LeavesTheEditOnTheProfileItOpenedOn()
+    {
+        var (_, vm, _) = EditScenario("Series", new CutProfile("Series", Sec(32), null), new CutProfile("Other", Sec(5), null));
+
+        RenameTo(vm, "Other");
+
+        vm.IsEditingProfile.Should().BeTrue();
+        vm.EditedProfile!.Name.Should().Be("Series");
+        vm.SelectedProfile!.Name.Should().Be("Series");
+    }
+
+    [Fact]
+    [Trait("case", "SC-cut-profiles-R133-B1")]
+    [Trait("serves-spec", "SPEC-007")]
+    public void SC_cut_profiles_R133_B1_RevertAfterARename_RestoresTheOpenedOffsetsUnderTheNewName()
+    {
+        var (_, vm, path) = EditScenario("Series", new CutProfile("Series", Sec(32), Sec(20)));
+        vm.NudgeIntroCommand.Execute("5");
+        vm.NudgeOutroCommand.Execute("1");
+
+        RenameTo(vm, "S1");
+        vm.RevertProfileEditCommand.Execute(null);
+
+        Saved(path, "S1").Should().Be(new CutProfile("S1", Sec(32), Sec(20)));
+        Names(path).Should().Equal("S1");
+    }
+
+    [Fact]
+    [Trait("case", "SC-cut-profiles-R134-S1")]
+    [Trait("serves-spec", "SPEC-007")]
+    public void SC_cut_profiles_R134_S1_ARename_BumpsTheGenerationOfBothNames()
+    {
+        var (_, vm, _) = EditScenario("Series", new CutProfile("Series", Sec(32), null));
+        var (old, renamed) = (vm.PictureGeneration("Series"), vm.PictureGeneration("S1"));
+
+        RenameTo(vm, "S1");
+
+        vm.PictureGeneration("Series").Should().BeGreaterThan(old);
+        vm.PictureGeneration("S1").Should().BeGreaterThan(renamed);
+    }
+
+    [Fact]
+    [Trait("case", "SC-cut-profiles-R134-F1")]
+    [Trait("serves-spec", "SPEC-007")]
+    public void SC_cut_profiles_R134_F1_ARefusedRename_BumpsNothing()
+    {
+        var (_, vm, _) = EditScenario("Series", new CutProfile("Series", Sec(32), null), new CutProfile("Other", Sec(5), null));
+        var (mine, theirs) = (vm.PictureGeneration("Series"), vm.PictureGeneration("Other"));
+
+        RenameTo(vm, "Other");
+
+        vm.PictureGeneration("Series").Should().Be(mine);
+        vm.PictureGeneration("Other").Should().Be(theirs);
+    }
+
+    [Fact]
+    [Trait("case", "SC-cut-profiles-R134-B1")]
+    [Trait("serves-spec", "SPEC-007")]
+    public void SC_cut_profiles_R134_B1_ACaseOnlyRename_StillBumpsTheName()
+    {
+        var (_, vm, _) = EditScenario("ep intro", new CutProfile("ep intro", Sec(32), null));
+        var before = vm.PictureGeneration("ep intro");
+
+        RenameTo(vm, "Ep Intro");
+
+        vm.PictureGeneration("EP INTRO").Should().BeGreaterThan(before);
+    }
 }

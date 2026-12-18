@@ -63,6 +63,7 @@ public sealed class MainViewModelTabStripButtonsTests
         }
         public void DeleteProfile(string name) =>
             _cutProfiles.RemoveAll(p => string.Equals(p.Name, name, StringComparison.OrdinalIgnoreCase));
+        public bool RenameProfile(string currentName, CutProfile renamed) => false;
     }
 
     private sealed class FakeProbe : IMediaProbe

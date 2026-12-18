@@ -455,11 +455,31 @@ public partial class BulkCutView : UserControl
 
     /// <summary>
     /// T-313 — the Edit popup opened. It is a window of its own, so keyboard focus stays where it was until something
-    /// inside it takes it; moving it to the panel is what lets Escape reach <see cref="OnEditProfileKeyDown"/>.
+    /// inside it takes it. T-314: the name box takes it, with its text selected, so typing replaces the name; Escape
+    /// from there still reaches <see cref="OnEditProfileKeyDown"/> on the panel around it.
     /// </summary>
     private void OnEditProfilePopupOpened(object? sender, EventArgs e) =>
         Dispatcher.BeginInvoke(
-            new Action(() => EditProfilePanel.Focus()), System.Windows.Threading.DispatcherPriority.Input);
+            new Action(() =>
+            {
+                EditProfileNameBox.Focus();
+                EditProfileNameBox.SelectAll();
+            }),
+            System.Windows.Threading.DispatcherPriority.Input);
+
+    /// <summary>T-314 — Enter in the name box renames, when the name can be taken.</summary>
+    private void OnEditProfileNameKeyDown(object sender, KeyEventArgs e)
+    {
+        if (e.Key == Key.Enter && DataContext is BulkCutViewModel vm)
+        {
+            if (vm.RenameProfileCommand.CanExecute(null))
+            {
+                vm.RenameProfileCommand.Execute(null);
+            }
+
+            e.Handled = true;
+        }
+    }
 
     /// <summary>T-313 — Escape in the popup ends the edit, as Done does. Every move was already saved.</summary>
     private void OnEditProfileKeyDown(object sender, KeyEventArgs e)

@@ -8,6 +8,11 @@ goal; `0.1.0` is the first end-to-end, shippable cut.
 ## [Unreleased]
 
 ### Added
+- **Bulk Cut: rename a saved cut profile in place.** The **✎ Edit…** window now has the profile's name at the top: type a new
+  one and click **Rename** (or press **Enter**). The profile keeps its place in the list, its intro and outro and its picture.
+  Until now a new name meant saving the profile again under it and deleting the old one, which moved it to the end of the list
+  and lost the picture. A name another profile already has is refused, and if the picture is open in another program nothing
+  is renamed and the screen says so.
 - **Bulk Cut: move a saved cut profile's intro and outro by a few seconds — ✎ Edit….** Select a profile's chip and click
   **✎ Edit…** (right after **Apply to all**): a small window opens with the intro and the outro of that profile and six buttons
   for each, **-10 -5 -1 +1 +5 +10** seconds. **+ cuts more and - cuts less** on both rows, each click is saved at once and the

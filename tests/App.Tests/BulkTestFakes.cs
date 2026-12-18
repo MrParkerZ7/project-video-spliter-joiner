@@ -548,6 +548,28 @@ internal sealed class FakeSettings : IAppSettings
         ProfileWrites++;
         _cutProfiles.RemoveAll(p => string.Equals(p.Name, name, StringComparison.OrdinalIgnoreCase));
     }
+
+    /// <summary>T-314 — when set, its answer replaces the list's: the refusal the real settings give after the carry.</summary>
+    public Func<string, CutProfile, bool>? RenameOverride { get; set; }
+
+    public bool RenameProfile(string currentName, CutProfile renamed)
+    {
+        if (RenameOverride is { } answer)
+        {
+            return answer(currentName, renamed);
+        }
+
+        var index = _cutProfiles.FindIndex(p => string.Equals(p.Name, currentName, StringComparison.OrdinalIgnoreCase));
+        var taken = _cutProfiles.FindIndex(p => string.Equals(p.Name, renamed.Name, StringComparison.OrdinalIgnoreCase));
+        if (index < 0 || (taken >= 0 && taken != index))
+        {
+            return false; // nothing written, so nothing counted
+        }
+
+        ProfileWrites++;
+        _cutProfiles[index] = renamed;
+        return true;
+    }
 }
 
 /// <summary>

@@ -475,6 +475,161 @@ public sealed class ProfilePictureRefreshTests : IDisposable
         Kept(rig).Should().BeEmpty("a discarded refresh keeps nothing aside");
     }
 
+    /// <summary>T-314 (D7) — its own case: the theory above looks the profile up by <c>Series</c> afterwards.</summary>
+    [Trait("serves-spec", "SPEC-007")]
+    [Fact]
+    public async Task ARenameWhileTheGrabIsInFlight_DiscardsTheRefresh_AndBumpsBothNames()
+    {
+        const string renamed = "Renamed";
+        var rig = Build(Profile(Series, intro: 11));
+        var row = await AddRowAsync(rig, PathA);
+        var old = GivePicture(rig, Series, 64);
+        var oldBytes = File.ReadAllBytes(old);
+        Select(rig, row, Series);
+
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        rig.Thumbs.Gate = gate;
+        rig.Vm.ApplyProfileToSelected();
+        await rig.Thumbs.WhenCallCountReaches(1).WaitAsync(Bound);
+        var (oldGeneration, newGeneration) = (rig.Vm.PictureGeneration(Series), rig.Vm.PictureGeneration(renamed));
+
+        rig.Vm.EditProfileCommand.Execute(null);
+        rig.Vm.EditedProfileName = renamed;
+        rig.Vm.RenameProfileCommand.Execute(null);
+
+        rig.Vm.PictureGeneration(Series).Should().BeGreaterThan(oldGeneration);
+        rig.Vm.PictureGeneration(renamed).Should().BeGreaterThan(newGeneration);
+
+        var pending = rig.Vm.PendingPictureRefresh;
+        gate.SetResult();
+        await pending.WaitAsync(Bound);
+
+        var profile = rig.Settings.CutProfiles.Single();
+        profile.Name.Should().Be(renamed);
+        File.ReadAllBytes(profile.ThumbnailPath!).Should().Equal(oldBytes, "the carried picture, not the refresh's frame");
+        rig.Vm.ProfilePictureRefreshNote.Should().BeNull();
+        Kept(rig).Should().BeEmpty();
+        rig.Vm.Operation.Error.Should().BeNull();
+    }
+
+    /// <summary>
+    /// T-314 — a grab in flight lands on whoever holds the name when it returns, so Rename waits for it. Both grabs
+    /// that write a picture: the automatic one after a Save, and 📷 Use current frame.
+    /// </summary>
+    [Trait("serves-spec", "SPEC-007")]
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task WhileAPictureIsBeingTaken_RenameWaits(bool snapshot)
+    {
+        var player = new SnapPlayer();
+        var rig = Build(player, Profile(Series, intro: 11));
+        var row = await AddRowAsync(rig, PathA);
+        Select(rig, row, Series);
+        player.MakeReady(TimeSpan.FromSeconds(100)); // a snapshot needs a frame on screen
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        rig.Thumbs.Gate = gate;
+
+        var grab = snapshot
+            ? (Task)rig.Vm.SnapshotProfileThumbnailAsync()
+            : rig.Vm.SaveProfileWithAutoThumbnailAsync("Fresh");
+        await rig.Thumbs.WhenCallCountReaches(1).WaitAsync(Bound);
+        var held = rig.Vm.SelectedProfile!.Name;
+
+        rig.Vm.EditProfileCommand.Execute(null);
+        bool? buttonSaw = null; // what a bound button reads the last time it is told to ask
+        rig.Vm.RenameProfileCommand.CanExecuteChanged += (_, _) => buttonSaw = rig.Vm.RenameProfileCommand.CanExecute(null);
+        rig.Vm.EditedProfileName = "Renamed";
+        rig.Vm.RenameProfileCommand.CanExecute(null).Should().BeFalse();
+        rig.Vm.RenameRefusal.Should().Be("Rename waits until the picture has been taken.");
+        rig.Vm.RenameProfileCommand.Execute(null);
+        rig.Settings.CutProfiles.Select(p => p.Name).Should().Contain(held).And.NotContain("Renamed");
+
+        gate.SetResult();
+        await grab.WaitAsync(Bound);
+
+        buttonSaw.Should().BeTrue("the button must be asked again after the grab, or it stays grey");
+        rig.Vm.RenameRefusal.Should().BeNull();
+        rig.Vm.RenameProfileCommand.CanExecute(null).Should().BeTrue();
+        rig.Vm.RenameProfileCommand.Execute(null);
+        var renamed = rig.Settings.CutProfiles.Single(p => p.Name == "Renamed");
+        renamed.ThumbnailPath.Should().NotBeNull("the grab landed first, and its picture moved with the name");
+        File.Exists(renamed.ThumbnailPath!).Should().BeTrue();
+        rig.Vm.Operation.Error.Should().BeNull();
+    }
+
+    [Trait("serves-spec", "SPEC-007")]
+    [Fact]
+    public async Task AnApplyAfterRenamingAProfileWhosePictureIsGone_StillReTakesIt_UnderTheNewName()
+    {
+        var rig = Build(Profile(Series, intro: 11));
+        var row = await AddRowAsync(rig, PathA);
+        var picture = GivePicture(rig, Series, 64);
+        File.Delete(picture);
+        Select(rig, row, Series);
+        rig.Vm.EditProfileCommand.Execute(null);
+        rig.Vm.EditedProfileName = "Renamed";
+        rig.Vm.RenameProfileCommand.Execute(null);
+        rig.Vm.EndProfileEditCommand.Execute(null);
+
+        rig.Vm.ApplyProfileToSelected();
+        await rig.Vm.PendingPictureRefresh.WaitAsync(Bound);
+
+        rig.Thumbs.GetThumbnailCallCount.Should().Be(1);
+        File.Exists(rig.Settings.CutProfiles.Single().ThumbnailPath!).Should().BeTrue();
+    }
+
+    /// <summary>A grab that never returns must not keep Rename waiting for ever.</summary>
+    [Trait("serves-spec", "SPEC-007")]
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AGrabThatNeverReturns_IsGivenUp_AndRenameWorksAgain(bool snapshot)
+    {
+        var player = new SnapPlayer();
+        var rig = Build(player, Profile(Series, intro: 11));
+        var row = await AddRowAsync(rig, PathA);
+        Select(rig, row, Series);
+        player.MakeReady(TimeSpan.FromSeconds(100));
+        rig.Thumbs.Gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously); // never released
+        rig.Vm.GrabTimeLimit = TimeSpan.FromMilliseconds(100);
+
+        await (snapshot
+            ? (Task)rig.Vm.SnapshotProfileThumbnailAsync()
+            : rig.Vm.SaveProfileWithAutoThumbnailAsync("Fresh")).WaitAsync(Bound);
+
+        rig.Vm.EditProfileCommand.Execute(null);
+        rig.Vm.EditedProfileName = "Renamed";
+        rig.Vm.RenameProfileCommand.CanExecute(null).Should().BeTrue();
+    }
+
+    [Trait("serves-spec", "SPEC-007")]
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task TheReTakenNoteOnScreen_FollowsARename(bool recasedFirst)
+    {
+        var rig = Build(Profile(Series, intro: 11));
+        var row = await AddRowAsync(rig, PathA);
+        File.Delete(GivePicture(rig, Series, 64));
+        Select(rig, row, Series);
+        rig.Vm.ApplyProfileToSelected();
+        await rig.Vm.PendingPictureRefresh.WaitAsync(Bound);
+        rig.Vm.ProfilePictureRefreshNote.Should().StartWith("Picture for \"Series\"", "precondition: the note is up");
+        if (recasedFirst)
+        {
+            rig.Vm.SaveProfile("SERIES"); // the profile's letter case moves on from the note's
+            rig.Vm.ProfilePictureRefreshNote.Should().NotBeNull("precondition: a save leaves the note up");
+        }
+
+        rig.Vm.EditProfileCommand.Execute(null);
+        rig.Vm.EditedProfileName = "Renamed";
+        rig.Vm.RenameProfileCommand.Execute(null);
+
+        rig.Vm.ProfilePictureRefreshNote.Should().Be(
+            "Picture for \"Renamed\" re-taken at full size from ep01.mp4 — its old picture file was missing.");
+    }
+
     [Trait("serves-spec", "SPEC-007")]
     [Fact]
     public async Task TheGenerationOnlyEverIncreases_EvenAcrossADelete()

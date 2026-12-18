@@ -12,6 +12,7 @@ using FluentAssertions;
 using VideoSplitJoiner.App.Settings;
 using VideoSplitJoiner.App.ViewModels;
 using VideoSplitJoiner.App.Views;
+using VideoSplitJoiner.Core.Errors;
 using VideoSplitJoiner.Core.Profiles;
 using Xunit;
 
@@ -927,6 +928,682 @@ public sealed class BulkCutProfileEditTests : IDisposable
     // ---- plumbing ---------------------------------------------------------------------------------------
 
     private sealed record Rig(BulkCutViewModel Vm, FakeSettings Settings, BulkFakeProbe Probe);
+
+    // ---- T-314: rename ------------------------------------------------------------------------------
+
+    private const string NewName = "S1 intro";
+
+    private string StoreRoot => Path.Combine(_dir, "store");
+
+    private ProfileThumbnailStore Store => new(StoreRoot);
+
+    /// <summary>A picture stored the way the app stores one for <paramref name="profile"/>: under its safe name in the root.</summary>
+    private string StoredPicture(string profile) => Store.Save(profile, Png($"src-{Guid.NewGuid():N}.png", 16, 9));
+
+    private string PathInStore(string profile) => Path.Combine(StoreRoot, ProfileThumbnailStore.SafeFileName(profile) + ".png");
+
+    private string[] StoreFiles() =>
+        Directory.Exists(StoreRoot)
+            ? Directory.GetFiles(StoreRoot, "*", SearchOption.AllDirectories).OrderBy(f => f, StringComparer.Ordinal).ToArray()
+            : Array.Empty<string>();
+
+    private static void Rename(Rig rig, string name)
+    {
+        rig.Vm.EditedProfileName = name;
+        rig.Vm.RenameProfileCommand.Execute(null);
+    }
+
+    [Trait("serves-spec", "SPEC-007")]
+    [Fact]
+    public void Rename_KeepsThePlaceAndTheValues_CarriesThePicture_AndStaysOnTheProfile()
+    {
+        var picture = StoredPicture("Season 1");
+        var bytes = File.ReadAllBytes(picture);
+        var rig = Build(Profile("First", 1, null), Profile("Season 1", 32, 20, picture), Profile("Last", 2, null));
+        Begin(rig, "Season 1");
+        rig.Vm.EditedProfileName.Should().Be("Season 1", "an edit begins with the profile's own name in the box");
+        var writes = rig.Settings.ProfileWrites;
+
+        Rename(rig, NewName);
+
+        rig.Settings.CutProfiles.Select(p => p.Name).Should().Equal("First", NewName, "Last");
+        rig.Settings.CutProfiles[1].Should().Be(Profile(NewName, 32, 20, PathInStore(NewName)), "only the name and the picture's file moved");
+        File.ReadAllBytes(PathInStore(NewName)).Should().Equal(bytes);
+        File.Exists(picture).Should().BeFalse("the old file would be overwritten by a later profile of the old name");
+        StoreFiles().Should().Equal(PathInStore(NewName));
+        rig.Settings.ProfileWrites.Should().Be(writes + 1);
+        rig.Vm.IsEditingProfile.Should().BeTrue("the popup stays open");
+        rig.Vm.EditedProfile.Should().Be(rig.Settings.CutProfiles[1]);
+        rig.Vm.EditedProfileName.Should().Be(NewName);
+        rig.Vm.SelectedProfile.Should().BeSameAs(rig.Vm.Profiles[1], "the bar selects the renamed profile");
+        rig.Vm.RenameProfileCommand.CanExecute(null).Should().BeFalse("the box now holds the current name");
+        rig.Vm.Operation.Error.Should().BeNull();
+    }
+
+    [Trait("serves-spec", "SPEC-007")]
+    [Fact]
+    public void RenameThenRevert_PutsTheOpenedOffsetsBack_UnderTheNewName()
+    {
+        var rig = Build(Profile(Series, 32, 20));
+        Begin(rig, Series);
+        rig.Vm.NudgeIntroCommand.Execute("5");
+
+        Rename(rig, NewName);
+        rig.Vm.RevertProfileEditCommand.Execute(null);
+
+        rig.Settings.CutProfiles.Should().Equal(Profile(NewName, 32, 20));
+        rig.Vm.IsEditingProfile.Should().BeTrue();
+    }
+
+    [Trait("serves-spec", "SPEC-007")]
+    [Fact]
+    public void WhenNotEditing_RenameIsDisabled_AndAnExecuteWritesNothing()
+    {
+        var rig = Build(Profile(Series, 32, 20));
+        Select(rig, Series);
+        var writes = rig.Settings.ProfileWrites;
+        rig.Vm.EditedProfileName = NewName;
+
+        rig.Vm.RenameProfileCommand.CanExecute(null).Should().BeFalse();
+        rig.Vm.RenameProfileCommand.Execute(null);
+
+        rig.Vm.RenameRefusal.Should().BeNull("there is no box to explain");
+        rig.Settings.ProfileWrites.Should().Be(writes);
+        rig.Settings.CutProfiles.Should().Equal(Profile(Series, 32, 20));
+    }
+
+    [Trait("serves-spec", "SPEC-007")]
+    [Theory]
+    [InlineData("")]
+    [InlineData("   ")]
+    [InlineData(null)]
+    public void ABlankName_IsRefusedWithItsReason_AndWritesNothing(string? typed)
+    {
+        var rig = Build(Profile(Series, 32, 20));
+        Begin(rig, Series);
+        var writes = rig.Settings.ProfileWrites;
+
+        Rename(rig, typed!);
+
+        rig.Vm.RenameRefusal.Should().Be("Type a name for the profile.");
+        rig.Vm.RenameProfileCommand.CanExecute(null).Should().BeFalse();
+        rig.Settings.ProfileWrites.Should().Be(writes);
+        rig.Settings.CutProfiles.Should().Equal(Profile(Series, 32, 20));
+    }
+
+    [Trait("serves-spec", "SPEC-007")]
+    [Theory]
+    [InlineData("Other")]
+    [InlineData("OTHER")]
+    [InlineData("  other  ")]
+    public void AnotherProfilesName_InAnyLetterCase_IsRefused_AndBothProfilesAndPicturesStay(string typed)
+    {
+        var mine = StoredPicture(Series);
+        var theirs = StoredPicture(Other);
+        var (mineBytes, theirBytes) = (File.ReadAllBytes(mine), File.ReadAllBytes(theirs));
+        var rig = Build(Profile(Series, 32, 20, mine), Profile(Other, 5, null, theirs));
+        Begin(rig, Series);
+        var writes = rig.Settings.ProfileWrites;
+        var files = StoreFiles();
+
+        Rename(rig, typed);
+
+        rig.Vm.RenameRefusal.Should().Be("Another profile is already called \"Other\".");
+        rig.Vm.RenameProfileCommand.CanExecute(null).Should().BeFalse();
+        rig.Settings.ProfileWrites.Should().Be(writes);
+        rig.Settings.CutProfiles.Should().Equal(Profile(Series, 32, 20, mine), Profile(Other, 5, null, theirs));
+        StoreFiles().Should().Equal(files);
+        File.ReadAllBytes(mine).Should().Equal(mineBytes);
+        File.ReadAllBytes(theirs).Should().Equal(theirBytes);
+    }
+
+    [Trait("serves-spec", "SPEC-007")]
+    [Fact]
+    public void APictureLockedDuringTheCarry_ReportsIt_AndRenamesNothing()
+    {
+        var picture = StoredPicture(Series);
+        var rig = Build(Profile(Series, 32, 20, picture));
+        Begin(rig, Series);
+        var writes = rig.Settings.ProfileWrites;
+
+        using (new FileStream(picture, FileMode.Open, FileAccess.Read, FileShare.None))
+        {
+            Rename(rig, NewName);
+        }
+
+        rig.Settings.ProfileWrites.Should().Be(writes);
+        rig.Settings.CutProfiles.Should().Equal(Profile(Series, 32, 20, picture));
+        StoreFiles().Should().Equal(new[] { picture }, "no .incoming and no file under the new stem");
+        rig.Vm.Operation.Error.Should().NotBeNull();
+        rig.Vm.Operation.Error!.Message.Should().Be("The profile's picture could not be moved, so the profile was not renamed.");
+        rig.Vm.Operation.Error.Category.Should().Be(ErrorCategory.PermissionDenied);
+        rig.Vm.Operation.Error.Hint.Should().Be("The picture may be open in another program. Close it and try again.");
+        rig.Vm.Operation.Error.RawTail.Should().NotBeNullOrWhiteSpace("the store's message is the copyable detail");
+        rig.Vm.IsEditingProfile.Should().BeTrue();
+        rig.Vm.EditedProfileName.Should().Be(NewName, "the typed name stays, to try again");
+    }
+
+    [Trait("serves-spec", "SPEC-007")]
+    [Fact]
+    public void ALaterSuccessfulRename_RetractsTheFailureItReported()
+    {
+        var picture = StoredPicture(Series);
+        var rig = Build(Profile(Series, 32, 20, picture));
+        Begin(rig, Series);
+        using (new FileStream(picture, FileMode.Open, FileAccess.Read, FileShare.None))
+        {
+            Rename(rig, NewName);
+        }
+
+        rig.Vm.Operation.Error.Should().NotBeNull("precondition");
+
+        rig.Vm.RenameProfileCommand.Execute(null);
+
+        rig.Vm.Operation.Error.Should().BeNull();
+        rig.Settings.CutProfiles.Single().Name.Should().Be(NewName);
+    }
+
+    [Trait("serves-spec", "SPEC-007")]
+    [Fact]
+    public void ASuccessfulRename_NeverErasesAnErrorItDidNotReport()
+    {
+        var picture = StoredPicture(Series);
+        var rig = Build(Profile(Series, 32, 20, picture));
+        Begin(rig, Series);
+        using (new FileStream(picture, FileMode.Open, FileAccess.Read, FileShare.None))
+        {
+            Rename(rig, NewName);
+        }
+
+        var unrelated = new UserFacingError(ErrorCategory.InvalidArgument, "Something else failed.", "detail", "hint");
+        rig.Vm.Operation.ReportFailure(unrelated);
+
+        rig.Vm.RenameProfileCommand.Execute(null);
+
+        rig.Vm.Operation.Error.Should().BeSameAs(unrelated);
+        rig.Settings.CutProfiles.Single().Name.Should().Be(NewName);
+    }
+
+    [Trait("serves-spec", "SPEC-007")]
+    [Fact]
+    public void ACaseOnlyRename_TouchesNoFile_AndKeepsThePath()
+    {
+        var picture = StoredPicture("ep intro");
+        File.SetCreationTimeUtc(picture, new DateTime(2001, 2, 3, 4, 5, 6, DateTimeKind.Utc));
+        var rig = Build(Profile("ep intro", 32, 20, picture));
+        Begin(rig, "ep intro");
+
+        // Held exclusively: a carry would have to read it, and would fail.
+        using (new FileStream(picture, FileMode.Open, FileAccess.Read, FileShare.None))
+        {
+            Rename(rig, "Ep Intro");
+        }
+
+        rig.Vm.Operation.Error.Should().BeNull();
+        rig.Settings.CutProfiles.Should().Equal(Profile("Ep Intro", 32, 20, picture));
+        File.GetCreationTimeUtc(picture).Should().Be(new DateTime(2001, 2, 3, 4, 5, 6, DateTimeKind.Utc), "nothing was copied");
+        StoreFiles().Should().Equal(picture);
+        rig.Vm.EditedProfileName.Should().Be("Ep Intro");
+        rig.Vm.SelectedProfile!.Name.Should().Be("Ep Intro");
+    }
+
+    [Trait("serves-spec", "SPEC-007")]
+    [Theory]
+    [InlineData(Series)]
+    [InlineData("  Series  ")]
+    public void TheCurrentName_IsANoOp(string typed)
+    {
+        var rig = Build(Profile(Series, 32, 20));
+        Begin(rig, Series);
+        var writes = rig.Settings.ProfileWrites;
+
+        Rename(rig, typed);
+
+        rig.Vm.RenameRefusal.Should().BeNull();
+        rig.Vm.RenameProfileCommand.CanExecute(null).Should().BeFalse();
+        rig.Settings.ProfileWrites.Should().Be(writes);
+    }
+
+    [Trait("serves-spec", "SPEC-007")]
+    [Fact]
+    public void TheNameIsTrimmed_AndAProfileWithNoPicture_RenamesWithNone()
+    {
+        var rig = Build(Profile(Series, 32, 20));
+        Begin(rig, Series);
+
+        Rename(rig, "  S1  ");
+
+        rig.Settings.CutProfiles.Should().Equal(Profile("S1", 32, 20));
+        rig.Vm.EditedProfileName.Should().Be("S1");
+        StoreFiles().Should().BeEmpty();
+    }
+
+    [Trait("serves-spec", "SPEC-007")]
+    [Fact]
+    public void EachNameTyped_AsksTheButtonAndTheRefusalLineAgain_AndANewEditStartsFromTheProfilesName()
+    {
+        var rig = Build(Profile(Series, 32, 20));
+        Begin(rig, Series);
+        var raised = Watch(rig.Vm);
+        var asked = 0;
+        rig.Vm.RenameProfileCommand.CanExecuteChanged += (_, _) => asked++;
+
+        rig.Vm.EditedProfileName = "A";
+        rig.Vm.EditedProfileName = "AB";
+
+        asked.Should().Be(2);
+        raised.Count(n => n == nameof(BulkCutViewModel.RenameRefusal)).Should().Be(2);
+
+        rig.Vm.EndProfileEditCommand.Execute(null);
+        rig.Vm.EditProfileCommand.Execute(null);
+        rig.Vm.EditedProfileName.Should().Be(Series, "the name typed in the earlier edit is gone");
+    }
+
+    /// <summary>The list can change under an open popup: a restore that brings the typed name must refuse it on screen.</summary>
+    [Trait("serves-spec", "SPEC-007")]
+    [Fact]
+    public void ARestoreThatBringsTheTypedName_WhileEditing_AsksTheButtonAndTheRefusalLineAgain()
+    {
+        var rig = Build(Profile(Series, 32, 20));
+        Begin(rig, Series);
+        rig.Vm.EditedProfileName = "Fresh";
+        var backup = Path.Combine(_dir, "restore.vsjprofiles");
+        ProfileBackup.Export(new[] { Profile("Fresh", 1, null) }, backup);
+        rig.Vm.ChooseProfileImportPath = () => backup;
+        var raised = Watch(rig.Vm);
+        var asked = 0;
+        rig.Vm.RenameProfileCommand.CanExecuteChanged += (_, _) => asked++;
+
+        rig.Vm.ImportProfiles();
+
+        rig.Vm.IsEditingProfile.Should().BeTrue("precondition: a restore leaves the edit on its profile");
+        raised.Should().Contain(nameof(BulkCutViewModel.RenameRefusal));
+        asked.Should().BeGreaterThan(0);
+        rig.Vm.RenameRefusal.Should().Be("Another profile is already called \"Fresh\".");
+        rig.Vm.RenameProfileCommand.CanExecute(null).Should().BeFalse();
+    }
+
+    /// <summary>A missing file is what an apply re-takes, so the renamed profile still points at one: its own, never the old name's.</summary>
+    [Trait("serves-spec", "SPEC-007")]
+    [Fact]
+    public void AMissingStorePicture_PointsAtTheNewNamesSlot_NeverTheOldNames()
+    {
+        var rig = Build(Profile(Series, 32, 20, PathInStore(Series)));
+        Begin(rig, Series);
+
+        Rename(rig, NewName);
+
+        rig.Settings.CutProfiles.Should().Equal(Profile(NewName, 32, 20, PathInStore(NewName)));
+        StoreFiles().Should().BeEmpty("nothing is created");
+        rig.Vm.Operation.Error.Should().BeNull();
+    }
+
+    [Trait("serves-spec", "SPEC-007")]
+    [Theory]
+    [InlineData("outside")]
+    [InlineData("another-stem")]
+    public void AMissingPictureTheStoreNeverOwned_IsDropped(string where)
+    {
+        var path = where == "outside" ? Path.Combine(_dir, "gone.png") : PathInStore("somebody else");
+        var rig = Build(Profile(Series, 32, 20, path));
+        Begin(rig, Series);
+
+        Rename(rig, NewName);
+
+        rig.Settings.CutProfiles.Should().Equal(Profile(NewName, 32, 20));
+    }
+
+    /// <summary>A file left over under the new name belongs to an earlier picture: pointing at it would show that one.</summary>
+    [Trait("serves-spec", "SPEC-007")]
+    [Fact]
+    public void AMissingPicture_WhoseNewSlotHoldsALeftover_IsDropped()
+    {
+        var leftover = StoredPicture(NewName);
+        var rig = Build(Profile(Series, 32, 20, PathInStore(Series)));
+        Begin(rig, Series);
+
+        Rename(rig, NewName);
+
+        rig.Settings.CutProfiles.Should().Equal(Profile(NewName, 32, 20));
+        File.Exists(leftover).Should().BeTrue("untouched");
+    }
+
+    /// <summary>
+    /// The carry displaces whatever sits under the new name. A settings file that never took an earlier write can still
+    /// name such a leftover, so a copy of it is kept.
+    /// </summary>
+    [Trait("serves-spec", "SPEC-007")]
+    [Fact]
+    public void ALeftoverUnderTheNewName_IsCopiedAside_BeforeTheCarryReplacesIt()
+    {
+        var leftover = StoredPicture(NewName);
+        var leftoverBytes = File.ReadAllBytes(leftover);
+        var rig = Build(Profile(Series, 32, 20, StoredPicture(Series)));
+        Begin(rig, Series);
+
+        Rename(rig, NewName);
+
+        rig.Settings.CutProfiles.Should().Equal(Profile(NewName, 32, 20, PathInStore(NewName)));
+        var kept = Directory.GetFiles(Path.Combine(StoreRoot, ProfileThumbnailStore.ReplacedFolderName));
+        kept.Should().ContainSingle();
+        File.ReadAllBytes(kept[0]).Should().Equal(leftoverBytes);
+    }
+
+    [Trait("serves-spec", "SPEC-007")]
+    [Fact]
+    public void ALeftoverThatCannotBeCopied_FailsTheRename_AndReplacesNothing()
+    {
+        var leftover = StoredPicture(NewName);
+        var picture = StoredPicture(Series);
+        var rig = Build(Profile(Series, 32, 20, picture));
+        Begin(rig, Series);
+
+        using (new FileStream(leftover, FileMode.Open, FileAccess.Read, FileShare.None))
+        {
+            Rename(rig, NewName);
+        }
+
+        rig.Settings.CutProfiles.Should().Equal(Profile(Series, 32, 20, picture));
+        rig.Vm.Operation.Error.Should().NotBeNull();
+        File.Exists(leftover).Should().BeTrue();
+    }
+
+    [Trait("serves-spec", "SPEC-007")]
+    [Fact]
+    public void AHandEditedPathHoldingANul_IsDroppedByARename_WithoutAThrow()
+    {
+        var rig = Build(Profile(Series, 32, 20, "C:\\pics\\a\0b.png"));
+        Begin(rig, Series);
+
+        Rename(rig, NewName);
+
+        rig.Settings.CutProfiles.Should().Equal(Profile(NewName, 32, 20));
+    }
+
+    /// <summary>
+    /// The settings write is best-effort. If it never reached the file, the file still names the old picture, so
+    /// deleting that picture would leave the profile with nothing after a restart.
+    /// </summary>
+    [Trait("serves-spec", "SPEC-007")]
+    [Fact]
+    public void WhenTheSettingsWriteFails_TheOldPictureIsKept()
+    {
+        var settingsPath = Path.Combine(_dir, "settings.json");
+        var picture = StoredPicture(Series);
+        var settings = new AppSettings(settingsPath);
+        settings.SaveProfile(Profile(Series, 32, 20, picture));
+        var vm = new BulkCutViewModel(
+            new BulkFakeProbe(), new ThrowingFakeSplitEngine(), new FakeThumbnailService(), settings, new FakeBulkTrimEngine(),
+            thumbnailStore: Store, thumbnailDelay: NeverSettles, selectionOpenDelay: (_, _) => Task.CompletedTask);
+        vm.SelectedProfile = vm.Profiles.Single();
+        vm.EditProfileCommand.Execute(null);
+        File.SetAttributes(settingsPath, FileAttributes.ReadOnly);
+        try
+        {
+            vm.EditedProfileName = NewName;
+            vm.RenameProfileCommand.Execute(null);
+        }
+        finally
+        {
+            File.SetAttributes(settingsPath, FileAttributes.Normal);
+        }
+
+        settings.LastWriteSucceeded.Should().BeFalse("precondition: the write did not reach the file");
+        new AppSettings(settingsPath).CutProfiles.Should().Equal(new[] { Profile(Series, 32, 20, picture) }, "the file is as it was");
+        File.Exists(picture).Should().BeTrue("and it still has its picture");
+        vm.Profiles.Single().Name.Should().Be(NewName, "for this session the rename stands, like every unsaved setting");
+    }
+
+    [Trait("serves-spec", "SPEC-007")]
+    [Theory]
+    [InlineData("series", "series")]
+    [InlineData("My own words", "My own words")]
+    public void ARestoreThatReCasesTheName_IsFollowedByAnUntypedBox_AndLeavesATypedOne(string typed, string expectedOrTyped)
+    {
+        var rig = Build(Profile("series", 32, 20));
+        Begin(rig, "series");
+        rig.Vm.EditedProfileName = typed;
+        var backup = Path.Combine(_dir, "recase.vsjprofiles");
+        ProfileBackup.Export(new[] { Profile("SERIES", 32, 20) }, backup);
+        rig.Vm.ChooseProfileImportPath = () => backup;
+        rig.Vm.ConfirmProfileOverwrite = _ => true;
+
+        rig.Vm.ImportProfiles();
+
+        rig.Vm.EditedProfile!.Name.Should().Be("SERIES", "precondition: the restore re-cased the profile under the edit");
+        rig.Vm.EditedProfileName.Should().Be(typed == "series" ? "SERIES" : expectedOrTyped);
+        rig.Vm.RenameProfileCommand.CanExecute(null).Should().Be(typed != "series", "an untyped box must not rename it back");
+    }
+
+    [Trait("serves-spec", "SPEC-007")]
+    [Theory]
+    [InlineData("outside")]
+    [InlineData("replaced")]
+    [InlineData("another-stem")]
+    public void APictureTheStoreDoesNotOwnUnderThisName_IsKeptAsItIs(string where)
+    {
+        var source = Png("hand.png", 16, 9);
+        var path = where switch
+        {
+            "outside" => Path.Combine(_dir, ProfileThumbnailStore.SafeFileName(Series) + ".png"),
+            "replaced" => Path.Combine(StoreRoot, ProfileThumbnailStore.ReplacedFolderName, ProfileThumbnailStore.SafeFileName(Series) + ".png"),
+            _ => PathInStore("somebody else"),
+        };
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        File.Copy(source, path);
+        var rig = Build(Profile(Series, 32, 20, path));
+        Begin(rig, Series);
+        var files = StoreFiles();
+
+        Rename(rig, NewName);
+
+        rig.Settings.CutProfiles.Should().Equal(Profile(NewName, 32, 20, path));
+        File.Exists(path).Should().BeTrue("never deleted");
+        StoreFiles().Should().Equal(files, "never copied");
+    }
+
+    [Trait("serves-spec", "SPEC-007")]
+    [Fact]
+    public void WhenSettingsRefuseAfterTheCarry_TheCopyIsDeleted_AndTheLineSaysWhy()
+    {
+        var picture = StoredPicture(Series);
+        var rig = Build(Profile(Series, 32, 20, picture));
+        Begin(rig, Series);
+        rig.Settings.RenameOverride = (_, _) =>
+        {
+            rig.Settings.SaveProfile(Profile(NewName, 1, null)); // the name was taken while the picture was carried
+            return false;
+        };
+
+        Rename(rig, NewName);
+
+        rig.Settings.CutProfiles.First().Should().Be(Profile(Series, 32, 20, picture), "nothing renamed");
+        StoreFiles().Should().Equal(new[] { picture }, "the copy is gone");
+        rig.Vm.Operation.Error.Should().BeNull();
+        rig.Vm.RenameRefusal.Should().Be($"Another profile is already called \"{NewName}\".");
+        rig.Vm.RenameProfileCommand.CanExecute(null).Should().BeFalse();
+        rig.Vm.IsEditingProfile.Should().BeTrue();
+    }
+
+    [Trait("serves-spec", "SPEC-007")]
+    [Fact]
+    public void AnOldFileThatCannotBeDeleted_IsLeftBehind_AndTheRenameStands()
+    {
+        var picture = StoredPicture(Series);
+        var rig = Build(Profile(Series, 32, 20, picture));
+        Begin(rig, Series);
+
+        // Readable (the copy succeeds), not deletable.
+        using (new FileStream(picture, FileMode.Open, FileAccess.Read, FileShare.Read))
+        {
+            Rename(rig, NewName);
+        }
+
+        rig.Settings.CutProfiles.Should().Equal(Profile(NewName, 32, 20, PathInStore(NewName)));
+        File.Exists(picture).Should().BeTrue("an orphan");
+        File.Exists(PathInStore(NewName)).Should().BeTrue();
+        rig.Vm.Operation.Error.Should().BeNull();
+    }
+
+    [Trait("serves-spec", "SPEC-007")]
+    [Theory]
+    [InlineData("abcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghij")]
+    [InlineData("S1: \"intro\" <v2>?")]
+    public void ALongName_AndANameNoFileCanCarry_AreAccepted_WithThePictureUnderTheSafeStem(string name)
+    {
+        var rig = Build(Profile(Series, 32, 20, StoredPicture(Series)));
+        Begin(rig, Series);
+
+        Rename(rig, name);
+
+        rig.Settings.CutProfiles.Should().Equal(Profile(name, 32, 20, PathInStore(name)));
+        File.Exists(PathInStore(name)).Should().BeTrue();
+        StoreFiles().Should().Equal(PathInStore(name));
+    }
+
+    [Trait("serves-spec", "SPEC-007")]
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void ARootWrittenWithATrailingSeparatorOrInAnotherCase_IsStillTheRoot(bool trailing)
+    {
+        var picture = StoredPicture(Series);
+        var rig = Build(Profile(Series, 32, 20, picture));
+        var root = trailing ? StoreRoot + Path.DirectorySeparatorChar : StoreRoot.ToUpperInvariant();
+        var vm = new BulkCutViewModel(
+            rig.Probe, new ThrowingFakeSplitEngine(), new FakeThumbnailService(), rig.Settings, new FakeBulkTrimEngine(),
+            thumbnailStore: new ProfileThumbnailStore(root), thumbnailDelay: NeverSettles,
+            selectionOpenDelay: (_, _) => Task.CompletedTask);
+        var other = rig with { Vm = vm };
+        Begin(other, Series);
+
+        Rename(other, NewName);
+
+        File.Exists(picture).Should().BeFalse("carried");
+        File.Exists(PathInStore(NewName)).Should().BeTrue();
+        rig.Settings.CutProfiles.Single().ThumbnailPath.Should().NotBe(picture);
+    }
+
+    [Trait("serves-spec", "SPEC-007")]
+    [Fact]
+    public void ARename_WithTheRealProfileBar_ThenAMove_StaysOnTheRenamedProfile()
+    {
+        StaViewHarness.OnSta(() =>
+        {
+            var rig = Build(Profile(Series, 32, 20));
+            var view = new BulkCutView { DataContext = rig.Vm };
+            StaViewHarness.LayOut(view, 1280, 800);
+            var bar = StaViewHarness.Find<ListBox>(view, "ProfileBar")!;
+            bar.SelectedItem = rig.Vm.Profiles.Single();
+            rig.Vm.EditProfileCommand.Execute(null);
+
+            Rename(rig, NewName);
+            StaViewHarness.LayOut(view, 1280, 800);
+
+            rig.Vm.SelectedProfile!.Name.Should().Be(NewName);
+            bar.SelectedItem.Should().NotBeNull();
+            bar.SelectedItem.Should().BeSameAs(rig.Vm.SelectedProfile);
+
+            rig.Vm.NudgeIntroCommand.Execute("5");
+            StaViewHarness.LayOut(view, 1280, 800);
+
+            rig.Settings.CutProfiles.Should().Equal(Profile(NewName, 37, 20));
+            rig.Vm.IsEditingProfile.Should().BeTrue();
+            rig.Vm.SelectedProfile!.Name.Should().Be(NewName);
+            bar.SelectedItem.Should().NotBeNull();
+            bar.SelectedItem.Should().BeSameAs(rig.Vm.SelectedProfile);
+        });
+    }
+
+    [Trait("serves-spec", "SPEC-011")]
+    [Fact]
+    public void TheEditPopup_HasTheNameRow_ARenameButton_AndARefusalLineThatShowsOnlyWithAReason()
+    {
+        StaViewHarness.OnSta(() =>
+        {
+            var rig = Build(Profile(Series, 32, 20), Profile(Other, 5, null));
+            var view = new BulkCutView { DataContext = rig.Vm };
+            StaViewHarness.LayOut(view, 1280, 800);
+            var popup = StaViewHarness.Find<System.Windows.Controls.Primitives.Popup>(view, "EditProfilePopup")!;
+            var child = (System.Windows.FrameworkElement)popup.Child;
+            Begin(rig, Series);
+            void LayOutPopup()
+            {
+                StaViewHarness.LayOut(view, 1280, 800);
+                child.Measure(new System.Windows.Size(1280, 800));
+                child.Arrange(new System.Windows.Rect(0, 0, 1280, 800));
+                child.UpdateLayout();
+            }
+
+            LayOutPopup();
+            var box = StaViewHarness.Descendants<TextBox>(child).Single();
+            box.MaxLength.Should().Be(60, "the Save popup's cap");
+            box.Text.Should().Be(Series);
+            var binding = System.Windows.Data.BindingOperations.GetBinding(box, TextBox.TextProperty)!;
+            binding.Path.Path.Should().Be(nameof(BulkCutViewModel.EditedProfileName));
+            binding.Mode.Should().Be(System.Windows.Data.BindingMode.TwoWay);
+            binding.UpdateSourceTrigger.Should().Be(System.Windows.Data.UpdateSourceTrigger.PropertyChanged);
+
+            var rename = StaViewHarness.Descendants<Button>(child).Single(b => b.Command == rig.Vm.RenameProfileCommand);
+            rename.Content.Should().Be("Rename");
+
+            var refusal = StaViewHarness.Find<TextBlock>(child, "EditProfileRenameRefusal")!;
+            refusal.Visibility.Should().Be(System.Windows.Visibility.Collapsed, "no reason, no line");
+
+            box.Text = Other;
+            LayOutPopup();
+            refusal.Visibility.Should().Be(System.Windows.Visibility.Visible);
+            refusal.Text.Should().Be("Another profile is already called \"Other\".");
+            rename.IsEnabled.Should().BeFalse();
+        });
+    }
+
+    [Trait("serves-spec", "SPEC-011")]
+    [Fact]
+    public void EnterInTheNameBox_Renames_AndOtherKeysAreLeftAlone()
+    {
+        StaViewHarness.OnSta(() =>
+        {
+            var rig = Build(Profile(Series, 32, 20));
+            var view = new BulkCutView { DataContext = rig.Vm };
+            StaViewHarness.LayOut(view, 1280, 800);
+            Begin(rig, Series);
+            var popup = StaViewHarness.Find<System.Windows.Controls.Primitives.Popup>(view, "EditProfilePopup")!;
+            using var source = new HwndSource(new HwndSourceParameters("t314-enter") { Width = 1, Height = 1 });
+            KeyEventArgs Key(Key key) => new(Keyboard.PrimaryDevice, source, 0, key) { RoutedEvent = Keyboard.KeyDownEvent };
+
+            var enterOnSameName = Key(System.Windows.Input.Key.Enter);
+            CallHandler(view, "OnEditProfileNameKeyDown", popup.Child, enterOnSameName);
+            rig.Settings.ProfileWrites.Should().Be(1, "nothing to rename");
+
+            rig.Vm.EditedProfileName = NewName;
+            var escape = Key(System.Windows.Input.Key.Escape);
+            CallHandler(view, "OnEditProfileNameKeyDown", popup.Child, escape);
+            escape.Handled.Should().BeFalse("Escape goes on to the panel, which ends the edit");
+
+            var enter = Key(System.Windows.Input.Key.Enter);
+            CallHandler(view, "OnEditProfileNameKeyDown", popup.Child, enter);
+            enter.Handled.Should().BeTrue();
+            rig.Settings.CutProfiles.Single().Name.Should().Be(NewName);
+        });
+    }
+
+    [Trait("serves-spec", "SPEC-011")]
+    [Fact]
+    public void TheEditButtonsTooltip_SaysItRenamesToo()
+    {
+        StaViewHarness.OnSta(() =>
+        {
+            var rig = Build(Profile(Series, 32, 20));
+            var view = new BulkCutView { DataContext = rig.Vm };
+            Select(rig, Series);
+            StaViewHarness.LayOut(view, 1280, 800);
+
+            var edit = StaViewHarness.Find<Button>(view, "EditProfileButton")!;
+
+            edit.ToolTip.Should().Be("Rename this profile, or move its intro and outro by a few seconds");
+        });
+    }
 
     private static TimeSpan Sec(double seconds) => TimeSpan.FromSeconds(seconds);
 

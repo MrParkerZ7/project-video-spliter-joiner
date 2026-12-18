@@ -666,7 +666,7 @@
                                     VerticalAlignment="Center"
                                     Command="{Binding EditProfileCommand}"
                                     ToolTipService.ShowOnDisabled="True"
-                                    ToolTip="{Binding EditProfileUnavailableReason, TargetNullValue='Move this profile''s intro and outro by a few seconds'}" />
+                                    ToolTip="{Binding EditProfileUnavailableReason, TargetNullValue='Rename this profile, or move its intro and outro by a few seconds'}" />
 
                             <!-- T-129: change the selected profile's picture from the ALWAYS-VISIBLE profile
                                  bar. The upload/clear pair also lives inside the "Save current as…" popup, but
@@ -800,13 +800,14 @@
                             </Border>
                         </Popup>
 
-                        <!-- T-313: the Edit popup - move the selected profile's intro and outro by 1, 5 or 10 seconds.
+                        <!-- T-313: the Edit popup - rename the selected profile (T-314), and move its intro and outro by 1, 5
+                             or 10 seconds.
                              Built like the Save popup above and for the same reason (T-138): StaysOpen="True", and no
                              AllowsTransparency or PopupAnimation, since either can leave an invisible window
                              swallowing clicks. IsOpen follows the view-model (one way): the edit ends in the view-model
                              (Done, Escape, another chip, a delete, a new profile, the fold) and this closes with it.
 
-                             Every button saves AT ONCE; there is no pending state, and Done only closes. The popup edits
+                             Every button saves AT ONCE (the name box waits for Rename or Enter); Done only closes. The popup edits
                              the ONE profile it opened on (EditedProfile), whatever the selection does meanwhile.
                              Tokens only: no hex, no Colors.*. CommandParameter is written BEFORE Command, so the first
                              CanExecute already sees the amount. + cuts more and - cuts less on BOTH rows (D6). -->
@@ -828,11 +829,29 @@
                                     CornerRadius="{StaticResource RadiusMd}"
                                     KeyDown="OnEditProfileKeyDown">
                                 <StackPanel Width="300">
-                                    <TextBlock x:Name="EditProfileCaption"
-                                               Text="{Binding EditedProfile.Name}"
-                                               TextTrimming="CharacterEllipsis"
+                                    <!-- T-314: the name row. Rename keeps the profile's place, values and picture; the line under
+                                         it says why a name cannot be taken. The button is docked first so the box takes the rest. -->
+                                    <DockPanel x:Name="EditProfileNameRow">
+                                        <Button x:Name="EditProfileRenameButton"
+                                                DockPanel.Dock="Right"
+                                                Content="Rename"
+                                                Margin="6,0,0,0"
+                                                Padding="10,4"
+                                                Command="{Binding RenameProfileCommand}" />
+                                        <TextBox x:Name="EditProfileNameBox"
+                                                 MaxLength="60"
+                                                 VerticalContentAlignment="Center"
+                                                 AutomationProperties.Name="Profile name"
+                                                 Text="{Binding EditedProfileName, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                                                 KeyDown="OnEditProfileNameKeyDown" />
+                                    </DockPanel>
+                                    <TextBlock x:Name="EditProfileRenameRefusal"
+                                               Margin="0,4,0,0"
+                                               TextWrapping="Wrap"
+                                               Text="{Binding RenameRefusal}"
+                                               Visibility="{Binding RenameRefusal, Converter={StaticResource NullToCollapsed}}"
                                                FontSize="{StaticResource FontSizeSmall}"
-                                               Foreground="{StaticResource TextSecondaryBrush}" />
+                                               Foreground="{StaticResource DangerBrush}" />
 
                                     <!-- INTRO: the label says which end is cut, the readout is the hover card's own words. -->
                                     <TextBlock Margin="0,10,0,0"

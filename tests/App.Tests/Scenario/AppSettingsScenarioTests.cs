@@ -604,4 +604,44 @@ public sealed class AppSettingsScenarioTests : IDisposable
 
         new AppSettings(path).BulkExactCut.Should().NotBe(true);
     }
+
+    // ---- SPEC-009 I33 (T-314): a renamed profile through a reload ---------------------------------------------------
+
+    private static CutProfile Named(string name, double intro, string? picture = null) =>
+        new(name, Sec(intro), null, picture);
+
+    [Fact]
+    [Trait("case", "SC-settings-R33-S1")]
+    [Trait("serves-spec", "SPEC-009")]
+    public void SC_settings_R33_S1_ARenamedProfile_ReloadsInItsPlace_WithItsValuesAndItsStoredPicture()
+    {
+        var path = PathOf();
+        var store = new ProfileThumbnailStore(Path.Combine(_dir, "store"));
+        var settings = new AppSettings(path, store);
+        var picture = store.Save("Renamed", Written("png", "picture.png"));
+        settings.SaveProfile(Named("First", 1));
+        settings.SaveProfile(Named("Series", 32));
+        settings.SaveProfile(Named("Last", 2));
+
+        settings.RenameProfile("Series", Named("Renamed", 32, picture)).Should().BeTrue();
+
+        new AppSettings(path, store).CutProfiles.Should().Equal(Named("First", 1), Named("Renamed", 32, picture), Named("Last", 2));
+        File.Exists(picture).Should().BeTrue("a rename never cascades to the picture, unlike a delete");
+    }
+
+    [Fact]
+    [Trait("case", "SC-settings-R33-F1")]
+    [Trait("serves-spec", "SPEC-009")]
+    public void SC_settings_R33_F1_ARefusedRename_LeavesTheFileAsItWas()
+    {
+        var path = PathOf();
+        var settings = new AppSettings(path);
+        settings.SaveProfile(Named("Series", 32));
+        settings.SaveProfile(Named("Other", 5));
+        var before = File.ReadAllText(path);
+
+        settings.RenameProfile("Series", Named("other", 32)).Should().BeFalse();
+
+        File.ReadAllText(path).Should().Be(before);
+    }
 }

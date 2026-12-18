@@ -47,6 +47,89 @@ public sealed class CutProfilePersistenceTests : IDisposable
         reloaded.CutProfiles[0].OutroFromEnd.Should().BeNull("a no-outro profile stays no-outro across the round-trip");
     }
 
+    // ---- T-314: rename in place -------------------------------------------------------------------
+
+    private static CutProfile Cut(string name, double intro) => new(name, TimeSpan.FromSeconds(intro), null);
+
+    [Fact]
+    public void RenameProfile_ReplacesTheEntryAtItsIndex_AndSurvivesAReload()
+    {
+        var settings = new AppSettings(_file);
+        settings.SaveProfile(Cut("First", 1));
+        settings.SaveProfile(Cut("Series", 2));
+        settings.SaveProfile(Cut("Last", 3));
+        var renamed = new CutProfile("S1", TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(4), @"C:\pics\s1.png");
+
+        settings.RenameProfile("SERIES", renamed).Should().BeTrue("the current name matches in any letter case");
+
+        settings.CutProfiles.Should().Equal(Cut("First", 1), renamed, Cut("Last", 3));
+        new AppSettings(_file).CutProfiles.Should().Equal(Cut("First", 1), renamed, Cut("Last", 3));
+    }
+
+    [Theory]
+    [InlineData("Nobody", "New")]
+    [InlineData(null, "New")]
+    [InlineData("", "New")]
+    [InlineData("   ", "New")]
+    [InlineData("Series", "OTHER")]
+    public void RenameProfile_Refused_ReturnsFalse_AndWritesNothing(string? current, string to)
+    {
+        var settings = new AppSettings(_file);
+        settings.SaveProfile(Cut("Series", 2));
+        settings.SaveProfile(Cut("Other", 3));
+        File.Delete(_file); // a rewrite would bring it back
+
+        settings.RenameProfile(current!, Cut(to, 2)).Should().BeFalse();
+
+        File.Exists(_file).Should().BeFalse();
+        settings.CutProfiles.Should().Equal(Cut("Series", 2), Cut("Other", 3));
+    }
+
+    [Fact]
+    public void LastWriteSucceeded_SaysWhetherTheLastWriteReachedTheFile()
+    {
+        var settings = new AppSettings(_file);
+        settings.LastWriteSucceeded.Should().BeTrue("nothing has failed yet");
+        settings.SaveProfile(Cut("Series", 2));
+        settings.LastWriteSucceeded.Should().BeTrue();
+
+        File.SetAttributes(_file, FileAttributes.ReadOnly);
+        try
+        {
+            settings.RenameProfile("Series", Cut("S1", 2)).Should().BeTrue("the rename stands for the session");
+            settings.LastWriteSucceeded.Should().BeFalse();
+        }
+        finally
+        {
+            File.SetAttributes(_file, FileAttributes.Normal);
+        }
+
+        settings.SaveProfile(Cut("Other", 3));
+        settings.LastWriteSucceeded.Should().BeTrue("the next write lands");
+    }
+
+    [Fact]
+    public void RenameProfile_ToNull_Throws()
+    {
+        var settings = new AppSettings(_file);
+        settings.SaveProfile(Cut("Series", 2));
+
+        var act = () => settings.RenameProfile("Series", null!);
+
+        act.Should().Throw<ArgumentNullException>();
+    }
+
+    [Fact]
+    public void RenameProfile_ChangingOnlyTheLetterCase_IsAllowed()
+    {
+        var settings = new AppSettings(_file);
+        settings.SaveProfile(Cut("ep intro", 2));
+
+        settings.RenameProfile("ep intro", Cut("Ep Intro", 2)).Should().BeTrue();
+
+        new AppSettings(_file).CutProfiles.Single().Name.Should().Be("Ep Intro");
+    }
+
     [Fact]
     public void SaveProfile_StoresOffsets_AsReadableSeconds()
     {

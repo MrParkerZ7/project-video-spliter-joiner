@@ -349,6 +349,33 @@ public sealed class AppSettings : IAppSettings
     }
 
     /// <inheritdoc />
+    public bool LastWriteSucceeded { get; private set; } = true;
+
+    /// <inheritdoc />
+    public bool RenameProfile(string currentName, CutProfile renamed)
+    {
+        ArgumentNullException.ThrowIfNull(renamed);
+
+        if (string.IsNullOrWhiteSpace(currentName))
+        {
+            return false;
+        }
+
+        var index = _cutProfiles.FindIndex(
+            p => string.Equals(p.Name, currentName, StringComparison.OrdinalIgnoreCase));
+        var taken = _cutProfiles.FindIndex(
+            p => string.Equals(p.Name, renamed.Name, StringComparison.OrdinalIgnoreCase));
+        if (index < 0 || (taken >= 0 && taken != index))
+        {
+            return false;
+        }
+
+        _cutProfiles[index] = renamed;
+        Save();
+        return true;
+    }
+
+    /// <inheritdoc />
     public void DeleteProfile(string name)
     {
         if (string.IsNullOrWhiteSpace(name))
@@ -641,10 +668,13 @@ public sealed class AppSettings : IAppSettings
             {
                 File.Move(tempPath, _filePath);
             }
+
+            LastWriteSucceeded = true;
         }
         catch
         {
             // Best-effort: an unwritable dir / locked file leaves the value in memory only.
+            LastWriteSucceeded = false;
             TryDeleteTemp();
         }
     }

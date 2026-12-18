@@ -290,6 +290,18 @@ public sealed class BulkCutViewModel : ObservableObject
     private TimeSpan _editOpenedIntro;
     private TimeSpan? _editOpenedOutro;
 
+    // T-314: what the Edit popup's name box holds, and the rename failure this VM reported (retracted by the next
+    // successful rename, and only it).
+    private string _editedProfileName = string.Empty;
+    private UserFacingError? _renameError;
+
+    /// <summary>T-314 — how long a picture grab is waited for before ffmpeg is stopped: Rename waits for it too.</summary>
+    internal TimeSpan GrabTimeLimit { get; set; } = TimeSpan.FromMinutes(1);
+
+    // T-314: picture grabs not yet landed. Each writes to whoever holds its profile's name when it returns, so Rename
+    // waits for them: a rename in between would lose the picture, or give it to a profile that took the old name.
+    private int _grabsInFlight;
+
     // T-129: the LAST failure this VM reported for an explicit thumbnail upload, remembered only so a
     // later successful upload retracts ITS OWN message and never a batch failure sharing the surface.
     private UserFacingError? _thumbnailUploadError;
@@ -397,6 +409,7 @@ public sealed class BulkCutViewModel : ObservableObject
         NudgeIntroCommand = new RelayCommand(p => NudgeIntro(p), p => CanNudgeIntro(p));
         NudgeOutroCommand = new RelayCommand(p => NudgeOutro(p), p => CanNudgeOutro(p));
         RevertProfileEditCommand = new RelayCommand(_ => RevertProfileEdit(), _ => CanRevertProfileEdit);
+        RenameProfileCommand = new RelayCommand(_ => RenameEditedProfile(), _ => CanRenameProfile);
 
         RefreshProfiles(); // project the persisted CutProfiles into the observable list on construct
 
@@ -539,6 +552,56 @@ public sealed class BulkCutViewModel : ObservableObject
 
     /// <summary>True while the Edit popup is open (<see cref="EditedProfile"/> is set); its <c>IsOpen</c> binds to this, one way.</summary>
     public bool IsEditingProfile => _editedProfile is not null;
+
+    /// <summary>
+    /// T-314 — the Edit popup's name box. Set to the profile's name when an edit begins and after a rename; a move
+    /// leaves what the user has typed alone.
+    /// </summary>
+    public string EditedProfileName
+    {
+        get => _editedProfileName;
+        set
+        {
+            if (SetProperty(ref _editedProfileName, value ?? string.Empty))
+            {
+                RaiseRenameStates();
+            }
+        }
+    }
+
+    /// <summary>
+    /// T-314 (D2) — why the typed name cannot be taken now, or null when it can (or is unchanged, or nothing is being
+    /// edited): blank after the trim, another profile already has it in any letter case (a rename never merges into or
+    /// overwrites another profile), or a picture is still being taken.
+    /// </summary>
+    public string? RenameRefusal
+    {
+        get
+        {
+            if (_editedProfile is not { } edited)
+            {
+                return null;
+            }
+
+            var name = _editedProfileName.Trim();
+            if (name.Length == 0)
+            {
+                return "Type a name for the profile.";
+            }
+
+            var other = _settings.CutProfiles.FirstOrDefault(
+                p => string.Equals(p.Name, name, StringComparison.OrdinalIgnoreCase)
+                    && !string.Equals(p.Name, edited.Name, StringComparison.OrdinalIgnoreCase));
+            if (other is not null)
+            {
+                return $"Another profile is already called \"{other.Name}\".";
+            }
+
+            return _grabsInFlight > 0 && !string.Equals(name, edited.Name, StringComparison.Ordinal)
+                ? "Rename waits until the picture has been taken."
+                : null;
+        }
+    }
 
     /// <summary>
     /// T-313 (D1) — why the Edit button is unavailable, or null when it is available: with no profile saved, or none
@@ -1661,6 +1724,9 @@ public sealed class BulkCutViewModel : ObservableObject
     /// <summary>T-313 (D7) — put back the intro and the outro the popup opened with, keeping the name and the picture as they are now.</summary>
     public RelayCommand RevertProfileEditCommand { get; }
 
+    /// <summary>T-314 — rename the edited profile to <see cref="EditedProfileName"/>, keeping its place, values and picture.</summary>
+    public RelayCommand RenameProfileCommand { get; }
+
     // ---- Add / remove / clear ---------------------------------------------------------------
 
     /// <summary>
@@ -2477,13 +2543,16 @@ public sealed class BulkCutViewModel : ObservableObject
 
         // 2. Best-effort intro-end frame grab (the service seeks + shells ffmpeg off the UI thread and
         //    returns null on any failure — but guard anyway so nothing ever escapes onto the save path).
+        using var grab = HoldRename();
+        using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        limit.CancelAfter(GrabTimeLimit);
         string? framePath;
         try
         {
             // T-196: an exact-time grab at the keyframe the cut lands on, in ffmpeg's base (the keyframe time minus the file's start time).
             framePath = await _thumbnails
                 .GetExactThumbnailAsync(
-                    row.Path, ThumbnailTimes.ClampBeforeEnd(row.ToSeekOffset(row.IntroEnd.Snapped), row.Duration), ProfileThumbnailWidth, ct)
+                    row.Path, ThumbnailTimes.ClampBeforeEnd(row.ToSeekOffset(row.IntroEnd.Snapped), row.Duration), ProfileThumbnailWidth, limit.Token)
                 .ConfigureAwait(true);
         }
         catch
@@ -2541,6 +2610,9 @@ public sealed class BulkCutViewModel : ObservableObject
             return false;
         }
 
+        using var grab = HoldRename();
+        using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        limit.CancelAfter(GrabTimeLimit);
         string? framePath;
         try
         {
@@ -2550,7 +2622,7 @@ public sealed class BulkCutViewModel : ObservableObject
                 ? last
                 : ThumbnailTimes.ClampBeforeEnd(Player.Position, Player.Duration ?? row.Duration);
             framePath = await _thumbnails
-                .GetExactThumbnailAsync(row.Path, grabAt, ProfileThumbnailWidth, ct)
+                .GetExactThumbnailAsync(row.Path, grabAt, ProfileThumbnailWidth, limit.Token)
                 .ConfigureAwait(true);
         }
         catch (Exception ex)
@@ -2998,6 +3070,7 @@ public sealed class BulkCutViewModel : ObservableObject
 
         _editOpenedIntro = persisted.IntroFromStart;
         _editOpenedOutro = persisted.OutroFromEnd;
+        EditedProfileName = persisted.Name; // T-314: before the popup opens, and over anything typed in an earlier edit
         EditedProfile = persisted;
     }
 
@@ -3108,6 +3181,196 @@ public sealed class BulkCutViewModel : ObservableObject
         {
             SelectedProfile = FindBarProfile(stillEditing.Name);
         }
+    }
+
+    // ---- T-314: rename the edited profile ----------------------------------------------------------
+
+    private bool CanRenameProfile =>
+        _editedProfile is { } edited
+        && RenameRefusal is null
+        && !string.Equals(_editedProfileName.Trim(), edited.Name, StringComparison.Ordinal);
+
+    /// <summary>
+    /// T-314 — rename the edited profile in place: its index, its values and its picture stay. The order is fixed (D6),
+    /// because the re-projection ends an edit whose name is gone: carry the picture, rename in settings, delete the old
+    /// file, bump both names' picture generations, re-point the edit, re-project, re-select.
+    /// </summary>
+    private void RenameEditedProfile()
+    {
+        if (!CanRenameProfile || FindPersistedProfile(_editedProfile!.Name) is not { } current)
+        {
+            return;
+        }
+
+        var newName = _editedProfileName.Trim();
+        var oldPath = current.ThumbnailPath;
+        var ownFile = oldPath is not null && !oldPath.Contains('\0') && IsStoreFileOf(oldPath, current.Name); // a hand edit can hold a NUL
+        var newPath = oldPath;
+        var carried = false;
+
+        // D4: a file that is gone never leaves the profile on the old name's slot, which a later profile of that name
+        // would fill. The store's own is pointed at the new name's slot, so an apply still re-takes it (I110).
+        if (!File.Exists(oldPath))
+        {
+            newPath = ownFile ? EmptySlot(newName, oldPath!) : null;
+        }
+
+        // 1. A copy first: the old picture stays where it is until the rename has happened. A change of letter case
+        // only keeps the same file.
+        else if (ownFile && !string.Equals(
+                     ProfileThumbnailStore.SafeFileName(current.Name), ProfileThumbnailStore.SafeFileName(newName), StringComparison.OrdinalIgnoreCase))
+        {
+            try
+            {
+                KeepLeftovers(newName);
+                newPath = _thumbnailStore.Save(newName, oldPath!);
+                carried = true;
+            }
+            catch (Exception ex)
+            {
+                ReportRenameFailure(ex.Message);
+                return;
+            }
+        }
+
+        // 2. In place. The constructor, never `with`, so the name is validated.
+        var renamed = new CutProfile(newName, current.IntroFromStart, current.OutroFromEnd, newPath);
+        if (!_settings.RenameProfile(current.Name, renamed))
+        {
+            if (carried)
+            {
+                _thumbnailStore.DeleteByPath(newPath!);
+            }
+
+            RaiseRenameStates(); // the refusal line says why
+            return;
+        }
+
+        // 3. Best-effort: a file that cannot be deleted is an orphan, nothing points at it. Kept when the settings write
+        // did not reach the file, which then still names it.
+        if (carried && _settings.LastWriteSucceeded
+            && !string.Equals(Path.GetFullPath(oldPath!), Path.GetFullPath(newPath!), StringComparison.OrdinalIgnoreCase))
+        {
+            _thumbnailStore.DeleteByPath(oldPath!);
+        }
+
+        // 4. A re-take in flight for the old name is discarded; a later profile of either name starts higher.
+        BumpPictureGeneration(current.Name);
+        BumpPictureGeneration(newName);
+
+        // 5 to 7.
+        EditedProfile = renamed;
+        EditedProfileName = renamed.Name;
+        RefreshProfiles();
+        SelectedProfile = FindBarProfile(renamed.Name);
+        ClearRenameError();
+
+        // A "re-taken" line still on screen names the profile: it follows the name.
+        if (_profilePictureRefreshNote is { } note)
+        {
+            SetPictureRefreshNote(
+                note.Replace($"Picture for \"{current.Name}\"", $"Picture for \"{renamed.Name}\"", StringComparison.OrdinalIgnoreCase),
+                _profilePictureRefreshKeptPath);
+        }
+    }
+
+    /// <summary>
+    /// T-314 (D4) — whether <paramref name="path"/> is the store's own file for <paramref name="name"/>: directly in its
+    /// root, under that name's stem. Only such a file moves with a rename (left under the old name, a later profile of
+    /// that name would overwrite it). Only a hand edit makes any other, and it is left alone.
+    /// </summary>
+    private bool IsStoreFileOf(string path, string name)
+    {
+        var folder = Path.TrimEndingDirectorySeparator(Path.GetDirectoryName(Path.GetFullPath(path)) ?? string.Empty);
+        var root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(_thumbnailStore.Root));
+
+        return string.Equals(folder, root, StringComparison.OrdinalIgnoreCase)
+            && string.Equals(
+                Path.GetFileNameWithoutExtension(path), ProfileThumbnailStore.SafeFileName(name), StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>
+    /// T-314 — <see cref="ProfileThumbnailStore.Save"/> displaces every file under the stem it writes. No profile has the
+    /// new name, so such a file is a leftover; but a settings file that never took an earlier write may still name it,
+    /// so a copy is kept in <c>replaced/</c> first. Throws when a copy cannot be made, and then nothing is replaced.
+    /// </summary>
+    private void KeepLeftovers(string name)
+    {
+        if (!Directory.Exists(_thumbnailStore.Root))
+        {
+            return;
+        }
+
+        var stem = ProfileThumbnailStore.SafeFileName(name);
+        foreach (var file in Directory.EnumerateFiles(_thumbnailStore.Root))
+        {
+            if (string.Equals(Path.GetFileNameWithoutExtension(file), stem, StringComparison.OrdinalIgnoreCase))
+            {
+                _thumbnailStore.KeepAside(name, file);
+            }
+        }
+    }
+
+    /// <summary>Where <paramref name="name"/>'s picture would be stored, or null when a leftover file already sits there.</summary>
+    private string? EmptySlot(string name, string oldPath)
+    {
+        var slot = Path.Combine(_thumbnailStore.Root, ProfileThumbnailStore.SafeFileName(name) + Path.GetExtension(oldPath));
+        return File.Exists(slot) ? null : slot;
+    }
+
+    /// <summary>T-314 — Rename waits while the returned hold is alive: a grab is on its way to the profile's name.</summary>
+    private IDisposable HoldRename()
+    {
+        _grabsInFlight++;
+        RaiseRenameStates();
+        return new Releaser(() =>
+        {
+            _grabsInFlight--;
+            RaiseRenameStates();
+        });
+    }
+
+    private sealed class Releaser : IDisposable
+    {
+        private readonly Action _release;
+
+        public Releaser(Action release) => _release = release;
+
+        public void Dispose() => _release();
+    }
+
+    private void RaiseRenameStates()
+    {
+        OnPropertyChanged(nameof(RenameRefusal));
+        RenameProfileCommand.RaiseCanExecuteChanged();
+    }
+
+    /// <summary>T-314 (D5) — the picture could not be copied, so nothing was renamed: said on the screen's error block.</summary>
+    private void ReportRenameFailure(string detail)
+    {
+        var error = new UserFacingError(
+            ErrorCategory.PermissionDenied,
+            "The profile's picture could not be moved, so the profile was not renamed.",
+            detail,
+            "The picture may be open in another program. Close it and try again.");
+        _renameError = error;
+        Operation.ReportFailure(error);
+    }
+
+    /// <summary>T-314 — retract the rename failure this VM reported, and only it (reference-scoped, as the upload's is).</summary>
+    private void ClearRenameError()
+    {
+        if (_renameError is null)
+        {
+            return;
+        }
+
+        if (ReferenceEquals(Operation.Error, _renameError))
+        {
+            Operation.ReportFailure(null);
+        }
+
+        _renameError = null;
     }
 
     // ---- T-181: re-take a small picture on apply ----------------------------------------------------
@@ -3294,6 +3557,14 @@ public sealed class BulkCutViewModel : ObservableObject
         if (_editedProfile is { } edited)
         {
             EditedProfile = FindBarProfile(edited.Name);
+
+            // T-314: a save or a restore can re-case the name under the open popup; a box nobody typed in follows it,
+            // or Rename would be offering to change it back.
+            if (_editedProfile is { } now && !string.Equals(now.Name, edited.Name, StringComparison.Ordinal)
+                && string.Equals(_editedProfileName, edited.Name, StringComparison.Ordinal))
+            {
+                EditedProfileName = now.Name;
+            }
         }
 
         OnPropertyChanged(nameof(HasProfiles));
@@ -3309,6 +3580,7 @@ public sealed class BulkCutViewModel : ObservableObject
         NudgeIntroCommand.RaiseCanExecuteChanged();
         NudgeOutroCommand.RaiseCanExecuteChanged();
         RevertProfileEditCommand.RaiseCanExecuteChanged();
+        RaiseRenameStates();
     }
 
     private void RaiseProfileCommandStates()
