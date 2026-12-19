@@ -51,6 +51,9 @@ public sealed class FfmeMediaPlayer : IMediaPlayer, IReopenTarget
     // order, so each sends the newest target, not its own.
     private TimeSpan _latestTarget;
 
+    // T-312: counts seeks, so that the asking for a last frame stops once a newer one is asked.
+    private int _seekTurn;
+
     // T-305: FFME cannot reach the first keyframe interval of a transport or program stream by itself. The index of an open
     // is kept by that open's own MediaInfo, so a superseded open's is never taken for the newer one's.
     private readonly PreviewHeadSeek _head = new();
@@ -537,6 +540,7 @@ public sealed class FfmeMediaPlayer : IMediaPlayer, IReopenTarget
         // T-284: past the picture's end the element goes to the last frame and the timeline keeps the asked position.
         _latestTarget = _timeline.Seek(clamped);
         var lastFrame = _timeline.LastFrameSeek;   // T-310: read now, with the seek it belongs to
+        var turn = ++_seekTurn;
 
         // On completion of the async seek, surface the new position AND signal seek-completion so the
         // VM can release its seek-target hold deterministically (T-033).
@@ -547,13 +551,23 @@ public sealed class FfmeMediaPlayer : IMediaPlayer, IReopenTarget
             Seeked?.Invoke(this, EventArgs.Empty);
         }
 
-        // T-305: on a transport or program stream a seek may be sent more than once: it runs alone, and only the newest.
-        if (_head.Applies)
+        // T-305/T-312: a seek on a transport or program stream, or into any file's last frame, may be sent more than once: it
+        // runs alone, and only the newest.
+        if (_head.Applies || lastFrame is not null)
         {
             Func<Task<bool>> seek = () => source != _source ? Task.FromResult(false)
-                : lastFrame is { } inside ? _head.SeekToEndAsync(_latestTarget, inside, new HeadElement(this, source))
-                : _head.SeekAsync(_latestTarget, new HeadElement(this, source));
-            Run(() => _order.SeekAlone(seek, Landed)
+                : lastFrame is { } inside
+                    ? _head.SeekToEndAsync(_latestTarget, inside, new HeadElement(this, source), () => turn != _seekTurn)
+                    : _head.SeekAsync(_latestTarget, new HeadElement(this, source));
+
+            // A newer seek may be one that does not run alone: then the landing is its to report.
+            Run(() => _order.SeekAlone(seek, () =>
+                {
+                    if (turn == _seekTurn)
+                    {
+                        Landed();
+                    }
+                })
                 .ConfigureAwait(true));
             return;
         }

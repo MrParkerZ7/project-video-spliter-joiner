@@ -172,20 +172,22 @@ public sealed class PreviewHeadSeek
 
     /// <summary>
     /// T-310 — seek to <paramref name="target"/>, at the picture's end, then to <paramref name="inside"/> its last frame. FFME
-    /// ends a seek before the decoder has given up that frame, and on these streams asking for the same place again does not
-    /// reach it; after a short wait it is cached, and asked for until the position says it is shown. Playing, FFME runs on to
-    /// it by itself.
+    /// ends a seek before the decoder has given up that frame, and asking for the same place again does not reach it; after a
+    /// short wait it is cached, and asked for until the position says it is shown. Playing, FFME runs on to it by itself.
+    /// T-312: an MP4 or MKV, which no file is opened here for, is asked the same way, and the asking ends once
+    /// <paramref name="isSuperseded"/> says a newer seek has been asked for.
     /// </summary>
-    public async Task<bool> SeekToEndAsync(TimeSpan target, TimeSpan inside, IHeadSeekElement element)
+    public async Task<bool> SeekToEndAsync(
+        TimeSpan target, TimeSpan inside, IHeadSeekElement element, Func<bool>? isSuperseded = null)
     {
         ArgumentNullException.ThrowIfNull(element);
 
         var file = _file;
         var sent = await SeekAsync(target, element).ConfigureAwait(true);
-        for (var attempt = 1; attempt <= EndTries && sent && file == _file && !element.IsPlaying; attempt++)
+        for (var attempt = 1; attempt <= EndTries && sent && !IsOver(); attempt++)
         {
             await element.Settle(attempt).ConfigureAwait(true);
-            if (file != _file || element.IsPlaying)
+            if (IsOver())
             {
                 break;
             }
@@ -198,6 +200,8 @@ public sealed class PreviewHeadSeek
         }
 
         return sent;
+
+        bool IsOver() => file != _file || element.IsPlaying || isSuperseded?.Invoke() == true;
     }
 
     /// <summary>

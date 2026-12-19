@@ -385,4 +385,107 @@ public class PreviewTimelineTests
         timeline.Position(S(5)).Should().Be(S(5));
         timeline.Seek(S(6)).Should().Be(S(6));
     }
+
+    // ---- T-312: an MP4 or MKV is asked twice for its last frame too, with or without a sound tail ------
+
+    private const string Mp4 = "mov,mp4,m4a,3gp,3g2,mj2";
+    private const string Mkv = "matroska,webm";
+
+    // Half a frame inside a picture that ends at 2 s.
+    private static void ShouldAskInsideTheLastFrame(PreviewTimeline timeline, double pictureEnd = 2) =>
+        timeline.LastFrameSeek.Should().NotBeNull().And.Subject.As<TimeSpan?>()!.Value
+            .Should().BeCloseTo(S(pictureEnd - (0.5 / 30)), TimeSpan.FromMilliseconds(1));
+
+    [Theory]
+    [InlineData(1.9667)]   // inside the last frame
+    [InlineData(2.0)]      // the end
+    public void An_mp4_with_no_sound_names_a_time_inside_its_last_frame(double target)
+    {
+        var timeline = OpenStream(Mp4, 0, 2, 2, Video(0, 2));
+
+        timeline.Seek(S(target));
+
+        ShouldAskInsideTheLastFrame(timeline);
+        timeline.PictureEnd.Should().BeNull("there is no sound tail");
+    }
+
+    [Fact]
+    public void An_mp4_whose_sound_ends_with_its_picture_names_a_time_inside_its_last_frame()
+    {
+        var timeline = OpenStream(Mp4, 0, 2, 2, Video(0, 2), Audio(0, 2));
+
+        timeline.Seek(S(2));
+
+        ShouldAskInsideTheLastFrame(timeline);
+    }
+
+    [Fact]
+    public void An_mkv_whose_sound_runs_a_little_past_its_picture_asks_inside_the_picture_not_the_length()
+    {
+        // Matroska: the file is 2.023 s long (audio padding), the picture's DURATION tag says 2 s.
+        var timeline = OpenStream(Mkv, -0.023, 2.023, 2.023,
+            Video(0, double.NaN, tag: "00:00:02.000000000"),
+            Audio(-0.023, double.NaN, tag: "00:00:02.023000000"));
+
+        timeline.Seek(S(2.023));
+
+        ShouldAskInsideTheLastFrame(timeline);
+    }
+
+    [Theory]
+    [InlineData(2.0)]
+    [InlineData(5.0)]
+    public void An_mp4_with_a_sound_tail_names_a_time_inside_its_last_frame(double target)
+    {
+        var timeline = OpenStream(Mp4, 0, 2, 8, Video(0, 2), Audio(0, 8));
+
+        timeline.Seek(S(target));
+
+        ShouldAskInsideTheLastFrame(timeline);
+    }
+
+    [Fact]
+    public void A_picture_that_gives_no_length_ends_where_the_file_does()
+    {
+        var timeline = OpenStream(Mkv, 0, 2, 2, Video(double.NaN, double.NaN));
+
+        timeline.Seek(S(2));
+
+        ShouldAskInsideTheLastFrame(timeline);
+    }
+
+    [Fact]
+    public void A_picture_that_starts_a_little_late_is_asked_on_its_own_timestamps()
+    {
+        // The frames run from 0.066 s to 2.066 s while the length is 2 s: the end of the timeline is inside the picture.
+        var timeline = OpenStream(Mp4, 0.066, 2, 2, Video(0.066, 2));
+
+        timeline.Seek(S(2));
+
+        ShouldAskInsideTheLastFrame(timeline, pictureEnd: 2.066);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1.0)]
+    [InlineData(1.95)]     // the frame before the last
+    public void A_seek_anywhere_else_on_an_mp4_is_one_seek(double target)
+    {
+        var timeline = OpenStream(Mp4, 0, 2, 2, Video(0, 2), Audio(0, 2));
+        timeline.Seek(S(2));
+
+        timeline.Seek(S(target));
+
+        timeline.LastFrameSeek.Should().BeNull();
+    }
+
+    [Fact]
+    public void A_file_with_no_picture_names_no_second_place()
+    {
+        var timeline = OpenStream(Mp4, 0, 200, 200, Video(0, 0.04, AttachedPicture), Audio(0, 200));
+
+        timeline.Seek(S(200));
+
+        timeline.LastFrameSeek.Should().BeNull();
+    }
 }

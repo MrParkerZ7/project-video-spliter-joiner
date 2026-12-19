@@ -395,6 +395,35 @@ public class PreviewHeadSeekTests
         element.Seeks.Should().Equal(At(300));
     }
 
+    // T-312: an MP4 or MKV is opened by no head seek; its end is asked for the same way.
+    [Fact]
+    public async Task A_file_the_element_seeks_by_itself_is_asked_for_its_last_frame_too()
+    {
+        var element = new FakeFfme();
+        var head = new PreviewHeadSeek();
+
+        var sent = await head.SeekToEndAsync(At(300), At(299) + Frames(0.5), element);
+
+        sent.Should().BeTrue();
+        head.Applies.Should().BeFalse();
+        element.Seeks.Should().Equal(At(300), At(299) + Frames(0.5));
+        element.Indexed.Should().Equal(false, false);
+        element.Settles.Should().Be(1);
+    }
+
+    [Theory]
+    [InlineData(1, 1)]   // superseded during the first seek: nothing more is sent
+    [InlineData(2, 2)]   // superseded during the first ask inside: no third
+    public async Task A_newer_seek_ends_the_asking(int after, int sends)
+    {
+        var element = new FakeFfme { LandsShort = 100 };
+        var head = new PreviewHeadSeek();
+
+        await head.SeekToEndAsync(At(300), At(299) + Frames(0.5), element, () => element.Seeks.Count >= after);
+
+        element.Seeks.Should().HaveCount(sends);
+    }
+
     private static PreviewHeadSeek Opened(FakeFfme element, bool secondKnown = true)
     {
         var head = new PreviewHeadSeek();

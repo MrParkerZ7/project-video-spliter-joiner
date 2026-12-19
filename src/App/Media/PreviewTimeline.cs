@@ -54,8 +54,12 @@ public sealed class PreviewTimeline
 
     private TimeSpan? _held;
 
-    // T-310: one picture frame, only for a file whose sound runs past the picture.
+    // T-310: one picture frame.
     private TimeSpan _frame;
+
+    // T-312: where the picture ends, for the second ask for its last frame. Null with no picture, and on a transport or program
+    // stream with no sound tail, which is asked once (T-310).
+    private TimeSpan? _endOfPicture;
 
     // T-302: what is taken off the element's timestamps (zero for every file but a transport or program stream).
     private TimeSpan _start;
@@ -73,9 +77,10 @@ public sealed class PreviewTimeline
     public bool IsPastPicture => _held is not null;
 
     /// <summary>
-    /// T-310 — after a <see cref="Seek"/> into the picture's last frame or past it, a time half a frame before the picture's
-    /// end, in the element's own timestamps: where to ask a second time, since FFME ends a seek before the decoder has given up
-    /// that frame. Null after every other seek, and for a file whose sound does not run past its picture.
+    /// T-310/T-312 — after a <see cref="Seek"/> into the picture's last frame or past it, a time half a frame before the
+    /// picture's end, in the element's own timestamps: where to ask a second time, since FFME ends a seek before the decoder has
+    /// given up that frame. Null after every other seek, with no picture, and on a transport or program stream whose sound does
+    /// not run past its picture.
     /// </summary>
     public TimeSpan? LastFrameSeek { get; private set; }
 
@@ -110,13 +115,28 @@ public sealed class PreviewTimeline
 
         var all = streams.ToList();
         var picture = all.FirstOrDefault(s => IsKind(s, "video") && (s.Disposition & StillPictureDispositions) == 0);
-        var sounds = all.Where(s => IsKind(s, "audio")).ToList();
-        if (picture is null || sounds.Count == 0 || EndOf(picture, byFfmpeg) is not { } pictureStreamEnd)
+        if (picture is null)
         {
             return;
         }
 
-        var pictureEnd = pictureStreamEnd - _start;
+        _frame = TimeSpan.FromSeconds(1 / (picture.Fps > 0 ? picture.Fps : 30));
+        var pictureStreamEnd = EndOf(picture, byFfmpeg);
+
+        // T-312: FFME seeks an MP4 or MKV by itself and stops short of the last frame there too. A picture that gives no
+        // length ends where the timeline does.
+        if (!HeadSeekIndex.IsNeeded(container))
+        {
+            _endOfPicture = pictureStreamEnd - _start ?? Duration;
+        }
+
+        var sounds = all.Where(s => IsKind(s, "audio")).ToList();
+        if (sounds.Count == 0 || pictureStreamEnd is not { } streamEnd)
+        {
+            return;
+        }
+
+        var pictureEnd = streamEnd - _start;
 
         // A sound stream that gives no length of its own is taken to reach the container's end.
         var soundEnd = sounds.Max(s => EndOf(s, byFfmpeg) is { } end ? end - _start : containerDuration);
@@ -127,8 +147,7 @@ public sealed class PreviewTimeline
 
         Duration = containerDuration > natural ? containerDuration : natural;
         PictureEnd = pictureEnd;
-
-        _frame = TimeSpan.FromSeconds(1 / (picture.Fps > 0 ? picture.Fps : 30));
+        _endOfPicture = pictureEnd;
 
         var back = picture.Fps > 0 ? TimeSpan.FromSeconds(1.5 / picture.Fps) : TimeSpan.Zero;
         var at = pictureEnd - (back > GrabGuard ? back : GrabGuard);
@@ -144,6 +163,7 @@ public sealed class PreviewTimeline
         LastFrameSeek = null;
         _held = null;
         _frame = TimeSpan.Zero;
+        _endOfPicture = null;
         _start = TimeSpan.Zero;
     }
 
@@ -161,7 +181,8 @@ public sealed class PreviewTimeline
     /// <summary>Note a seek to <paramref name="target"/> and return where the element is to go for it, in its own timestamps.</summary>
     public TimeSpan Seek(TimeSpan target)
     {
-        LastFrameSeek = PictureEnd is { } last && target >= last - _frame ? last + _start - (_frame / 2) : null;
+        // A picture that starts a little late ends past the timeline's own end, which is then inside the last frame.
+        LastFrameSeek = _endOfPicture is { } last && target >= Clamp(last) - _frame ? last + _start - (_frame / 2) : null;
 
         if (PictureEnd is { } end && target > end)
         {
