@@ -57,8 +57,7 @@ public sealed class PreviewTimeline
     // T-310: one picture frame.
     private TimeSpan _frame;
 
-    // T-312: where the picture ends, for the second ask for its last frame. Null with no picture, and on a transport or program
-    // stream with no sound tail, which is asked once (T-310).
+    // T-312: where the picture ends, for the second ask for its last frame. Null with no picture.
     private TimeSpan? _endOfPicture;
 
     // T-302: what is taken off the element's timestamps (zero for every file but a transport or program stream).
@@ -79,8 +78,7 @@ public sealed class PreviewTimeline
     /// <summary>
     /// T-310/T-312 — after a <see cref="Seek"/> into the picture's last frame or past it, a time half a frame before the
     /// picture's end, in the element's own timestamps: where to ask a second time, since FFME ends a seek before the decoder has
-    /// given up that frame. Null after every other seek, with no picture, and on a transport or program stream whose sound does
-    /// not run past its picture.
+    /// given up that frame. Null after every other seek and with no picture.
     /// </summary>
     public TimeSpan? LastFrameSeek { get; private set; }
 
@@ -123,12 +121,9 @@ public sealed class PreviewTimeline
         _frame = TimeSpan.FromSeconds(1 / (picture.Fps > 0 ? picture.Fps : 30));
         var pictureStreamEnd = EndOf(picture, byFfmpeg);
 
-        // T-312: FFME seeks an MP4 or MKV by itself and stops short of the last frame there too. A picture that gives no
-        // length ends where the timeline does.
-        if (!HeadSeekIndex.IsNeeded(container))
-        {
-            _endOfPicture = pictureStreamEnd - _start ?? Duration;
-        }
+        // T-312: FFME seeks an MP4 or MKV by itself and stops short of the last frame there too, as it does on a transport
+        // stream, with or without a sound tail (T-323). A picture that gives no length ends where the timeline does.
+        _endOfPicture = pictureStreamEnd - _start ?? Duration;
 
         var sounds = all.Where(s => IsKind(s, "audio")).ToList();
         if (sounds.Count == 0 || pictureStreamEnd is not { } streamEnd)

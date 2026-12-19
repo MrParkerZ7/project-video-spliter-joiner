@@ -37,6 +37,8 @@ goal; `0.1.0` is the first end-to-end, shippable cut.
   starting from 0:00 each time. A video with no intro-end still opens at the start.
 
 ### Fixed
+- **A seek to the end of a `.ts` shows its last frame.** When the sound did not run past the picture, H.264 and HEVC
+  `.ts` files stopped one frame short: on the end, past it and with jump to end.
 - **`.mpg` and `.vob`: Split into all parts works, and keyframes are listed where their picture is.** For many of these files
   a split into all parts failed ("got fewer segments than planned"), and keyframes were listed 0.1 s before the picture they
   belong to. One part exported on its own now ends like a part of an MP4 can: with a picture or so past its end.

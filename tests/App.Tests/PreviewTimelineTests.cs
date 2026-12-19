@@ -330,12 +330,42 @@ public class PreviewTimelineTests
         timeline.LastFrameSeek.Should().BeNull("the next seek clears it");
     }
 
-    [Fact]
-    public void A_file_whose_sound_ends_with_its_picture_names_no_second_place()
+    // T-323: FFME stops a frame short of a transport stream's end whether or not sound runs past it.
+    [Theory]
+    [InlineData(10.0)]      // inside the last frame
+    [InlineData(10.023)]    // the length
+    public void A_transport_stream_whose_sound_ends_with_its_picture_names_a_time_inside_its_last_frame(double target)
     {
         var timeline = OpenStream("mpegts", 1.443, 10, 10.023, Video(1.467, 10), Audio(1.443, 9.961));
 
+        timeline.Seek(S(target));
+
+        ShouldAskInsideTheLastFrame(timeline, pictureEnd: 11.467);
+        timeline.PictureEnd.Should().BeNull("there is no sound tail");
+    }
+
+    [Theory]
+    [InlineData("mpegts")]
+    [InlineData("mpeg")]
+    public void A_transport_or_program_stream_with_no_sound_names_one_too(string container)
+    {
+        var timeline = OpenStream(container, 1.467, 2, 2, Video(1.467, 2));
+
+        timeline.Seek(S(2));
+
+        ShouldAskInsideTheLastFrame(timeline, pictureEnd: 3.467);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(5.0)]
+    [InlineData(9.9)]       // three frames before the end
+    public void A_seek_anywhere_else_on_a_transport_stream_is_one_seek(double target)
+    {
+        var timeline = OpenStream("mpegts", 1.443, 10, 10.023, Video(1.467, 10), Audio(1.443, 9.961));
         timeline.Seek(S(10.023));
+
+        timeline.Seek(S(target));
 
         timeline.LastFrameSeek.Should().BeNull();
     }
