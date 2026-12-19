@@ -5,6 +5,7 @@ using System.Windows;
 using System.Windows.Data;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
+using VideoSplitJoiner.App.Io;
 
 namespace VideoSplitJoiner.App.Views;
 
@@ -79,9 +80,9 @@ public sealed class TimeSpanToSecondsConverter : IValueConverter
 
 /// <summary>
 /// Loads a temp jpg PATH (string) into a FROZEN <see cref="BitmapImage"/> for the scrub-bar hover
-/// thumbnail (T-078). Uses <see cref="BitmapCacheOption.OnLoad"/> so the file is read fully at load
-/// time and NOT kept locked (the service may delete/overwrite the temp file behind us), then
-/// <see cref="System.Windows.Freezable.Freeze"/>s the result so it is safe to hand to the UI even
+/// thumbnail (T-078). <see cref="ImageNormalizer.LoadFrozen"/> reads the file fully at load
+/// time and does NOT keep it locked (the service may delete/overwrite the temp file behind us), and
+/// freezes the result so it is safe to hand to the UI even
 /// though it was decoded off a background-produced path. A null / empty / missing path yields null
 /// (the bound <c>Image</c> simply shows nothing). Best-effort — any decode failure also yields null.
 /// </summary>
@@ -96,14 +97,8 @@ public sealed class PathToBitmapConverter : IValueConverter
 
         try
         {
-            var bitmap = new BitmapImage();
-            bitmap.BeginInit();
-            bitmap.CacheOption = BitmapCacheOption.OnLoad;      // read now → don't lock the temp file
-            bitmap.CreateOptions = BitmapCreateOptions.IgnoreImageCache; // a re-grabbed bucket path re-reads
-            bitmap.UriSource = new Uri(path, UriKind.Absolute);
-            bitmap.EndInit();
-            bitmap.Freeze();                                    // cross-thread-safe, immutable
-            return bitmap;
+            // Read whole (no lock on the temp file), frozen (cross-thread-safe), and by path, not by address (T-324).
+            return ImageNormalizer.LoadFrozen(path);
         }
         catch
         {

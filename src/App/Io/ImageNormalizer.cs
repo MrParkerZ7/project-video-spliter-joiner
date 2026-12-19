@@ -42,7 +42,7 @@ internal static class ImageNormalizer
 
         try
         {
-            using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            using var stream = OpenToRead(path);
             var decoder = BitmapDecoder.Create(stream, BitmapCreateOptions.DelayCreation, BitmapCacheOption.None);
             return decoder.Frames.Count > 0 && decoder.Frames[0].PixelWidth > 0 ? decoder.Frames[0].PixelWidth : null;
         }
@@ -51,6 +51,29 @@ internal static class ImageNormalizer
             return null;
         }
     }
+
+    /// <summary>
+    /// The picture in the file at <paramref name="path"/>, decoded whole and frozen, the file closed before this returns.
+    /// Throws what opening or decoding throws.
+    ///
+    /// <para><b>Read from the file, never from an address (T-324).</b> <c>new Uri(path)</c> reads a percent sign and two hex
+    /// digits as the character they name, so <c>photo %41.png</c> loaded <c>photo A.png</c>. A stream also has no entry in
+    /// WPF's image cache, so a path written again is read again.</para>
+    /// </summary>
+    internal static BitmapImage LoadFrozen(string path)
+    {
+        using var stream = OpenToRead(path);
+        var picture = new BitmapImage();
+        picture.BeginInit();
+        picture.CacheOption = BitmapCacheOption.OnLoad;   // read now, so the stream can close
+        picture.StreamSource = stream;
+        picture.EndInit();
+        picture.Freeze();
+        return picture;
+    }
+
+    private static FileStream OpenToRead(string path) =>
+        new(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
 
     /// <summary>
     /// Re-encode <paramref name="sourcePath"/> to at most <paramref name="targetWidth"/> pixels wide,
@@ -66,13 +89,7 @@ internal static class ImageNormalizer
 
         try
         {
-            var source = new BitmapImage();
-            source.BeginInit();
-            source.CacheOption = BitmapCacheOption.OnLoad;               // read now, don't lock the file
-            source.CreateOptions = BitmapCreateOptions.IgnoreImageCache;
-            source.UriSource = new Uri(sourcePath, UriKind.Absolute);
-            source.EndInit();
-            source.Freeze();
+            var source = LoadFrozen(sourcePath);
 
             if (source.PixelWidth <= targetWidth)
             {

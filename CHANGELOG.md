@@ -37,6 +37,8 @@ goal; `0.1.0` is the first end-to-end, shippable cut.
   starting from 0:00 each time. A video with no intro-end still opens at the start.
 
 ### Fixed
+- **Cut profiles: a picture whose name holds `%41` is read from itself.** A picture named like `photo %41.png` was read as
+  `photo A.png`: the profile could be given that other picture, or the picked one was stored without being shrunk.
 - **The preview of an HEVC `.ts` now shows the right picture after a seek or a frame step.** The time was right but the
   picture was often broken or from somewhere else in the video, both further in and in the first few frames. On a big file,
   a seek made while the keyframes are still being indexed can still show a broken picture; seek again once indexing is done.

@@ -172,6 +172,53 @@ public sealed class ImageNormalizerTests : IDisposable
         ((Action)(() => File.Delete(png))).Should().NotThrow();
     }
 
+    /// <summary>
+    /// T-324 — .NET reads <c>%41</c> in a path handed to <see cref="Uri"/> as <c>A</c>, so a picked picture was read from
+    /// another file: its neighbour, where one was there, else none and the original stored unshrunk.
+    /// </summary>
+    [Trait("serves-spec", "SPEC-007")]
+    [Theory]
+    [InlineData("photo %41.png", "photo A.png")]
+    [InlineData("100%25.png", "100%.png")]
+    public void APictureNamedWithAPercentEscape_IsShrunkFromItself(string picked, string neighbour)
+    {
+        var source = WritePng(picked, 800, 200);   // 4:1
+        WritePng(neighbour, 600, 600);             // what the escaped address named
+
+        var result = ImageNormalizer.ShrinkToWidth(source, 320);
+
+        result.Should().NotBeNull();
+        SizeOf(result!).Should().Be((320, 80), "the stored picture is the one the user picked, not its neighbour");
+        File.Delete(result!);
+    }
+
+    [Trait("serves-spec", "SPEC-007")]
+    [Fact]
+    public void APictureInAFolderNamedWithAPercentEscape_IsShrunk()
+    {
+        Directory.CreateDirectory(Path.Combine(_dir, "shots %41"));
+        var source = WritePng(Path.Combine("shots %41", "wide.png"), 900, 500);
+
+        var result = ImageNormalizer.ShrinkToWidth(source, 320);
+
+        result.Should().NotBeNull("an escaped folder name used to fail the load, and the original was stored unshrunk");
+        WidthOf(result!).Should().Be(320);
+        File.Delete(result!);
+    }
+
+    /// <summary>The shrink closes the picked file: the user can rename or delete it straight after.</summary>
+    [Trait("serves-spec", "SPEC-007")]
+    [Fact]
+    public void ShrinkToWidth_LeavesThePickedFileUnlocked()
+    {
+        var source = WritePng("picked.png", 900, 500);
+
+        var result = ImageNormalizer.ShrinkToWidth(source, 320);
+
+        ((Action)(() => File.Delete(source))).Should().NotThrow();
+        File.Delete(result!);
+    }
+
     private string WritePng(string name, int width, int height, double dpi = 96)
     {
         var path = Path.Combine(_dir, name);
