@@ -702,7 +702,7 @@ public sealed class FfmeMediaPlayer : IMediaPlayer, IReopenTarget
         // T-289: FFME raises this once per real open, from its worker thread, before any MediaOpened of that open, and passes the
         // same MediaInfo instance to that open's MediaOpened. The gate keeps it so that when a newer open is sent while this one's
         // MediaOpened is still to be delivered (A, B, A of one file), that late event is told from the newer open's.
-        _openGate.OnOpening(e.Info, ParseSource(e.Info?.MediaSource));
+        _openGate.OnOpening(e.Info, MediaSourceUri.Reported(e.Info?.MediaSource));
 
         var video = FindVideoStream(e);
 
@@ -775,7 +775,7 @@ public sealed class FfmeMediaPlayer : IMediaPlayer, IReopenTarget
         // since replaced can arrive after the newer open was sent. Reporting it would make the player ready with the
         // old file's duration; the gate drops it by generation and by source, and (T-289) by the open's own MediaInfo, which
         // is what tells two opens of the same file apart.
-        if (!_openGate.ShouldReportOpened(ParseSource(e.Info?.MediaSource), e.Info))
+        if (!_openGate.ShouldReportOpened(MediaSourceUri.Reported(e.Info?.MediaSource), e.Info))
         {
             return;
         }
@@ -872,10 +872,6 @@ public sealed class FfmeMediaPlayer : IMediaPlayer, IReopenTarget
             SendSeek(held);
         }
     }
-
-    /// <summary>The address FFME reports for an open (the path or URI string it opened), or null when it names none.</summary>
-    private static Uri? ParseSource(string? mediaSource) =>
-        !string.IsNullOrWhiteSpace(mediaSource) && Uri.TryCreate(mediaSource, UriKind.Absolute, out var uri) ? uri : null;
 
     private void OnMediaEnded(object? sender, EventArgs e)
     {

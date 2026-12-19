@@ -1,4 +1,5 @@
 using System;
+using System.IO;
 
 namespace VideoSplitJoiner.App.Media;
 
@@ -16,12 +17,18 @@ namespace VideoSplitJoiner.App.Media;
 /// <i>"Invalid URI: The hostname could not be parsed."</i> with no hint of the cause or a way forward.
 /// A mapped drive letter, an IP address, and hosts containing dots or dashes all parse fine; only
 /// characters that are illegal in a URI authority fail.</para>
+///
+/// <para><b>T-319: a path is not an escaped address.</b> <c>new Uri(path)</c> reads a percent sign and two hex digits in a
+/// file's path as an escape, so <c>clip %41 x.mp4</c> was asked of FFME as <c>clip A x.mp4</c>: nothing opened, or another
+/// file of that name did. FFME opens a file address's <see cref="Uri.LocalPath"/> (measured), so such a path is written
+/// into the address with its percent signs escaped, which gives the path back as it is.</para>
 /// </summary>
 public static class MediaSourceUri
 {
     /// <summary>
     /// True when <paramref name="path"/> can be expressed as a <see cref="Uri"/> the player can open.
-    /// Never throws — a blank path simply answers false.
+    /// Never throws — a blank path simply answers false, and so does one whose percent signs no address keeps (T-319),
+    /// which the player then opens as a stream.
     /// </summary>
     public static bool TryCreate(string? path, out Uri? uri)
     {
@@ -34,13 +41,31 @@ public static class MediaSourceUri
 
         try
         {
-            uri = new Uri(path, UriKind.RelativeOrAbsolute);
-            return true;
+            uri = path.Contains('%') && Path.IsPathFullyQualified(path)
+                ? Literal(path)
+                : new Uri(path, UriKind.RelativeOrAbsolute);
+            return uri is not null;
         }
         catch (UriFormatException)
         {
             return false;
         }
+    }
+
+    /// <summary>
+    /// The address of the source FFME reports for an open (the path or address it opened), made as
+    /// <see cref="TryCreate"/> made the one sent, so that the two compare; null when it names none.
+    /// </summary>
+    public static Uri? Reported(string? mediaSource) =>
+        TryCreate(mediaSource, out var uri) && uri!.IsAbsoluteUri ? uri : null;
+
+    // T-319: '%' goes first, being what the other two are written with; '#' and '?' would end the path of a written address.
+    private static Uri? Literal(string path)
+    {
+        var escaped = path.Replace("%", "%25").Replace("#", "%23").Replace("?", "%3F").Replace('\\', '/');
+        var address = new Uri((escaped.StartsWith("//", StringComparison.Ordinal) ? "file:" : "file:///") + escaped);
+        // Without regard to case: an address writes a server's name in lower case, which Windows does not mind.
+        return string.Equals(address.LocalPath, path.Replace('/', '\\'), StringComparison.OrdinalIgnoreCase) ? address : null;
     }
 
     /// <summary>

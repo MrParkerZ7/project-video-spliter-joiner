@@ -62,6 +62,73 @@ public sealed class MediaSourceUriTests
         MediaSourceUri.ExplainRefusal(path).Should().NotBeNull("the helper never throws, even when unused");
     }
 
+    // ---- T-319: a percent sign in a name is a percent sign -------------------------------------
+
+    // Each as the path on a drive: FFME opens a file address's LocalPath, measured on the real player.
+    [Trait("serves-spec", "SPEC-013")]
+    [Theory]
+    [InlineData("videos/clip %41 x.mp4")]           // was asked for as "clip A x.mp4"
+    [InlineData("videos/100%20.mp4")]
+    [InlineData("videos %41/a.mp4")]                // a folder
+    [InlineData("videos/a#b %41.mp4")]
+    [InlineData("videos/%E0%B8%81.mp4")]
+    [InlineData("videos/a%2541.mp4")]
+    [InlineData("videos/50% off.mp4")]
+    public void APercentSign_ReachesThePlayer_AsWritten(string rest)
+    {
+        var path = Local("C", rest);
+
+        MediaSourceUri.TryCreate(path, out var uri).Should().BeTrue();
+
+        uri!.LocalPath.Should().Be(path);
+        MediaSourceUri.Reported(path).Should().Be(uri, "the open the player reports is told from the one sent by this");
+        MediaSourceUri.Reported(path)!.LocalPath.Should().Be(path);
+    }
+
+    [Trait("serves-spec", "SPEC-013")]
+    [Theory]
+    [InlineData("nas")]
+    [InlineData("MyNAS")]                           // an address writes a server's name in lower case
+    public void APercentSignOnAShare_ReachesThePlayer_AsWritten(string host)
+    {
+        var path = Unc(host, "share/%41/100%41.mp4");
+
+        MediaSourceUri.TryCreate(path, out var uri).Should().BeTrue();
+
+        uri!.LocalPath.Should().BeEquivalentTo(path);
+        uri.LocalPath.Should().EndWith(Unc(host, "share/%41/100%41.mp4")[(2 + host.Length)..]);
+    }
+
+    // No address keeps these: the player takes the stream route (T-132), which reads the path itself.
+    [Trait("serves-spec", "SPEC-013")]
+    [Theory]
+    [InlineData("?", "C:/a%41.mp4")]                // the long-path prefix
+    [InlineData("Seagate NAS", "share/100%41.mp4")]
+    public void APercentSign_WithNoAddressThatKeepsIt_IsLeftToTheStream(string host, string rest)
+    {
+        MediaSourceUri.TryCreate(Unc(host, rest), out var uri).Should().BeFalse();
+
+        uri.Should().BeNull();
+    }
+
+    [Trait("serves-spec", "SPEC-013")]
+    [Theory]
+    [InlineData(null)]
+    [InlineData("videos/a.mp4")]                    // relative: it names no source
+    public void AReportedSourceThatIsNoAddress_IsNone(string? reported)
+    {
+        MediaSourceUri.Reported(reported).Should().BeNull();
+    }
+
+    [Trait("serves-spec", "SPEC-013")]
+    [Fact]
+    public void AStreamsOwnAddress_IsReportedAsItWas()
+    {
+        const string stream = "vsj-stream://local/0123456789abcdef0123456789abcdef";
+
+        MediaSourceUri.Reported(stream).Should().Be(new Uri(stream));
+    }
+
     // ---- The reported failure ------------------------------------------------------------------
 
     [Trait("serves-spec", "SPEC-013")]
