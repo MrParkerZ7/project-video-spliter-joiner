@@ -44,7 +44,8 @@ goal; `0.1.0` is the first end-to-end, shippable cut.
   `photo A.png`: the profile could be given that other picture, or the picked one was stored without being shrunk.
 - **The preview of an HEVC `.ts` now shows the right picture after a seek or a frame step.** The time was right but the
   picture was often broken or from somewhere else in the video, both further in and in the first few frames. On a big file,
-  a seek made while the keyframes are still being indexed can still show a broken picture; seek again once indexing is done.
+  a seek made while the keyframes are still being indexed can show a broken picture; once they are indexed the picture is
+  drawn again by itself.
 - **Bulk Cut: the footer and Run bulk cut stay on screen in a small window.** At the smallest window size, with saved
   profiles on the card, the output options and **Run bulk cut** were pushed off the bottom. Now the area above the preview
   scrolls when the window is too short for all of it, and the footer, with the message of a batch that could not run, stays

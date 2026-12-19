@@ -44,6 +44,10 @@ public interface IHeadSeekElement
 /// <para>T-311: where FFME's seek to the start lands past the first keyframe, H.264 drops what it cannot decode and HEVC
 /// shows it. So for a decoder that needs a keyframe to start from, no seek or step near the start is left to that seek.</para>
 ///
+/// <para>T-322: the keyframes a HEVC index needs come from a scan of the whole file. A seek or step left to FFME before they are
+/// in can show a broken picture, which FFME then keeps cached: <see cref="KeyframesAreIn"/> says so, and
+/// <see cref="LeaveCacheAsync"/> goes far enough from it that the seek back decodes it anew.</para>
+///
 /// <para>The caller sends one seek or step through this class at a time: the index is switched on around that one seek.</para>
 /// </summary>
 public sealed class PreviewHeadSeek
@@ -79,6 +83,10 @@ public sealed class PreviewHeadSeek
 
     // FFME ends a seek as soon as its own target is decoded and fills the rest of the cache afterwards.
     private const int NearTries = 4;
+
+    // T-322: how far from a picture a seek goes to leave FFME's cache round it: a second, and well past the frames cached.
+    private static readonly TimeSpan CacheGap = TimeSpan.FromSeconds(1);
+    private const int CacheGapFrames = 16;
 
     // T-310: how often the last frame is asked for. Asked with no wait in between, FFME leaves the frame before it on screen.
     private const int EndTries = 3;
@@ -151,6 +159,7 @@ public sealed class PreviewHeadSeek
 
         if (target >= file.ReadUpTo)
         {
+            file.LeftToFfme();
             return await element.Seek(target).ConfigureAwait(true);
         }
 
@@ -216,6 +225,7 @@ public sealed class PreviewHeadSeek
         var before = element.Landed;
         if (_file is not { } file || before + (direction * file.Frame) >= file.ReadUpTo)
         {
+            _file?.LeftToFfme();
             return await element.Step(direction).ConfigureAwait(true);
         }
 
@@ -253,6 +263,40 @@ public sealed class PreviewHeadSeek
         }
 
         return await SeekAsync(before + (direction * file.Frame), element).ConfigureAwait(true);
+    }
+
+    /// <summary>
+    /// T-322 — the keyframes are in the index from now on. True where a seek or a step was left to FFME without them, so that
+    /// the picture, and the frames cached round it, may be broken. Not while a seek is running.
+    /// </summary>
+    public bool KeyframesAreIn()
+    {
+        if (_file is not { } file)
+        {
+            return false;
+        }
+
+        file.HasKeyframes = true;
+        var broken = file.MayBeBroken;
+        file.MayBeBroken = false;
+        return broken;
+    }
+
+    /// <summary>
+    /// T-322 — seek a second or more from <paramref name="at"/>, an element timestamp: back where there is room, else on.
+    /// FFME answers a seek it has cached from the cache, so a seek straight back would show the broken frame again.
+    /// </summary>
+    public async Task<bool> LeaveCacheAsync(TimeSpan at, IHeadSeekElement element)
+    {
+        ArgumentNullException.ThrowIfNull(element);
+
+        if (_file is not { } file)
+        {
+            return false;
+        }
+
+        var gap = TimeSpan.FromTicks(Math.Max(CacheGap.Ticks, CacheGapFrames * file.Frame.Ticks));
+        return await SeekAsync(at - gap > file.First ? at - gap : at + gap, element).ConfigureAwait(true);
     }
 
     // T-311: from the cache where it holds the frame, so that no other frame flashes by; else as a seek near the start.
@@ -343,6 +387,14 @@ public sealed class PreviewHeadSeek
 
         /// <summary>T-311: the decoder shows a broken picture when it starts anywhere but a keyframe.</summary>
         public bool NeedsKeyframe { get; init; }
+
+        /// <summary>T-322: the index names every keyframe.</summary>
+        public bool HasKeyframes { get; set; }
+
+        /// <summary>T-322: a seek or a step was left to FFME without the keyframes it needs.</summary>
+        public bool MayBeBroken { get; set; }
+
+        public void LeftToFfme() => MayBeBroken |= NeedsKeyframe && !HasKeyframes;
 
         /// <summary>Targets before this are read from the start of the file.</summary>
         public TimeSpan ReadUpTo { get; private set; } = first + Always;

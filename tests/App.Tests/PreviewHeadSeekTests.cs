@@ -92,6 +92,9 @@ public class PreviewHeadSeekTests
         /// <summary>T-311: the decoder shows a broken picture where H.264 drops down to the second keyframe.</summary>
         public bool Hevc { get; init; }
 
+        /// <summary>T-322: the index does not name the keyframes yet, so a decode that starts further in is broken too.</summary>
+        public bool NoKeyframes { get; set; }
+
         /// <summary>T-311: true once a broken picture has been on screen.</summary>
         public bool ShowedBroken { get; private set; }
 
@@ -191,7 +194,7 @@ public class PreviewHeadSeekTests
                 else
                 {
                     _from = Math.Max(0, Math.Min(frame, _length) - Cache + 2);
-                    _wrong = !ReadsFromStart && early < SecondKeyframe;
+                    _wrong = !ReadsFromStart && (early < SecondKeyframe || NoKeyframes);
                     _filled = Cache;
                 }
 
@@ -320,6 +323,137 @@ public class PreviewHeadSeekTests
         var head = new PreviewHeadSeek();
         head.Open(First, Fps, element.ReadFromStart, needsKeyframe: true)!(element.SecondKeyframe);
         return head;
+    }
+
+    // ---- Seeks made before the keyframes are in (T-322) -------------------------------------
+
+    [Fact]
+    public async Task The_fake_element_keeps_a_broken_picture_it_has_cached()
+    {
+        var element = new FakeFfme(length: 600) { Hevc = true, NoKeyframes = true };
+        var head = OpenedHevc(element);
+        await Seek(head, element, At(300));
+        element.NoKeyframes = false;
+
+        await Seek(head, element, At(300));
+
+        element.Picture.Should().Be(-1, "FFME answers a cached seek from its cache");
+    }
+
+    [Fact]
+    public async Task Leaving_the_cache_and_seeking_back_shows_the_frame()
+    {
+        var element = new FakeFfme(length: 600) { Hevc = true, NoKeyframes = true };
+        var head = OpenedHevc(element);
+        await Seek(head, element, At(300));
+        element.NoKeyframes = false;
+
+        head.KeyframesAreIn().Should().BeTrue();
+        (await head.LeaveCacheAsync(element.Landed, element)).Should().BeTrue();
+        await Seek(head, element, At(300));
+
+        element.Seeks.Should().Equal(At(300), At(270), At(300));
+        element.Picture.Should().Be(300);
+    }
+
+    [Fact]
+    public async Task A_seek_left_to_the_element_without_keyframes_is_told_of_once()
+    {
+        var element = new FakeFfme(length: 600) { Hevc = true };
+        var head = OpenedHevc(element);
+        await Seek(head, element, At(300));
+
+        head.KeyframesAreIn().Should().BeTrue();
+        head.KeyframesAreIn().Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task A_step_left_to_the_element_without_keyframes_is_told_of_too()
+    {
+        var element = new FakeFfme(length: 600) { Hevc = true };
+        var head = OpenedHevc(element);
+        await Seek(head, element, At(20));
+        await Seek(head, element, At(300));
+        head.KeyframesAreIn();
+
+        var fresh = OpenedHevc(element);
+        await Step(fresh, element, 1);
+
+        fresh.KeyframesAreIn().Should().BeTrue();
+    }
+
+    [Fact]
+    public async Task Seeks_near_the_start_break_nothing()
+    {
+        var element = new FakeFfme(length: 600) { Hevc = true };
+        var head = OpenedHevc(element);
+
+        await Seek(head, element, At(2));
+        await Seek(head, element, At(20));
+        await Step(head, element, 1);
+
+        head.KeyframesAreIn().Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task A_seek_made_with_the_keyframes_in_breaks_nothing()
+    {
+        var element = new FakeFfme(length: 600) { Hevc = true };
+        var head = OpenedHevc(element);
+        head.KeyframesAreIn();
+
+        await Seek(head, element, At(300));
+
+        head.KeyframesAreIn().Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task A_decoder_that_needs_no_keyframe_is_left_as_it_is()
+    {
+        var element = new FakeFfme(length: 600);
+        var head = Opened(element);
+
+        await Seek(head, element, At(300));
+        await Step(head, element, -1);
+
+        head.KeyframesAreIn().Should().BeFalse();
+    }
+
+    [Theory]
+    [InlineData(40, 10)]
+    [InlineData(20, 50)]
+    public async Task The_seek_away_goes_back_where_there_is_room_and_else_on(int from, int to)
+    {
+        var element = new FakeFfme(length: 600) { Hevc = true };
+        var head = OpenedHevc(element);
+
+        await head.LeaveCacheAsync(At(from), element);
+
+        element.Seeks.Should().ContainSingle().Which.Should().BeCloseTo(At(to), TimeSpan.FromMilliseconds(2));
+    }
+
+    [Fact]
+    public async Task At_a_low_frame_rate_the_seek_away_still_clears_the_cached_frames()
+    {
+        var element = new FakeFfme(length: 600);
+        var head = new PreviewHeadSeek();
+        head.Open(First, 5, element.ReadFromStart, needsKeyframe: true)!(First + TimeSpan.FromSeconds(1));
+        var at = First + TimeSpan.FromSeconds(10);
+
+        await head.LeaveCacheAsync(at, element);
+
+        element.Seeks.Should().Equal(at - TimeSpan.FromSeconds(3.2));
+    }
+
+    [Fact]
+    public async Task With_no_file_there_is_nothing_to_leave()
+    {
+        var element = new FakeFfme();
+        var head = new PreviewHeadSeek();
+
+        head.KeyframesAreIn().Should().BeFalse();
+        (await head.LeaveCacheAsync(At(100), element)).Should().BeFalse();
+        element.Seeks.Should().BeEmpty();
     }
 
     // ---- The last frame (T-310) -------------------------------------------------------------

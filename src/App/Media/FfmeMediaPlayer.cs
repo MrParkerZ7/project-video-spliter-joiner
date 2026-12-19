@@ -54,6 +54,13 @@ public sealed class FfmeMediaPlayer : IMediaPlayer, IReopenTarget
     // T-312: counts seeks, so that the asking for a last frame stops once a newer one is asked.
     private int _seekTurn;
 
+    // T-322: the position reported while the picture is made anew, so that the seek away from it is not seen on the screen.
+    // Every command the user gives takes it back.
+    private TimeSpan? _shown;
+
+    // T-322: counts stops. A stop releases the timeline, which the seek back of a picture being made anew must not take again.
+    private int _stopTurn;
+
     // T-305: FFME cannot reach the first keyframe interval of a transport or program stream by itself. The index of an open
     // is kept by that open's own MediaInfo, so a superseded open's is never taken for the newer one's.
     private readonly PreviewHeadSeek _head = new();
@@ -159,7 +166,7 @@ public sealed class FfmeMediaPlayer : IMediaPlayer, IReopenTarget
 
     public TimeSpan Position
     {
-        get => _timeline.Position(_element?.ActualPosition ?? _element?.Position ?? TimeSpan.Zero);
+        get => _shown ?? _timeline.Position(_element?.ActualPosition ?? _element?.Position ?? TimeSpan.Zero);
         set => Seek(value);
     }
 
@@ -416,6 +423,7 @@ public sealed class FfmeMediaPlayer : IMediaPlayer, IReopenTarget
         }
 
         _isPlaying = true;
+        _shown = null;
         _timeline.Release();   // T-284: playback runs on the picture's clock, so it takes the playhead back from past it
 
         // T-300: after what is pending, and not at all if a pause, a step or a stop has been asked for meanwhile.
@@ -450,6 +458,7 @@ public sealed class FfmeMediaPlayer : IMediaPlayer, IReopenTarget
 
     private void ForgetSource()
     {
+        _shown = null;
         _timeline.Reset();
         _head.Reset();
         _order.Forget();
@@ -464,6 +473,8 @@ public sealed class FfmeMediaPlayer : IMediaPlayer, IReopenTarget
         }
 
         _isPlaying = false;
+        _shown = null;
+        _stopTurn++;
         _timeline.Release();
         // FFME Stop resets the position to the start; surface the position change to listeners.
         var source = _source;
@@ -536,6 +547,8 @@ public sealed class FfmeMediaPlayer : IMediaPlayer, IReopenTarget
         {
             return;
         }
+
+        _shown = null;
 
         // T-284: past the picture's end the element goes to the last frame and the timeline keeps the asked position.
         _latestTarget = _timeline.Seek(clamped);
@@ -614,6 +627,8 @@ public sealed class FfmeMediaPlayer : IMediaPlayer, IReopenTarget
         {
             return;
         }
+
+        _shown = null;
 
         // Frame-step is a paused operation: if we were playing, pause first so the single-frame
         // seek lands on a stable frame rather than fighting the play loop.
@@ -830,7 +845,7 @@ public sealed class FfmeMediaPlayer : IMediaPlayer, IReopenTarget
     }
 
     // T-311: every keyframe, for the index. They come from the scan the screen runs anyway, which takes as long as the file
-    // is big: until it is done a seek past the first interval is FFME's own.
+    // is big: until it is done a seek past the first interval is FFME's own, and its picture is made anew then (T-322).
     private async Task LearnKeyframesAsync(HeadSeekIndex index, int source)
     {
         try
@@ -843,20 +858,56 @@ public sealed class FfmeMediaPlayer : IMediaPlayer, IReopenTarget
             }
 
             // Between seeks: FFME reads the index on another thread while one runs.
-            await _order.Command(() =>
+            await _order.Command(async () =>
             {
                 if (source == _source)
                 {
                     index.UseKeyframes(points);
+                    if (_head.KeyframesAreIn())
+                    {
+                        await RefreshPictureAsync(source).ConfigureAwait(true);
+                    }
                 }
 
-                return Task.FromResult(true);
+                return true;
             }).ConfigureAwait(true);
         }
         catch (Exception ex)
         {
             Debug.WriteLine($"[FFME] The keyframes could not be indexed: {ex.Message}");
         }
+    }
+
+    // T-322: a seek made before the keyframes were in can have left a broken picture, cached by FFME. Seek away, so that the
+    // cache goes, then back to the time on screen. A seek or a stop asked meanwhile makes its own picture.
+    private async Task RefreshPictureAsync(int source)
+    {
+        var turn = _seekTurn;
+        var stops = _stopTurn;
+        bool Superseded() => turn != _seekTurn || stops != _stopTurn || source != _source;
+        var at = Position;
+        var element = new HeadElement(this, source);
+        _shown = at;
+        try
+        {
+            await _head.LeaveCacheAsync(element.Landed, element).ConfigureAwait(true);
+            if (Superseded())
+            {
+                return;
+            }
+
+            var target = _timeline.Seek(at);
+            await (_timeline.LastFrameSeek is { } inside
+                    ? _head.SeekToEndAsync(target, inside, element, Superseded)
+                    : _head.SeekAsync(target, element))
+                .ConfigureAwait(true);
+        }
+        finally
+        {
+            _shown = null;
+        }
+
+        PositionChanged?.Invoke(this, EventArgs.Empty);
     }
 
     /// <summary>
