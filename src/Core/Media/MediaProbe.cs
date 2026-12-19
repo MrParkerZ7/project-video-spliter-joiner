@@ -54,6 +54,9 @@ public sealed class MediaProbe : IMediaProbe, IVideoFrameProbe, ISeekLandingProb
     private readonly IFfprobeRunner _ffprobe;
     private readonly ConcurrentDictionary<string, IReadOnlyList<TimeSpan>> _keyframeCache = new();
 
+    // T-311: the same scan's keyframes with their decoding times, keyed alike. Only the packet scan has them.
+    private readonly ConcurrentDictionary<string, IReadOnlyList<KeyframeSeekPoint>> _seekPointCache = new();
+
     // T-193: successful metadata probes, keyed exactly like _keyframeCache (BuildCacheKey: full path | mtime ticks |
     // length), so Join, Split and Bulk Cut stop re-running ffprobe for a file they already probed. Success only: a
     // ProbeFailed or a cancellation is never stored, so a retry probes again. No in-flight dedup (none of the callers
@@ -322,7 +325,7 @@ public sealed class MediaProbe : IMediaProbe, IVideoFrameProbe, ISeekLandingProb
         {
             try
             {
-                var packetKeyframes = await ScanKeyframesFromPacketsAsync(path, CancellationToken.None).ConfigureAwait(false);
+                var packetKeyframes = await ScanKeyframesFromPacketsAsync(path, CancellationToken.None, cacheKey).ConfigureAwait(false);
                 if (packetKeyframes.Count > 0)
                 {
                     LastScanPath = KeyframeScanPath.Packets;
@@ -364,11 +367,55 @@ public sealed class MediaProbe : IMediaProbe, IVideoFrameProbe, ISeekLandingProb
     /// <c>dts_time</c>). Returns sorted-distinct times. Packets arrive in DTS order, so sorting
     /// is required.
     /// </summary>
-    private async Task<IReadOnlyList<TimeSpan>> ScanKeyframesFromPacketsAsync(string path, CancellationToken ct)
+    private async Task<IReadOnlyList<TimeSpan>> ScanKeyframesFromPacketsAsync(string path, CancellationToken ct, string? seekPointsKey = null)
     {
         var json = await _ffprobe.RunJsonAsync(PacketScanArgs(path), ct).ConfigureAwait(false);
         var root = JsonDeserialize<FfprobePacketsRoot>(json);
+        if (seekPointsKey is not null)
+        {
+            _seekPointCache[seekPointsKey] = SeekPoints(root);
+        }
+
         return KeyframeTimes(root).ToList().AsReadOnly();
+    }
+
+    /// <inheritdoc />
+    public async Task<IReadOnlyList<KeyframeSeekPoint>?> GetKeyframeSeekPointsAsync(string path, CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
+        {
+            return null;
+        }
+
+        var cacheKey = BuildCacheKey(path);
+        try
+        {
+            await GetKeyframesAsync(path, ct).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is FfprobeException or JsonException or IOException)
+        {
+            return null;
+        }
+
+        return _seekPointCache.TryGetValue(cacheKey, out var points) && points.Count > 0 ? points : null;
+    }
+
+    /// <summary>
+    /// The keyframe packets that give both times, in presentation order (T-311). One missing either gives no point: a seek
+    /// then starts from the keyframe before it.
+    /// </summary>
+    private static IReadOnlyList<KeyframeSeekPoint> SeekPoints(FfprobePacketsRoot? root)
+    {
+        var points = new SortedDictionary<TimeSpan, TimeSpan>();
+        foreach (var p in root?.Packets ?? Enumerable.Empty<FfprobePacket>())
+        {
+            if (IsKeyframeFlag(p.Flags) && TryParseSeconds(p.PtsTime, out var shown) && TryParseSeconds(p.DtsTime, out var decoded))
+            {
+                points.TryAdd(shown, decoded);
+            }
+        }
+
+        return points.Select(p => new KeyframeSeekPoint(p.Key, p.Value)).ToList().AsReadOnly();
     }
 
     /// <summary>

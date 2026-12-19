@@ -19,8 +19,9 @@ public interface IHeadSeekElement
     Task<bool> Step(int direction);
 
     /// <summary>
-    /// A seek to the first frame, <paramref name="target"/>, with FFME's picture start <paramref name="back"/> earlier: it
-    /// leaves the element there with its cache filled from that frame.
+    /// A seek with FFME's picture start <paramref name="back"/> earlier. To the first frame it leaves the element there
+    /// with its cache filled from that frame; further in, a seek the cache does not hold is not FFME's seek to the start,
+    /// which shows a broken picture in HEVC (T-311).
     /// </summary>
     Task<bool> Rewind(TimeSpan target, TimeSpan back);
 
@@ -39,6 +40,9 @@ public interface IHeadSeekElement
 /// the start of the file (<see cref="HeadSeekIndex"/>). Nearer the start than FFME's own early seek, which the index has no
 /// part in, the seek is made with the picture start moved back (<see cref="FfmePictureStart"/>), and the frame asked for then
 /// comes from the cache it fills.</para>
+///
+/// <para>T-311: where FFME's seek to the start lands past the first keyframe, H.264 drops what it cannot decode and HEVC
+/// shows it. So for a decoder that needs a keyframe to start from, no seek or step near the start is left to that seek.</para>
 ///
 /// <para>The caller sends one seek or step through this class at a time: the index is switched on around that one seek.</para>
 /// </summary>
@@ -98,7 +102,8 @@ public sealed class PreviewHeadSeek
     /// second keyframe is, to be called once, with null where it cannot be said; a seek past the start waits a little for it.
     /// Returns null for a file that gives no start, which is left to FFME.
     /// </summary>
-    public Action<TimeSpan?>? Open(TimeSpan firstPicture, double fps, Action<bool> readFromStart)
+    /// <param name="needsKeyframe">T-311: the decoder shows a broken picture when it starts anywhere else.</param>
+    public Action<TimeSpan?>? Open(TimeSpan firstPicture, double fps, Action<bool> readFromStart, bool needsKeyframe = false)
     {
         ArgumentNullException.ThrowIfNull(readFromStart);
         if (firstPicture == TimeSpan.MinValue)
@@ -107,7 +112,10 @@ public sealed class PreviewHeadSeek
             return null;
         }
 
-        var file = new OpenFile(firstPicture, TimeSpan.FromSeconds(1 / (fps > 0 ? fps : 30)), readFromStart);
+        var file = new OpenFile(firstPicture, TimeSpan.FromSeconds(1 / (fps > 0 ? fps : 30)), readFromStart)
+        {
+            NeedsKeyframe = needsKeyframe,
+        };
         _file = file;
         return file.SecondKeyframeIs;
     }
@@ -213,6 +221,12 @@ public sealed class PreviewHeadSeek
             return true;
         }
 
+        // T-311: a step FFME's cache does not hold is a seek, and this near the start it is the seek to the start.
+        if (file.NeedsKeyframe && before + (direction * file.Frame) - file.First < NearStart * file.Frame)
+        {
+            return await StepNearStartAsync(file, before + (direction * file.Frame), element).ConfigureAwait(true);
+        }
+
         bool sent;
         file.ReadFromStart(true);
         try
@@ -237,14 +251,33 @@ public sealed class PreviewHeadSeek
         return await SeekAsync(before + (direction * file.Frame), element).ConfigureAwait(true);
     }
 
+    // T-311: from the cache where it holds the frame, so that no other frame flashes by; else as a seek near the start.
+    private async Task<bool> StepNearStartAsync(OpenFile file, TimeSpan target, IHeadSeekElement element)
+    {
+        if (target < file.First + Inside)
+        {
+            target = file.First + Inside;
+        }
+
+        var sent = await FromCacheAsync(file, target, BackFrom(file), element).ConfigureAwait(true);
+        if (!sent || file != _file || (element.Landed - target).Duration() <= Tolerance)
+        {
+            return sent;
+        }
+
+        return await SeekAsync(target, element).ConfigureAwait(true);
+    }
+
+    // Just past where FFME's early seek for the first frame lands, which is before that frame's decode time too where
+    // that runs up to about 4 frames ahead of its presentation time.
+    private static TimeSpan BackFrom(OpenFile file) => (HalfCache * file.Frame) - (2 * Inside);
+
     // The rewind reaches the first frame; a frame after it comes from the cache once FFME has decoded that far.
     private async Task<bool> RewindToAsync(OpenFile file, TimeSpan target, IHeadSeekElement element)
     {
         var start = file.First + Inside;
 
-        // Just past where FFME's early seek for the first frame lands, which is before that frame's decode time too where
-        // that runs up to about 4 frames ahead of its presentation time.
-        var back = (HalfCache * file.Frame) - (2 * Inside);
+        var back = BackFrom(file);
         for (var attempt = 0; ; attempt++)
         {
             if (!await element.Rewind(start, back).ConfigureAwait(true))
@@ -263,7 +296,9 @@ public sealed class PreviewHeadSeek
                 return false;
             }
 
-            var sent = await element.Seek(target).ConfigureAwait(true);
+            var sent = file.NeedsKeyframe
+                ? await FromCacheAsync(file, target, back, element).ConfigureAwait(true)
+                : await element.Seek(target).ConfigureAwait(true);
             var past = element.Landed - target;
             var landed = past >= -Tolerance && past <= (element.IsPlaying ? PlayDrift : Tolerance);
             if (!sent || landed || file != _file)
@@ -279,6 +314,21 @@ public sealed class PreviewHeadSeek
         }
     }
 
+    // T-311: the frame should be in the cache the rewind filled. Where it is not yet, a plain seek would be FFME's seek to
+    // the start; with the start moved back it shows nothing new, or reads from the first byte, and it is asked again.
+    private static async Task<bool> FromCacheAsync(OpenFile file, TimeSpan target, TimeSpan back, IHeadSeekElement element)
+    {
+        file.ReadFromStart(true);
+        try
+        {
+            return await element.Rewind(target, back).ConfigureAwait(true);
+        }
+        finally
+        {
+            file.ReadFromStart(false);
+        }
+    }
+
     private sealed class OpenFile(TimeSpan first, TimeSpan frame, Action<bool> readFromStart)
     {
         public TimeSpan First { get; } = first;
@@ -286,6 +336,9 @@ public sealed class PreviewHeadSeek
         public TimeSpan Frame { get; } = frame;
 
         public Action<bool> ReadFromStart { get; } = readFromStart;
+
+        /// <summary>T-311: the decoder shows a broken picture when it starts anywhere but a keyframe.</summary>
+        public bool NeedsKeyframe { get; init; }
 
         /// <summary>Targets before this are read from the start of the file.</summary>
         public TimeSpan ReadUpTo { get; private set; } = first + Always;

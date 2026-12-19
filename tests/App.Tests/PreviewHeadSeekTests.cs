@@ -5,6 +5,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using FluentAssertions;
 using VideoSplitJoiner.App.Media;
+using VideoSplitJoiner.Core.Media;
 using Xunit;
 
 namespace VideoSplitJoiner.App.Tests;
@@ -88,6 +89,15 @@ public class PreviewHeadSeekTests
 
         public bool Throws { get; set; }
 
+        /// <summary>T-311: the decoder shows a broken picture where H.264 drops down to the second keyframe.</summary>
+        public bool Hevc { get; init; }
+
+        /// <summary>T-311: true once a broken picture has been on screen.</summary>
+        public bool ShowedBroken { get; private set; }
+
+        /// <summary>T-311: the seeks sent with the start moved back that were not rewinds, and whether the index was on.</summary>
+        public List<(TimeSpan Target, bool Indexed)> MovedSeeks { get; } = new();
+
         /// <summary>Run once, inside the next rewind, seek or wait: what the user does while it is running.</summary>
         public Action? Meanwhile { get; set; }
 
@@ -131,6 +141,15 @@ public class PreviewHeadSeekTests
 
         public Task<bool> Rewind(TimeSpan target, TimeSpan back)
         {
+            if (target > First + TimeSpan.FromMilliseconds(2))
+            {
+                // A seek with the start moved back, further in than the first frame.
+                MovedSeeks.Add((target, ReadsFromStart));
+                Go(target, movedBack: true);
+                Interrupt();
+                return Task.FromResult(true);
+            }
+
             Rewinds++;
             MovedBackBy = back;
             _from = 0;
@@ -151,25 +170,32 @@ public class PreviewHeadSeekTests
 
         private bool Cached(TimeSpan t) => t >= At(_from) && t <= At(Math.Min(_from + _filled, _length)) + Frames(0.01);
 
-        private void Go(TimeSpan target)
+        private void Go(TimeSpan target, bool movedBack = false)
         {
             if (!Cached(target))
             {
                 var frame = (int)Math.Floor((target - First).TotalSeconds * Fps + 0.001);
                 var early = target - Frames(4);
-                if (early <= First)
+                if (early <= First && movedBack)
                 {
-                    // Its own seek to the start, which the index has no part in: the second keyframe.
-                    _from = _keyframeEvery < _length ? _keyframeEvery : _from;
-                    _wrong = false;
+                    // FFME finds no frame at or before its early target: the cache is left as it was.
+                }
+                else if (early <= First)
+                {
+                    // Its own seek to the start, which the index has no part in: the second keyframe, or in HEVC broken
+                    // pictures from where it landed.
+                    _from = !Hevc && _keyframeEvery < _length ? _keyframeEvery : 0;
+                    _wrong = Hevc;
+                    _filled = Cache;
                 }
                 else
                 {
                     _from = Math.Max(0, Math.Min(frame, _length) - Cache + 2);
                     _wrong = !ReadsFromStart && early < SecondKeyframe;
+                    _filled = Cache;
                 }
 
-                _filled = Cache;
+                ShowedBroken |= _wrong;
             }
 
             var low = At(_from);
@@ -183,6 +209,117 @@ public class PreviewHeadSeekTests
             Meanwhile = null;
             meanwhile?.Invoke();
         }
+    }
+
+    // ---- A decoder that needs a keyframe to start from (T-311) -----------------------------
+
+    [Fact]
+    public async Task The_fake_hevc_element_shows_a_broken_picture_from_its_own_seek_to_the_start()
+    {
+        var element = new FakeFfme { Hevc = true };
+        await element.Seek(At(270));
+
+        await element.Seek(At(2));
+
+        element.Picture.Should().Be(-1);
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(3)]
+    [InlineData(4)]
+    public async Task In_hevc_a_first_frame_the_cache_lacks_is_waited_for_and_never_shown_broken(int frame)
+    {
+        var element = new FakeFfme { Hevc = true, FillsPerSettle = 1 };
+        var head = OpenedHevc(element);
+        await Seek(head, element, At(270));
+        element.Seeks.Clear();
+
+        await Seek(head, element, At(frame));
+
+        element.Picture.Should().Be(frame);
+        element.ShowedBroken.Should().BeFalse();
+        element.Seeks.Should().BeEmpty("a plain seek there would be FFME's seek to the start");
+        element.MovedSeeks.Should().NotBeEmpty();
+        element.MovedSeeks.Should().OnlyContain(s => s.Target == At(frame) && s.Indexed);
+        element.ReadsFromStart.Should().BeFalse("the index is for that one seek only");
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(8)]
+    public async Task In_hevc_frame_steps_back_reach_the_first_frame_with_no_broken_picture(int fillsPerSettle)
+    {
+        var element = new FakeFfme { Hevc = true, FillsPerSettle = fillsPerSettle };
+        var head = OpenedHevc(element);
+        await Seek(head, element, At(34));
+
+        for (var frame = 33; frame >= 0; frame--)
+        {
+            await Step(head, element, -1);
+            element.Picture.Should().Be(frame);
+        }
+
+        element.ShowedBroken.Should().BeFalse();
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(8)]
+    public async Task In_hevc_frame_steps_forward_from_the_start_show_each_frame(int fillsPerSettle)
+    {
+        var element = new FakeFfme { Hevc = true, FillsPerSettle = fillsPerSettle };
+        var head = OpenedHevc(element);
+        await Seek(head, element, At(270));
+        await Seek(head, element, At(0));
+
+        for (var frame = 1; frame <= 45; frame++)
+        {
+            await Step(head, element, 1);
+            element.Picture.Should().Be(frame);
+        }
+
+        element.ShowedBroken.Should().BeFalse();
+    }
+
+    [Theory]
+    [InlineData(3, -1)]
+    [InlineData(1, 1)]
+    public async Task In_hevc_a_first_frame_already_cached_is_stepped_to_with_no_rewind(int from, int direction)
+    {
+        var element = new FakeFfme { Hevc = true };
+        var head = OpenedHevc(element);
+        await Seek(head, element, At(270));
+        await Seek(head, element, At(from));
+        var rewinds = element.Rewinds;
+
+        await Step(head, element, direction);
+
+        element.Picture.Should().Be(from + direction);
+        element.Rewinds.Should().Be(rewinds, "a rewind shows the first frame on the way");
+    }
+
+    [Fact]
+    public async Task In_hevc_a_step_further_in_is_still_the_elements_own()
+    {
+        var element = new FakeFfme { Hevc = true };
+        var head = OpenedHevc(element);
+        await Seek(head, element, At(20));
+        element.Seeks.Clear();
+
+        await Step(head, element, -1);
+
+        element.Steps.Should().Be(1);
+        element.Seeks.Should().BeEmpty();
+        element.Picture.Should().Be(19);
+    }
+
+    private static PreviewHeadSeek OpenedHevc(FakeFfme element)
+    {
+        var head = new PreviewHeadSeek();
+        head.Open(First, Fps, element.ReadFromStart, needsKeyframe: true)!(element.SecondKeyframe);
+        return head;
     }
 
     // ---- The last frame (T-310) -------------------------------------------------------------
@@ -763,5 +900,58 @@ public class PreviewHeadSeekTests
         {
             Thread.CurrentThread.CurrentCulture = before;
         }
+    }
+
+    [Theory]
+    [InlineData("en-US")]
+    [InlineData("sv-SE")]
+    public void Keyframes_fill_the_index_while_it_is_off_and_are_sought_by_their_decoding_time(string culture)
+    {
+        static KeyframeSeekPoint Point(double shown, double decoded) =>
+            new(TimeSpan.FromSeconds(shown), TimeSpan.FromSeconds(decoded));
+
+        var before = Thread.CurrentThread.CurrentCulture;
+        Thread.CurrentThread.CurrentCulture = CultureInfo.GetCultureInfo(culture);
+        try
+        {
+            var index = new HeadSeekIndex(2);
+
+            // The first is decoded before the clock's zero: a minus sign goes through the text too.
+            index.UseKeyframes(new[] { Point(0.033333, -0.033333), Point(2, 1.866667), Point(4, 3.9) });
+
+            index.Index.Entries.Should().HaveCount(3);
+            index.Index.Entries.Should().OnlyContain(e => e.StreamIndex == 2);
+            index.Index.Entries[0].PresentationTime.Should().Be(-3000);
+
+            // What FFME asks: the last keyframe at or before its target, sought by the time the entry carries.
+            var found = index.Index.Find(TimeSpan.FromSeconds(3.9))!;
+            found.StartTime.Should().Be(TimeSpan.FromSeconds(2));
+            found.PresentationTime.Should().Be(168000);
+            found.DecodingTime.Should().Be(168000);
+            index.Index.Find(TimeSpan.FromSeconds(9))!.PresentationTime.Should().Be(351000);
+
+            index.ReadFromStart(true);
+            index.Index.Entries.Should().ContainSingle().Which.StartTime.Should().Be(TimeSpan.Zero);
+
+            index.ReadFromStart(false);
+            index.Index.Entries.Should().HaveCount(3);
+        }
+        finally
+        {
+            Thread.CurrentThread.CurrentCulture = before;
+        }
+    }
+
+    [Fact]
+    public void Keyframes_that_arrive_while_the_index_is_on_wait_for_it_to_be_switched_off()
+    {
+        var index = new HeadSeekIndex(0);
+        index.ReadFromStart(true);
+
+        index.UseKeyframes(new[] { new KeyframeSeekPoint(TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(1.9)) });
+        index.Index.Entries.Should().ContainSingle().Which.StartTime.Should().Be(TimeSpan.Zero);
+
+        index.ReadFromStart(false);
+        index.Index.Entries.Should().ContainSingle().Which.StartTime.Should().Be(TimeSpan.FromSeconds(2));
     }
 }

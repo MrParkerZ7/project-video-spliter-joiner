@@ -780,10 +780,16 @@ public sealed class FfmeMediaPlayer : IMediaPlayer, IReopenTarget
         if (e.Info is { } info && _headIndexes.TryGetValue(info, out var index)
             && info.Streams?.Values.FirstOrDefault(s => s.StreamIndex == index.Index.StreamIndex) is { } picture)
         {
-            var learn = _head.Open(picture.StartTime, picture.FPS, index.ReadFromStart);
+            // T-311: HEVC shows a broken picture from anywhere but a keyframe; H.264 and MPEG-2 were measured not to.
+            var needsKeyframe = string.Equals(picture.CodecName, "hevc", StringComparison.OrdinalIgnoreCase);
+            var learn = _head.Open(picture.StartTime, picture.FPS, index.ReadFromStart, needsKeyframe);
             if (learn is not null)
             {
                 _ = LearnSecondKeyframeAsync(_keyframes, _path, learn);
+                if (needsKeyframe)
+                {
+                    _ = LearnKeyframesAsync(index, _source);
+                }
             }
         }
 
@@ -807,6 +813,36 @@ public sealed class FfmeMediaPlayer : IMediaPlayer, IReopenTarget
         }
 
         learn(second);
+    }
+
+    // T-311: every keyframe, for the index. They come from the scan the screen runs anyway, which takes as long as the file
+    // is big: until it is done a seek past the first interval is FFME's own.
+    private async Task LearnKeyframesAsync(HeadSeekIndex index, int source)
+    {
+        try
+        {
+            if (_keyframes is null || _path is not { } path
+                || await _keyframes.GetKeyframeSeekPointsAsync(path).ConfigureAwait(true) is not { } points
+                || source != _source)
+            {
+                return;
+            }
+
+            // Between seeks: FFME reads the index on another thread while one runs.
+            await _order.Command(() =>
+            {
+                if (source == _source)
+                {
+                    index.UseKeyframes(points);
+                }
+
+                return Task.FromResult(true);
+            }).ConfigureAwait(true);
+        }
+        catch (Exception ex)
+        {
+            Debug.WriteLine($"[FFME] The keyframes could not be indexed: {ex.Message}");
+        }
     }
 
     /// <summary>
