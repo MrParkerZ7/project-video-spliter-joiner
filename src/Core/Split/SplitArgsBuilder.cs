@@ -1,4 +1,5 @@
 using VideoSplitJoiner.Core.Ffmpeg;
+using VideoSplitJoiner.Core.Media;
 
 namespace VideoSplitJoiner.Core.Split;
 
@@ -58,6 +59,8 @@ public static class SplitArgsBuilder
 
         var args = FfmpegArgs.ForFfmpeg()
             .Raw("-y")
+            // T-321: the muxer cuts on no packet without a presentation time, which a program stream leaves off most of them.
+            .WithPresentationTimes(inputPath)
             .Input(inputPath)
             .Raw("-map", "0")
             .Raw("-c", "copy")

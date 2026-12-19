@@ -1,0 +1,40 @@
+using System;
+using System.IO;
+using VideoSplitJoiner.Core.Ffmpeg;
+
+namespace VideoSplitJoiner.Core.Media;
+
+/// <summary>
+/// T-321 (SPEC-004 I52) — an MPEG program stream (<c>.mpg</c>, <c>.vob</c>) gives only some of its packets a presentation
+/// time: one for the first picture that starts in each pack. A keyframe packet with none was listed at its decoding time,
+/// which is earlier than the time the picture is shown (0.1 s with two B-frames at 30 fps), and ffmpeg's segment muxer
+/// cuts on no packet without one, so a split into all its parts failed. <c>-fflags +genpts</c> has the demuxer work the
+/// missing times out from the decoding times of the pictures that follow; a time the file does give is kept.
+/// </summary>
+internal static class ProgramStream
+{
+    // The pack header's start code: the first four bytes of a program stream.
+    private static readonly byte[] PackStart = { 0x00, 0x00, 0x01, 0xBA };
+
+    /// <summary>True when the file at <paramref name="path"/> starts with a pack header. False for any file that cannot be read.</summary>
+    public static bool Is(string path)
+    {
+        try
+        {
+            using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            Span<byte> head = stackalloc byte[4];
+            return file.ReadAtLeast(head, head.Length, throwOnEndOfStream: false) == head.Length && head.SequenceEqual(PackStart);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Before the <c>-i</c> of <paramref name="path"/>: every packet of a program stream is given a presentation time.
+    /// Every other file's arguments are left as they were.
+    /// </summary>
+    public static FfmpegArgs WithPresentationTimes(this FfmpegArgs args, string path) =>
+        Is(path) ? args.Raw("-fflags", "+genpts") : args;
+}

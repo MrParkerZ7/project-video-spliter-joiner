@@ -365,7 +365,7 @@ public sealed class MediaProbe : IMediaProbe, IVideoFrameProbe, ISeekLandingProb
     /// Fast path: demux-level keyframe scan via <c>-show_packets</c>. Keeps packets whose flags
     /// contain the <c>K</c> keyframe marker; timestamp = <c>pts_time</c> (falling back to
     /// <c>dts_time</c>). Returns sorted-distinct times. Packets arrive in DTS order, so sorting
-    /// is required.
+    /// is required. A program stream's packets are asked for with their missing times worked out (<see cref="ProgramStream"/>).
     /// </summary>
     private async Task<IReadOnlyList<TimeSpan>> ScanKeyframesFromPacketsAsync(string path, CancellationToken ct, string? seekPointsKey = null)
     {
@@ -440,7 +440,7 @@ public sealed class MediaProbe : IMediaProbe, IVideoFrameProbe, ISeekLandingProb
             }
         }
 
-        return args.Input(path);
+        return args.WithPresentationTimes(path).Input(path);
     }
 
     /// <summary>
@@ -700,6 +700,7 @@ public sealed class MediaProbe : IMediaProbe, IVideoFrameProbe, ISeekLandingProb
                 "-show_entries", "packet=pts_time,dts_time,flags,size,data:stream=is_avc,nal_length_size",
                 "-show_data",
                 "-print_format", "json")
+            .WithPresentationTimes(path)
             .Input(path);
 
         string json;
@@ -828,6 +829,7 @@ public sealed class MediaProbe : IMediaProbe, IVideoFrameProbe, ISeekLandingProb
                 "-read_intervals", interval,
                 "-show_entries", "packet=pts_time,dts_time,flags",
                 "-print_format", "json")
+            .WithPresentationTimes(path)
             .Input(path);
 
         string json;
@@ -962,6 +964,7 @@ public sealed class MediaProbe : IMediaProbe, IVideoFrameProbe, ISeekLandingProb
                 "-read_intervals", interval,
                 "-show_entries", "packet=pts_time,dts_time,flags",
                 "-print_format", "json")
+            .WithPresentationTimes(path)
             .Input(path);
 
         string json;
@@ -1053,6 +1056,7 @@ public sealed class MediaProbe : IMediaProbe, IVideoFrameProbe, ISeekLandingProb
                 "-read_intervals", interval,
                 "-show_entries", "packet=pts_time,dts_time",
                 "-print_format", "json")
+            .WithPresentationTimes(path)
             .Input(path);
 
         string json;

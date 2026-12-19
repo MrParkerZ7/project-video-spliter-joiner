@@ -37,6 +37,9 @@ goal; `0.1.0` is the first end-to-end, shippable cut.
   starting from 0:00 each time. A video with no intro-end still opens at the start.
 
 ### Fixed
+- **`.mpg` and `.vob`: Split into all parts works, and keyframes are listed where their picture is.** For many of these files
+  a split into all parts failed ("got fewer segments than planned"), and keyframes were listed 0.1 s before the picture they
+  belong to. One part exported on its own now ends like a part of an MP4 can: with a picture or so past its end.
 - **Cut profiles: a picture whose name holds `%41` is read from itself.** A picture named like `photo %41.png` was read as
   `photo A.png`: the profile could be given that other picture, or the picked one was stored without being shrunk.
 - **The preview of an HEVC `.ts` now shows the right picture after a seek or a frame step.** The time was right but the
