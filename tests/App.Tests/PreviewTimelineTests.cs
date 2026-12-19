@@ -518,4 +518,70 @@ public class PreviewTimelineTests
 
         timeline.LastFrameSeek.Should().BeNull();
     }
+
+    // ---- T-325: a step forward from the picture's last frame stays put ------------------------------
+
+    [Theory]
+    [InlineData(Mp4, 0, 2.0)]
+    [InlineData(Mkv, -0.023, 2.0)]
+    [InlineData(Mkv, 0, 1.999)]      // Matroska rounds a frame's time and length to the millisecond
+    [InlineData("mpegts", 1.443, 3.467)]
+    public void The_frame_that_ends_where_the_picture_does_is_the_last(string container, double containerStart, double frameEnd)
+    {
+        var start = container == "mpegts" ? 1.467 : 0;
+        var timeline = OpenStream(container, containerStart, 2, 2.023, Video(start, 2), Audio(start, 2));
+
+        timeline.IsLastFrame(S(frameEnd)).Should().BeTrue();
+    }
+
+    [Theory]
+    [InlineData(Mp4, 0, 1.9667)]        // the frame before the last
+    [InlineData(Mkv, -0.023, 1.966)]
+    [InlineData("mpegts", 1.443, 3.433)]
+    [InlineData(Mp4, 0, 2.5)]           // ends well past it: the figure is short, so the step is made
+    public void No_other_frame_is_the_last(string container, double containerStart, double frameEnd)
+    {
+        var start = container == "mpegts" ? 1.467 : 0;
+        var timeline = OpenStream(container, containerStart, 2, 2.023, Video(start, 2), Audio(start, 2));
+
+        timeline.IsLastFrame(S(frameEnd)).Should().BeFalse();
+    }
+
+    [Fact]
+    public void With_a_sound_tail_the_last_frame_is_at_the_picture_s_end()
+    {
+        var timeline = OpenStream(Mp4, 0, 2, 8, Video(0, 2), Audio(0, 8));
+
+        timeline.IsLastFrame(S(2)).Should().BeTrue();
+        timeline.IsLastFrame(S(8)).Should().BeFalse("the sound's end has no frame");
+    }
+
+    [Fact]
+    public void With_no_picture_or_no_file_no_frame_is_the_last()
+    {
+        var soundOnly = OpenStream(Mp4, 0, 200, 200, Video(0, 0.04, AttachedPicture), Audio(0, 200));
+        var closed = OpenStream(Mp4, 0, 2, 2, Video(0, 2));
+        closed.Reset();
+
+        soundOnly.IsLastFrame(S(200)).Should().BeFalse();
+        closed.IsLastFrame(S(2)).Should().BeFalse();
+    }
+
+    [Fact]
+    public void Only_a_file_that_gives_a_length_says_where_its_picture_ends()
+    {
+        var noLength = OpenStream(Mkv, 0, 0, 0, Video(0.023, double.NaN), Audio(0, double.NaN));
+
+        noLength.HasPictureEnd.Should().BeFalse();
+        OpenStream(Mp4, 0, 2, 2, Video(0, 2)).HasPictureEnd.Should().BeTrue();
+    }
+
+    [Theory]
+    [InlineData(1.9667, true)]      // where a step lands: the frame's start
+    [InlineData(1.983, true)]       // where a seek into it reports
+    [InlineData(1.966, true)]       // Matroska's millisecond before it
+    [InlineData(1.9333, false)]     // the frame before
+    [InlineData(2.0, false)]        // its end is the next frame's
+    public void A_position_is_inside_the_frame_drawn_for_it(double position, bool inside) =>
+        PreviewTimeline.IsFrameAt(S(position), S(1.9667), S(2.0)).Should().Be(inside);
 }

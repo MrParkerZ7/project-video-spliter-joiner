@@ -52,12 +52,18 @@ public sealed class PreviewTimeline
     // The dispositions FFME reads as a still picture (cover art), where it already takes the sound as its main stream.
     private const int StillPictureDispositions = 0x400 | 0x800 | 0x100000;
 
+    // T-325: how far a frame's end may be from the picture's and still be it: Matroska counts in whole milliseconds.
+    private static readonly TimeSpan SameEnd = TimeSpan.FromMilliseconds(2);
+
+    // T-325: a frame ends where the next one starts, give or take a millisecond.
+    private static readonly TimeSpan FrameEdge = TimeSpan.FromMilliseconds(1);
+
     private TimeSpan? _held;
 
     // T-310: one picture frame.
     private TimeSpan _frame;
 
-    // T-312: where the picture ends, for the second ask for its last frame. Null with no picture.
+    // T-312: where the picture ends, for the second ask for its last frame and T-325's step. Null with no picture.
     private TimeSpan? _endOfPicture;
 
     // T-302: what is taken off the element's timestamps (zero for every file but a transport or program stream).
@@ -188,6 +194,25 @@ public sealed class PreviewTimeline
         _held = null;
         return target + _start;
     }
+
+    /// <summary>T-325 — true where the file says where its picture ends; one with no length says nothing.</summary>
+    public bool HasPictureEnd => _endOfPicture > TimeSpan.Zero;
+
+    /// <summary>
+    /// T-325 — true where a frame that ends at <paramref name="frameEnd"/>, in the element's own timestamps, is the picture's
+    /// last. There is none to step on to: FFME's step from it seeks past the picture and lands on the frame before it. The
+    /// frame's own end is asked, since a frame rate is only an average on a variable one. A frame that ends well past the
+    /// picture's figure shows that figure is short, so it is not taken for the last.
+    /// </summary>
+    public bool IsLastFrame(TimeSpan frameEnd) =>
+        _endOfPicture is { } end && (frameEnd - _start - end).Duration() <= SameEnd;
+
+    /// <summary>
+    /// T-325 — true where <paramref name="position"/> is inside the frame that runs from <paramref name="start"/> to
+    /// <paramref name="end"/>; its end belongs to the next frame.
+    /// </summary>
+    public static bool IsFrameAt(TimeSpan position, TimeSpan start, TimeSpan end) =>
+        position >= start - FrameEdge && position < end - FrameEdge;
 
     /// <summary>Hand the position back to the element (play, stop, a frame step).</summary>
     public void Release() => _held = null;

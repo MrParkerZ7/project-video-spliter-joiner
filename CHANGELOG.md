@@ -37,6 +37,8 @@ goal; `0.1.0` is the first end-to-end, shippable cut.
   starting from 0:00 each time. A video with no intro-end still opens at the start.
 
 ### Fixed
+- **A frame step forward on the last frame stays on it.** It showed the frame before, on MP4, MKV and `.ts`. Each press of
+  a held step key now counts too: some could be lost.
 - **A seek to the end of a `.ts` shows its last frame.** When the sound did not run past the picture, H.264 and HEVC
   `.ts` files stopped one frame short: on the end, past it and with jump to end.
 - **`.mpg` and `.vob`: Split into all parts works, and keyframes are listed where their picture is.** For many of these files

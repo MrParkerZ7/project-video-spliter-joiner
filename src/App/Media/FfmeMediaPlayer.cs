@@ -58,6 +58,9 @@ public sealed class FfmeMediaPlayer : IMediaPlayer, IReopenTarget
     // Every command the user gives takes it back.
     private TimeSpan? _shown;
 
+    // T-325: the frame on screen, in the element's own timestamps. Written on FFME's rendering thread.
+    private volatile ShownFrame? _frameShown;
+
     // T-322: counts stops. A stop releases the timeline, which the seek back of a picture being made anew must not take again.
     private int _stopTurn;
 
@@ -144,6 +147,7 @@ public sealed class FfmeMediaPlayer : IMediaPlayer, IReopenTarget
         _element.MediaEnded += OnMediaEnded;
         _element.MediaFailed += OnMediaFailed;
         _element.PositionChanged += OnPositionChanged;
+        _element.RenderingVideo += OnRenderingVideo;
     }
 
     private void Detach()
@@ -161,6 +165,7 @@ public sealed class FfmeMediaPlayer : IMediaPlayer, IReopenTarget
             _element.MediaEnded -= OnMediaEnded;
             _element.MediaFailed -= OnMediaFailed;
             _element.PositionChanged -= OnPositionChanged;
+            _element.RenderingVideo -= OnRenderingVideo;
         }
     }
 
@@ -459,6 +464,7 @@ public sealed class FfmeMediaPlayer : IMediaPlayer, IReopenTarget
     private void ForgetSource()
     {
         _shown = null;
+        _frameShown = null;
         _timeline.Reset();
         _head.Reset();
         _order.Forget();
@@ -653,12 +659,44 @@ public sealed class FfmeMediaPlayer : IMediaPlayer, IReopenTarget
         // (T-300: sent with it, the step was refused and the press only paused). Surface the position change after it.
         var source = _source;
         // T-305: on a transport or program stream a step back may become a seek sent twice: it runs alone.
-        Func<Task<bool>> step = () => source == _source
-            ? _head.StepAsync(direction, new HeadElement(this, source))
-            : Task.FromResult(false);
+        // T-325: forward from the picture's last frame stays put. A step forward runs alone on every file, so that it sees
+        // where the one before it landed.
+        Func<Task<bool>> step = async () =>
+        {
+            if (source == _source && direction > 0 && await IsOnLastFrameAsync(source).ConfigureAwait(true))
+            {
+                return true;
+            }
+
+            return source == _source && await _head.StepAsync(direction, new HeadElement(this, source)).ConfigureAwait(true);
+        };
         Run(
-            () => (_head.Applies ? _order.Command(step) : _order.Seek(step)).ConfigureAwait(true),
+            () => (direction > 0 || _head.Applies ? _order.Command(step) : _order.Seek(step)).ConfigureAwait(true),
             () => PositionChanged?.Invoke(this, EventArgs.Empty));
+    }
+
+    // T-325: a step is done before its frame is drawn, so a held key would ask about the frame before it: the frame at the
+    // position is waited for, a fifth of a second at most.
+    private async Task<bool> IsOnLastFrameAsync(int source)
+    {
+        // With no figure for the picture's end no frame can be called the last, and such a file's position does not move.
+        if (!_timeline.HasPictureEnd)
+        {
+            return false;
+        }
+
+        for (var wait = 0; wait < 20 && source == _source && _element is { } element; wait++)
+        {
+            if (_frameShown is { } frame
+                && PreviewTimeline.IsFrameAt(element.ActualPosition ?? TimeSpan.Zero, frame.Start, frame.End))
+            {
+                break;
+            }
+
+            await Task.Delay(10).ConfigureAwait(true);
+        }
+
+        return source == _source && _frameShown is { } shown && _timeline.IsLastFrame(shown.End);
     }
 
     /// <summary>
@@ -695,6 +733,11 @@ public sealed class FfmeMediaPlayer : IMediaPlayer, IReopenTarget
         _isPlaying = false;
         Failed?.Invoke(this, string.IsNullOrWhiteSpace(reason) ? "The video could not be played." : reason);
     }
+
+    private void OnRenderingVideo(object? sender, RenderingVideoEventArgs e) =>
+        _frameShown = new ShownFrame(e.StartTime, e.StartTime + e.Duration);
+
+    private sealed record ShownFrame(TimeSpan Start, TimeSpan End);
 
     private void OnPositionChanged(object? sender, PositionChangedEventArgs e) =>
         PositionChanged?.Invoke(this, EventArgs.Empty);
