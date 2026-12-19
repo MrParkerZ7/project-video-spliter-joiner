@@ -576,7 +576,9 @@ public sealed class FfmeMediaPlayer : IMediaPlayer, IReopenTarget
         {
             Func<Task<bool>> seek = () => source != _source ? Task.FromResult(false)
                 : lastFrame is { } inside
-                    ? _head.SeekToEndAsync(_latestTarget, inside, new HeadElement(this, source), () => turn != _seekTurn)
+                    ? _head.SeekToEndAsync(
+                        _latestTarget, inside, new HeadElement(this, source), () => turn != _seekTurn,
+                        PastShownFrame(source, _latestTarget))
                     : _head.SeekAsync(_latestTarget, new HeadElement(this, source));
 
             // A newer seek may be one that does not run alone: then the landing is its to report.
@@ -675,8 +677,6 @@ public sealed class FfmeMediaPlayer : IMediaPlayer, IReopenTarget
             () => PositionChanged?.Invoke(this, EventArgs.Empty));
     }
 
-    // T-325: a step is done before its frame is drawn, so a held key would ask about the frame before it: the frame at the
-    // position is waited for, a fifth of a second at most.
     private async Task<bool> IsOnLastFrameAsync(int source)
     {
         // With no figure for the picture's end no frame can be called the last, and such a file's position does not move.
@@ -685,6 +685,19 @@ public sealed class FfmeMediaPlayer : IMediaPlayer, IReopenTarget
             return false;
         }
 
+        return await ShownFrameAsync(source).ConfigureAwait(true) is { } shown && _timeline.IsLastFrame(shown.End);
+    }
+
+    // T-326: where a seek to the end goes from the frame it drew, on a variable frame rate that left it short.
+    private Func<Task<TimeSpan?>> PastShownFrame(int source, TimeSpan target) => async () =>
+        await ShownFrameAsync(source).ConfigureAwait(true) is { } shown
+            ? _timeline.SeekPastFrame(target, shown.Start, shown.End)
+            : null;
+
+    // T-325: a seek or a step is done before its frame is drawn: the frame at the position is waited for, a fifth of a second
+    // at most, and the one drawn last is then taken. Null once the file is another.
+    private async Task<ShownFrame?> ShownFrameAsync(int source)
+    {
         for (var wait = 0; wait < 20 && source == _source && _element is { } element; wait++)
         {
             if (_frameShown is { } frame
@@ -696,7 +709,7 @@ public sealed class FfmeMediaPlayer : IMediaPlayer, IReopenTarget
             await Task.Delay(10).ConfigureAwait(true);
         }
 
-        return source == _source && _frameShown is { } shown && _timeline.IsLastFrame(shown.End);
+        return source == _source ? _frameShown : null;
     }
 
     /// <summary>
@@ -941,7 +954,7 @@ public sealed class FfmeMediaPlayer : IMediaPlayer, IReopenTarget
 
             var target = _timeline.Seek(at);
             await (_timeline.LastFrameSeek is { } inside
-                    ? _head.SeekToEndAsync(target, inside, element, Superseded)
+                    ? _head.SeekToEndAsync(target, inside, element, Superseded, PastShownFrame(source, target))
                     : _head.SeekAsync(target, element))
                 .ConfigureAwait(true);
         }

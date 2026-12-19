@@ -558,6 +558,68 @@ public class PreviewHeadSeekTests
         element.Seeks.Should().HaveCount(sends);
     }
 
+    // ---- T-326: the frame drawn inside is not the last ----------------------------------------
+
+    [Fact]
+    public async Task A_place_named_from_the_drawn_frame_is_sought_once_after_the_asking()
+    {
+        var element = new FakeFfme();
+        var head = new PreviewHeadSeek();
+        var asked = 0;
+
+        var sent = await head.SeekToEndAsync(At(300), At(299) + Frames(0.5), element, pastShown: () =>
+        {
+            asked++;
+            element.Seeks.Should().HaveCount(2, "the frame on screen is the one drawn inside");
+            return Task.FromResult<TimeSpan?>(At(299) + Frames(0.75));
+        });
+
+        sent.Should().BeTrue();
+        asked.Should().Be(1);
+        element.Seeks.Should().Equal(At(300), At(299) + Frames(0.5), At(299) + Frames(0.75));
+    }
+
+    [Fact]
+    public async Task Where_no_place_is_named_nothing_more_is_sought()
+    {
+        var element = new FakeFfme();
+        var head = new PreviewHeadSeek();
+
+        await head.SeekToEndAsync(At(300), At(299) + Frames(0.5), element, pastShown: () => Task.FromResult<TimeSpan?>(null));
+
+        element.Seeks.Should().Equal(At(300), At(299) + Frames(0.5));
+    }
+
+    [Theory]
+    [InlineData(true, false)]    // playing
+    [InlineData(false, true)]    // the seek was refused
+    public async Task The_drawn_frame_is_not_asked_about(bool playing, bool refused)
+    {
+        var element = new FakeFfme { IsPlaying = playing, Refuses = refused };
+        var head = new PreviewHeadSeek();
+
+        await head.SeekToEndAsync(At(300), At(299) + Frames(0.5), element, pastShown: () =>
+            throw new InvalidOperationException("not to be asked"));
+
+        element.Seeks.Should().Equal(At(300));
+    }
+
+    [Fact]
+    public async Task A_newer_seek_made_while_the_frame_is_waited_for_takes_the_place()
+    {
+        var element = new FakeFfme();
+        var head = new PreviewHeadSeek();
+        var newer = false;
+
+        await head.SeekToEndAsync(At(300), At(299) + Frames(0.5), element, () => newer, () =>
+        {
+            newer = true;
+            return Task.FromResult<TimeSpan?>(At(299) + Frames(0.75));
+        });
+
+        element.Seeks.Should().Equal(At(300), At(299) + Frames(0.5));
+    }
+
     private static PreviewHeadSeek Opened(FakeFfme element, bool secondKnown = true)
     {
         var head = new PreviewHeadSeek();

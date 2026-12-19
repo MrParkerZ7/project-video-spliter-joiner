@@ -519,6 +519,102 @@ public class PreviewTimelineTests
         timeline.LastFrameSeek.Should().BeNull();
     }
 
+    // ---- T-326: a last frame shorter than half the average one (a variable frame rate) ---------------
+
+    // 30 frames at 10 fps, then 30 at 30 fps: 4 s, 14.5 fps on average, so half an average frame is longer than the last one.
+    private static PreviewTimeline OpenVariable(string container = Mp4, double start = 0, double length = 4, double fps = 450.0 / 31)
+    {
+        var timeline = new PreviewTimeline();
+        var video = new PreviewStream("video", S(start), S(length), 0, fps, null);
+        timeline.Open(S(length), S(start), S(length), new[] { video }, writer: null, container: container);
+        return timeline;
+    }
+
+    private static void ShouldBeAt(TimeSpan? time, double seconds) =>
+        time.Should().NotBeNull().And.Subject.As<TimeSpan?>()!.Value
+            .Should().BeCloseTo(S(seconds), TimeSpan.FromMilliseconds(0.1));
+
+    [Theory]
+    [InlineData(4.0)]      // the end
+    [InlineData(9.0)]      // past it: the timeline's own clamp comes first, so the element is not sent further
+    public void A_frame_short_of_the_end_on_a_variable_rate_names_a_time_past_it(double target)
+    {
+        var timeline = OpenVariable();
+        var sent = timeline.Seek(timeline.Clamp(S(target)));
+        ShouldBeAt(timeline.LastFrameSeek, 4 - (31.0 / 900));      // in frame 58 of 0-59
+
+        var further = timeline.SeekPastFrame(sent, S(118.0 / 30), S(119.0 / 30));
+
+        ShouldBeAt(further, 4 - (0.5 / 30));                       // in frame 59
+    }
+
+    [Fact]
+    public void A_time_asked_inside_the_drawn_frame_names_nothing()
+    {
+        var timeline = OpenVariable();
+
+        timeline.SeekPastFrame(S(3.95), S(118.0 / 30), S(119.0 / 30)).Should().BeNull("frame 58 is the one asked for");
+    }
+
+    [Theory]
+    [InlineData(3.99, 3.983333)]    // further in than the middle of what is left: the middle is near enough
+    [InlineData(3.97, 3.97)]        // between the drawn frame and that: the time asked itself
+    [InlineData(119.0 / 30, 3.967667)]   // where the drawn frame ends is the next one's: just inside it
+    public void A_time_asked_past_the_drawn_frame_is_not_overshot(double target, double further)
+    {
+        var timeline = OpenVariable();
+
+        ShouldBeAt(timeline.SeekPastFrame(S(target), S(118.0 / 30), S(119.0 / 30)), further);
+    }
+
+    [Fact]
+    public void The_drawn_last_frame_names_nothing()
+    {
+        var timeline = OpenVariable();
+
+        timeline.SeekPastFrame(S(4), S(119.0 / 30), S(4)).Should().BeNull("nothing follows it");
+    }
+
+    [Fact]
+    public void One_short_last_frame_after_long_ones_is_named_too()
+    {
+        // 31 frames at 10 fps and one of 20 ms: half an average frame before the end is in frame 30.
+        var timeline = OpenVariable(length: 3.12, fps: 32 / 3.12);
+
+        ShouldBeAt(timeline.SeekPastFrame(S(3.12), S(3.0), S(3.1)), 3.11);
+    }
+
+    [Fact]
+    public void A_frame_of_the_average_length_names_nothing_where_the_figure_runs_past_it()
+    {
+        // A constant 30 fps file whose picture figure is 10 ms long: a seek past its last frame would land short.
+        var timeline = OpenVariable(Mkv, length: 2.01, fps: 30);
+
+        timeline.SeekPastFrame(S(2.01), S(1.967), S(2.0)).Should().BeNull();
+    }
+
+    [Fact]
+    public void A_frame_far_from_the_end_names_nothing()
+    {
+        var timeline = OpenVariable();
+
+        timeline.SeekPastFrame(S(4), S(0.5), S(0.6)).Should().BeNull("it is not what the seek to the end drew");
+    }
+
+    [Fact]
+    public void A_late_starting_stream_is_asked_on_its_own_timestamps()
+    {
+        var timeline = OpenVariable("mpegts", start: 1.467);
+
+        ShouldBeAt(timeline.SeekPastFrame(S(5.467), S(1.467 + (118.0 / 30)), S(1.467 + (119.0 / 30))), 5.467 - (0.5 / 30));
+    }
+
+    [Fact]
+    public void With_no_picture_nothing_is_named_past_a_frame()
+    {
+        new PreviewTimeline().SeekPastFrame(S(4), S(3.9), S(3.95)).Should().BeNull();
+    }
+
     // ---- T-325: a step forward from the picture's last frame stays put ------------------------------
 
     [Theory]

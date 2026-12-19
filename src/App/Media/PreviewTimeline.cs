@@ -195,6 +195,37 @@ public sealed class PreviewTimeline
         return target + _start;
     }
 
+    /// <summary>
+    /// T-326 — where to ask once more after <see cref="LastFrameSeek"/>, or null. That place is half an average frame inside the
+    /// picture's end, which on a variable frame rate can be in a frame before the last. The frame drawn there, from
+    /// <paramref name="frameStart"/> to <paramref name="frameEnd"/>, says so: the picture runs on past it, the time asked
+    /// (<paramref name="target"/>) is past it too, and its length is not the average one. A frame of the average length is left
+    /// alone: there the picture's figure may run past the last frame, and a seek past that lands short. Every time is the
+    /// element's own.
+    /// </summary>
+    public TimeSpan? SeekPastFrame(TimeSpan target, TimeSpan frameStart, TimeSpan frameEnd)
+    {
+        if (_endOfPicture is not { } counted)
+        {
+            return null;
+        }
+
+        var end = counted + _start;
+        var length = frameEnd - frameStart;
+        var left = end - frameEnd;
+
+        // More than a frame left is not the frame that was asked for.
+        if (left <= SameEnd || left > _frame || (length - _frame).Duration() <= SameEnd || target < frameEnd - FrameEdge)
+        {
+            return null;
+        }
+
+        // Inside what is left, near the picture's end: half of the drawn frame's length, or of what is left where that is less.
+        var near = end - ((length < left ? length : left) / 2);
+        var asked = target < near ? target : near;
+        return asked > frameEnd + FrameEdge ? asked : frameEnd + FrameEdge;
+    }
+
     /// <summary>T-325 — true where the file says where its picture ends; one with no length says nothing.</summary>
     public bool HasPictureEnd => _endOfPicture > TimeSpan.Zero;
 

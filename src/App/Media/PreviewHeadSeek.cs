@@ -185,9 +185,15 @@ public sealed class PreviewHeadSeek
     /// short wait it is cached, and asked for until the position says it is shown. Playing, FFME runs on to it by itself.
     /// T-312: an MP4 or MKV, which no file is opened here for, is asked the same way, and the asking ends once
     /// <paramref name="isSuperseded"/> says a newer seek has been asked for.
+    /// T-326: on a variable frame rate <paramref name="inside"/> can be in a frame before the last, so
+    /// <paramref name="pastShown"/> is then asked once, from the frame on screen, where to go instead, null for nowhere.
     /// </summary>
     public async Task<bool> SeekToEndAsync(
-        TimeSpan target, TimeSpan inside, IHeadSeekElement element, Func<bool>? isSuperseded = null)
+        TimeSpan target,
+        TimeSpan inside,
+        IHeadSeekElement element,
+        Func<bool>? isSuperseded = null,
+        Func<Task<TimeSpan?>>? pastShown = null)
     {
         ArgumentNullException.ThrowIfNull(element);
 
@@ -206,6 +212,12 @@ public sealed class PreviewHeadSeek
             {
                 break;
             }
+        }
+
+        if (pastShown is not null && sent && !IsOver()
+            && await pastShown().ConfigureAwait(true) is { } further && !IsOver())
+        {
+            sent = await SeekAsync(further, element).ConfigureAwait(true);
         }
 
         return sent;
