@@ -439,7 +439,10 @@ public partial class BulkCutView : UserControl
         }
     }
 
-    /// <summary>The bar is two rows tall and WPF scrolls nothing during a drag, so a drag at an edge scrolls it.</summary>
+    /// <summary>
+    /// The bar is two rows tall and WPF scrolls nothing during a drag, so a drag at an edge scrolls it. The edges are those
+    /// of the part on screen: where the card's header cuts the bar off (T-318), the header moves first.
+    /// </summary>
     private void ScrollProfileBar(double pointerY)
     {
         if (ScrollViewerOf(ProfileBar) is not { } viewer)
@@ -447,11 +450,26 @@ public partial class BulkCutView : UserControl
             return;
         }
 
-        var delta = ProfileDragMath.AutoScrollDelta(pointerY, viewer.ViewportHeight, viewer.VerticalOffset, viewer.ScrollableHeight);
+        var barTop = ProfileBar.TranslatePoint(new Point(), HeaderScroller).Y;
+        var (top, height) = ProfileDragMath.VisibleSpan(barTop, ProfileBar.ActualHeight, HeaderScroller.ViewportHeight);
+        var reveal = ProfileDragMath.RevealDelta(pointerY, top, height, ProfileBar.ActualHeight);
+        var delta = reveal != 0
+            ? 0
+            : ProfileDragMath.AutoScrollDelta(pointerY - top, height, viewer.VerticalOffset, viewer.ScrollableHeight);
         var now = DragClock();
-        if (delta != 0 && ProfileDragMath.ScrollStepDue(now, _scrolledAt))
+        if ((reveal == 0 && delta == 0) || !ProfileDragMath.ScrollStepDue(now, _scrolledAt))
         {
-            _scrolledAt = now;
+            return;
+        }
+
+        _scrolledAt = now;
+        if (reveal != 0)
+        {
+            HeaderScroller.ScrollToVerticalOffset(HeaderScroller.VerticalOffset + reveal);
+            HeaderScroller.UpdateLayout();
+        }
+        else
+        {
             viewer.ScrollToVerticalOffset(viewer.VerticalOffset + delta);
             viewer.UpdateLayout(); // the chips are measured right after
         }

@@ -140,6 +140,55 @@ public sealed class ProfileDragOleTests : IDisposable
         }));
     }
 
+    /// <summary>
+    /// T-316 (D6) under T-318's scrolling header: a short window shows only the top of the bar, so the edges that scroll are
+    /// the visible ones, and the header moves until the bar's hidden part is in sight.
+    /// </summary>
+    [Trait("serves-spec", "SPEC-011")]
+    [Fact]
+    public void WhereTheHeaderCutsTheBarOff_ADragStillReachesTheLastAndTheFirstChip()
+    {
+        var names = Enumerable.Range(1, 40).Select(i => $"P{i:00} season opener").ToArray();
+        var shortest = new Size(942, 498); // the view inside a 960 x 620 window
+        StaViewHarness.OnSta(() => InWindow(names, shortest, (view, vm) =>
+        {
+            var bar = ProfileBarRig.BarOf(view);
+            var header = StaViewHarness.Find<ScrollViewer>(view, "HeaderScroller")!;
+            var viewer = StaViewHarness.Descendants<ScrollViewer>(bar).First();
+            Rect InHeader(FrameworkElement e) => e.TransformToAncestor(header).TransformBounds(new Rect(e.RenderSize));
+            InHeader(bar).Bottom.Should().BeGreaterThan(header.ViewportHeight + 12, "precondition: the bar's bottom is cut off");
+            var x = InHeader(bar).Left + 20;
+            long now = 1000;
+            view.DragClock = () => now;
+            var drag = new OleDrag(view, new DataObject(typeof(CutProfile), vm.Profiles[0]), allowed: Move);
+
+            void Hold(double y)
+            {
+                for (var i = 0; i < 80; i++)
+                {
+                    now += 50;
+                    drag.Over(header, new Point(x, y));
+                    view.UpdateLayout();
+                }
+            }
+
+            Hold(header.ViewportHeight - 4);
+
+            viewer.VerticalOffset.Should().Be(viewer.ScrollableHeight, "the bar is at its end");
+            var last = InHeader(Chip(bar, 39));
+            last.Bottom.Should().BeLessThanOrEqualTo(header.ViewportHeight + 0.5, "and its last chip is in sight");
+
+            header.ScrollToVerticalOffset(header.ScrollableHeight);
+            view.UpdateLayout();
+            InHeader(bar).Top.Should().BeLessThan(-12, "precondition: now the bar's top is cut off");
+
+            Hold(4);
+
+            viewer.VerticalOffset.Should().Be(0, "the bar is at its start");
+            InHeader(Chip(bar, 0)).Top.Should().BeGreaterThanOrEqualTo(-0.5, "and its first chip is in sight");
+        }));
+    }
+
     /// <summary>At the end of a wrapped row the mark is on that row's last chip, not before the next row's first.</summary>
     [Trait("serves-spec", "SPEC-011")]
     [Fact]
@@ -201,13 +250,16 @@ public sealed class ProfileDragOleTests : IDisposable
         => InWindow(new[] { "Alpha", "Beta season", "Gamma the third one", "Delta" }, body);
 
     private static void InWindow(string[] names, Action<BulkCutView, BulkCutViewModel> body)
+        => InWindow(names, new Size(1280, 800), body);
+
+    private static void InWindow(string[] names, Size size, Action<BulkCutView, BulkCutViewModel> body)
     {
         var (view, vm, _) = ProfileBarRig.BuildViewWithProfiles(names);
         var window = new Window
         {
             Content = view,
-            Width = 1280,
-            Height = 800,
+            Width = size.Width,
+            Height = size.Height,
             Left = -3000,
             Top = -3000,
             WindowStyle = WindowStyle.None,

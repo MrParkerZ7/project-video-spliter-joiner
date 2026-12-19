@@ -93,6 +93,33 @@ internal static class ProfileDragMath
     }
 
     /// <summary>
+    /// The part of the bar the card's header shows, in the bar's own coordinates: a short window scrolls the header (T-318)
+    /// and cuts the bar off. <paramref name="barTop"/> is the bar's top in the header's viewport.
+    /// </summary>
+    public static (double Top, double Height) VisibleSpan(double barTop, double barHeight, double headerViewport)
+    {
+        var top = Math.Max(0, -barTop);
+        return (top, Math.Max(0, Math.Min(barHeight, headerViewport - barTop) - top));
+    }
+
+    /// <summary>
+    /// How far a drag-over at <paramref name="pointerY"/> (in the bar) scrolls the HEADER, to bring in the part of the bar
+    /// that edge hides; 0 when the pointer is in no edge band or nothing is hidden there, and the bar's own list scrolls
+    /// instead. The top band answers first, as for the list.
+    /// </summary>
+    public static double RevealDelta(double pointerY, double visibleTop, double visibleHeight, double barHeight)
+    {
+        if (pointerY - visibleTop < ScrollBand)
+        {
+            return -Math.Min(ScrollStep, visibleTop);
+        }
+
+        return pointerY - visibleTop > visibleHeight - ScrollBand
+            ? Math.Max(0, Math.Min(ScrollStep, barHeight - visibleTop - visibleHeight))
+            : 0;
+    }
+
+    /// <summary>
     /// How far a drag-over at <paramref name="pointerY"/> scrolls the bar: up in the top band, down in the bottom one, never
     /// past an end. Where the two bands overlap the top one answers.
     /// </summary>

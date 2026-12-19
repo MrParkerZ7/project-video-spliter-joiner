@@ -116,6 +116,29 @@ public sealed class ProfileDragMathTests
         double viewport, double scrollable, double offset, double pointerY, double delta)
         => ProfileDragMath.AutoScrollDelta(pointerY, viewport, offset, scrollable).Should().Be(delta);
 
+    /// <summary>The bar is 100 px tall; the header's viewport shows what its own scrolling leaves of it.</summary>
+    [Trait("serves-spec", "SPEC-011")]
+    [Theory]
+    [InlineData(20, 300, 0, 100)]   // all of it on screen
+    [InlineData(70, 132, 0, 62)]    // the bottom is cut off
+    [InlineData(-18, 132, 18, 82)]  // the top is cut off
+    [InlineData(-10, 60, 10, 60)]   // both
+    [InlineData(140, 132, 0, 0)]    // none of it
+    public void VisibleSpan_IsThePartOfTheBarTheHeaderShows(double barTop, double headerViewport, double top, double height)
+        => ProfileDragMath.VisibleSpan(barTop, 100, headerViewport).Should().Be((top, height));
+
+    [Trait("serves-spec", "SPEC-011")]
+    [Theory]
+    [InlineData(0, 100, 95, 0)]     // nothing hidden: the list scrolls, not the header
+    [InlineData(0, 62, 55, 12)]     // the bottom band of the visible part, 38 px hidden below
+    [InlineData(0, 62, 30, 0)]      // the middle
+    [InlineData(0, 95, 90, 5)]      // less than a step hidden
+    [InlineData(18, 82, 20, -12)]   // the top band, 18 px hidden above
+    [InlineData(5, 95, 8, -5)]      // less than a step hidden above
+    [InlineData(0, 62, 3, 0)]       // the top band with nothing hidden above
+    public void RevealDelta_ScrollsTheHeaderToTheHiddenPart(double visibleTop, double visibleHeight, double pointerY, double delta)
+        => ProfileDragMath.RevealDelta(pointerY, visibleTop, visibleHeight, 100).Should().Be(delta);
+
     [Trait("serves-spec", "SPEC-011")]
     [Theory]
     [InlineData(3, 3, 2, true, false)]
