@@ -10,7 +10,7 @@ namespace VideoSplitJoiner.App.Io;
 /// <summary>
 /// Whether Windows would destroy a file instead of keeping it, as far as can be told without asking the shell
 /// (T-292): a file on the network, the bin turned off for the drive or by policy, or the file larger than the
-/// whole bin. Reads only.
+/// whole bin, or no room left beside what this app already sent there (T-297). Reads only.
 ///
 /// <para>The shell does not say so beforehand. Asked about a file bigger than the bin it answers that it will
 /// recycle it, and then deletes it for good, so the size has to be weighed here.</para>
@@ -21,6 +21,7 @@ internal static class RecycleBinLimits
     public const string TurnedOff = "the drive's Recycle Bin is turned off";
     public const string TooBig = "larger than the drive's Recycle Bin";
     public const string Unreadable = "the drive's Recycle Bin settings cannot be read";
+    public const string NoRoom = "no room in the drive's Recycle Bin beside the originals already sent there";
 
     private const string VolumeSettings = @"Software\Microsoft\Windows\CurrentVersion\Explorer\BitBucket\Volume\";
     private const string Policies = @"Software\Microsoft\Windows\CurrentVersion\Policies\Explorer";
@@ -31,7 +32,10 @@ internal static class RecycleBinLimits
     /// <summary>The reason the file at <paramref name="path"/> would not be kept, or null when the settings allow it.</summary>
     public static string? WhyNot(string path) => WhyNot(path, FromRegistry);
 
-    internal static string? WhyNot(string path, ReadSetting read, Func<string, string?>? volumeIdOf = null)
+    /// <param name="heldIn">The bytes of that volume's bin that must not be pushed out (<see cref="RecycleBinRoom"/>);
+    /// null when nothing is to be kept for lack of room.</param>
+    internal static string? WhyNot(
+        string path, ReadSetting read, Func<string, string?>? volumeIdOf = null, Func<string, long>? heldIn = null)
     {
         try
         {
@@ -61,7 +65,8 @@ internal static class RecycleBinLimits
 
             var key = VolumeSettings + volume;
             var turnedOff = IsOn(read(RegistryHive.CurrentUser, key, "NukeOnDelete"));
-            return Judge(new FileInfo(fullPath).Length, turnedOff, CapacityOf(mount, key, read));
+            return Judge(
+                new FileInfo(fullPath).Length, turnedOff, CapacityOf(mount, key, read), heldIn?.Invoke(volume) ?? 0);
         }
         catch (Exception)
         {
@@ -69,8 +74,11 @@ internal static class RecycleBinLimits
         }
     }
 
-    internal static string? Judge(long fileBytes, bool turnedOff, long capacityBytes)
-        => turnedOff ? TurnedOff : fileBytes >= capacityBytes ? TooBig : null;
+    internal static string? Judge(long fileBytes, bool turnedOff, long capacityBytes, long heldBytes = 0)
+        => turnedOff ? TurnedOff
+            : fileBytes >= capacityBytes ? TooBig
+            : heldBytes > 0 && heldBytes >= capacityBytes - fileBytes ? NoRoom
+            : null;
 
     /// <summary>What Windows gives a drive nobody has set: a tenth of the first 40 GB and a twentieth of the rest.</summary>
     internal static long DefaultCapacity(long volumeBytes)
@@ -124,12 +132,16 @@ internal static class RecycleBinLimits
 
     private static bool IsOn(int? setting) => setting is { } value && value != 0;
 
-    private static int? FromRegistry(RegistryHive hive, string key, string name)
+    internal static int? FromRegistry(RegistryHive hive, string key, string name)
     {
         var root = hive == RegistryHive.LocalMachine ? Registry.LocalMachine : Registry.CurrentUser;
         using var opened = root.OpenSubKey(key);
         return opened?.GetValue(name) as int?;
     }
+
+    /// <summary>The volume holding the path, which is what has a bin, or null when Windows cannot say.</summary>
+    internal static string? VolumeOf(string fullPath)
+        => MountPointOf(fullPath) is { } mount ? VolumeIdOf(mount) : null;
 
     /// <summary>Where the volume holding the path is mounted, or null when Windows cannot say.</summary>
     private static string? MountPointOf(string fullPath)

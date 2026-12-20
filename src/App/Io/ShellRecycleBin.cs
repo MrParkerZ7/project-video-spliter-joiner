@@ -54,7 +54,12 @@ internal static class ShellRecycleBin
     /// <see cref="TryRecycle(string, int, int)"/>, saying whether this call put the file into the bin (T-293). The
     /// two differ for a file that is gone some other way: already missing, or moved away while the delete ran.
     /// </summary>
-    public static bool TryRecycle(string path, out bool binned, int attempts = 3, int delayMs = 120)
+    /// <param name="limits">Why a file must be left where it is, or null; <see cref="RecycleBinLimits.WhyNot(string)"/>
+    /// when not given.</param>
+    /// <param name="recycledAs">Told where in the bin the file now is (<see cref="ShellFileOperation.Delete"/>).</param>
+    public static bool TryRecycle(
+        string path, out bool binned, int attempts = 3, int delayMs = 120, Func<string, string?>? limits = null,
+        Action<string?>? recycledAs = null)
     {
         binned = false;
         if (string.IsNullOrWhiteSpace(path))
@@ -70,12 +75,12 @@ internal static class ShellRecycleBin
                 return true;
             }
 
-            if (RecycleBinLimits.WhyNot(path) is not null)
+            if (LimitOn(path, limits) is not null)
             {
-                return false;   // Windows would destroy it, and no retry changes that
+                return false;   // Windows would destroy it, or an earlier original, and no retry changes that
             }
 
-            var answer = RecycleOnce(path);
+            var answer = RecycleOnce(path, recycledAs);
             binned = answer == ShellDeleteAnswer.Recycled;
             if (!File.Exists(path))
             {
@@ -100,7 +105,7 @@ internal static class ShellRecycleBin
     /// Why this file would be left where it is rather than binned, in words for the user, or null when the bin can
     /// take it (T-292). Deletes nothing.
     /// </summary>
-    public static string? WhyNotRecyclable(string path)
+    public static string? WhyNotRecyclable(string path, Func<string, string?>? limits = null)
     {
         try
         {
@@ -109,7 +114,7 @@ internal static class ShellRecycleBin
                 return null;
             }
 
-            if (RecycleBinLimits.WhyNot(path) is { } limit)
+            if (LimitOn(path, limits) is { } limit)
             {
                 return limit;
             }
@@ -122,6 +127,9 @@ internal static class ShellRecycleBin
             return null;   // a diagnostic must never break the message it feeds
         }
     }
+
+    private static string? LimitOn(string path, Func<string, string?>? limits) =>
+        limits is null ? RecycleBinLimits.WhyNot(path) : limits(path);
 
     [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
     private static extern int SHEmptyRecycleBinW(IntPtr hwnd, string? pszRootPath, uint dwFlags);
@@ -155,11 +163,11 @@ internal static class ShellRecycleBin
         }
     }
 
-    private static ShellDeleteAnswer RecycleOnce(string path)
+    private static ShellDeleteAnswer RecycleOnce(string path, Action<string?>? recycledAs)
     {
         try
         {
-            return ShellFileOperation.Delete(Path.GetFullPath(path), RecycleFlags, askOnly: false);
+            return ShellFileOperation.Delete(Path.GetFullPath(path), RecycleFlags, askOnly: false, recycledAs);
         }
         catch (Exception)
         {

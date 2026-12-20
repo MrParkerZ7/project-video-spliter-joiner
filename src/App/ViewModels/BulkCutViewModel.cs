@@ -1622,11 +1622,13 @@ public sealed class BulkCutViewModel : ObservableObject
         try
         {
             ConfirmDeleteOriginals = (_, _) => true;   // consent was given by ticking the box
+            TellTheDisposerTheBinIsEmptiedNext(AutoEmptyRecycleBin); // T-297
             binned = DeleteOriginals();   // joins its line to the run's (T-171 I162) - BatchState is Completed here
         }
         finally
         {
             ConfirmDeleteOriginals = previousConfirm;
+            TellTheDisposerTheBinIsEmptiedNext(false);
         }
 
         _runReport = Operation.ResultSummary;   // the automatic sweep is part of what the run did
@@ -1634,6 +1636,59 @@ public sealed class BulkCutViewModel : ObservableObject
         if (AutoEmptyRecycleBin && (binned > 0 || runRows.Any(ReplacedItsOriginalIntoTheBin)))
         {
             EmptyRecycleBin();
+        }
+    }
+
+    /// <summary>
+    /// T-297 — with the empty-bin box ticked a clean run's originals are to be gone for good, so a backup the run kept
+    /// only for lack of room in the bin goes in now, before the bin is emptied. One kept for any other reason is
+    /// refused again.
+    /// </summary>
+    private void BinKeptBackupsBeforeEmptying(IReadOnlyList<BulkItemViewModel> ran)
+    {
+        if (!AutoEmptyRecycleBin || BatchState != BulkBatchState.Completed || _originalDisposer is null)
+        {
+            return;
+        }
+
+        foreach (var row in ran)
+        {
+            if (row.RowState != RowState.Done || !FileFacts.Same(row.OutputPath, row.Path) || row.RunBinnedItsOriginal)
+            {
+                continue;
+            }
+
+            // Asked before the disposer is told: a backup in use, or left for any other reason, is not tried again.
+            var backup = row.Path + OriginalReplacer.BackupSuffix;
+            if (!FileFacts.Exists(backup) || WhyTheBinCannotTake(backup) != RecycleBinLimits.NoRoom)
+            {
+                continue;
+            }
+
+            try
+            {
+                TellTheDisposerTheBinIsEmptiedNext(true);
+                if (_originalDisposer.DisposeAndConfirmBinned(backup))
+                {
+                    row.RunBinnedItsOriginal = true;
+                }
+            }
+            catch (Exception)
+            {
+                // Best-effort, as every disposal is: the report that follows names what stayed.
+            }
+            finally
+            {
+                TellTheDisposerTheBinIsEmptiedNext(false);
+            }
+        }
+    }
+
+    private void TellTheDisposerTheBinIsEmptiedNext(bool emptied)
+    {
+        if (_originalDisposer is not null)
+        {
+            _originalDisposer.BinIsEmptiedNext = emptied;
         }
     }
 
@@ -3824,6 +3879,7 @@ public sealed class BulkCutViewModel : ObservableObject
         _runReport = BatchState == BulkBatchState.Completed ? Operation.ResultSummary : null;
         RaiseRunState();
 
+        BinKeptBackupsBeforeEmptying(rows); // T-297 — first, so the report names only what really stays
         ReportBackupsTheBinCouldNotTake(rows); // T-292
         RunAutoDeleteIfArmed(rows); // T-156 — no-op unless the user armed it, and only on a clean batch
         RunAutoClearIfArmed(rows); // T-171 — after the delete, never before: the delete acts on the rows
@@ -4004,6 +4060,7 @@ public sealed class BulkCutViewModel : ObservableObject
         }
 
         RaiseRunState();
+        BinKeptBackupsBeforeEmptying(rows); // T-297 — first, so the report names only what really stays
         ReportBackupsTheBinCouldNotTake(rows); // T-292
         RunAutoDeleteIfArmed(rows); // T-156 — no-op unless armed, and only on a clean batch
         RunAutoClearIfArmed(rows); // T-171 — the rows the batch cut; a scope row left out is "not in this run"

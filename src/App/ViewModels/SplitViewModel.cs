@@ -588,11 +588,20 @@ public sealed class SplitViewModel : ObservableObject
         try
         {
             ConfirmDeleteOriginal = (_, _) => true;   // consent was given by ticking the box
+            if (_originalDisposer is not null)
+            {
+                _originalDisposer.BinIsEmptiedNext = AutoEmptyRecycleBin; // T-297
+            }
+
             binned = DeleteOriginal();
         }
         finally
         {
             ConfirmDeleteOriginal = previousConfirm;
+            if (_originalDisposer is not null)
+            {
+                _originalDisposer.BinIsEmptiedNext = false;
+            }
         }
 
         // Only empty the bin if the source actually went into it (T-293). A file that is merely missing - moved

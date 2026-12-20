@@ -37,6 +37,10 @@ goal; `0.1.0` is the first end-to-end, shippable cut.
   starting from 0:00 each time. A video with no intro-end still opens at the start.
 
 ### Fixed
+- **A batch bigger than the Recycle Bin no longer loses its first originals.** Windows makes room by deleting the oldest
+  items for good, while the screen said every original was in the bin. An original that would push out ones the app has
+  sent there since it was opened now stays on disk and is named with the reason. With **and empty bin** ticked, a clean
+  run still removes them all.
 - **A frame step forward on the last frame stays on it.** It showed the frame before, on MP4, MKV and `.ts`. Each press of
   a held step key now counts too: some could be lost.
 - **A seek to the end of a variable-frame-rate video shows its last frame.** Where the last frames were much shorter than

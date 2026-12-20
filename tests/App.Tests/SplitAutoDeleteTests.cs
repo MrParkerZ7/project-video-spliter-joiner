@@ -52,6 +52,11 @@ public sealed class SplitAutoDeleteTests : IDisposable
     {
         public List<string> Asked { get; } = new();
 
+        public bool BinIsEmptiedNext { get; set; }
+
+        /// <summary>T-297: what the screen had said at each request.</summary>
+        public List<bool> ToldAtEachRequest { get; } = new();
+
         /// <summary>Where the file goes instead of the bin, when someone else moves it during the delete.</summary>
         public string? MovedAwayTo { get; init; }
 
@@ -68,6 +73,7 @@ public sealed class SplitAutoDeleteTests : IDisposable
         public void DisposeOriginalBackup(string backupPath)
         {
             Asked.Add(backupPath);
+            ToldAtEachRequest.Add(BinIsEmptiedNext);
             if (KeepsFiles)
             {
                 return;
@@ -326,6 +332,25 @@ public sealed class SplitAutoDeleteTests : IDisposable
 
         File.Exists(source).Should().BeFalse();
         emptied.Should().Be(1);
+    }
+
+    /// <summary>T-297: the disposer is told the bin is emptied next only for the armed delete itself.</summary>
+    [Trait("serves-spec", "SPEC-010")]
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task TheDisposerIsToldWhetherTheBinIsEmptiedNext(bool emptyBin)
+    {
+        var (vm, disposer, _, source, _) = Ready();
+        vm.EmptyRecycleBinAction = () => { };
+        vm.ConfirmPermanentDeletion = () => true;
+        vm.AutoDeleteSource = true;
+        vm.AutoEmptyRecycleBin = emptyBin;
+
+        await RunSplit(vm, source, _dir);
+
+        disposer.ToldAtEachRequest.Should().Equal(emptyBin);
+        disposer.BinIsEmptiedNext.Should().BeFalse("a later press of the button is weighed again");
     }
 
     [Trait("serves-spec", "SPEC-010")]

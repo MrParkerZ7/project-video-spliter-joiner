@@ -43,16 +43,20 @@ internal static class ShellFileOperation
     /// Delete <paramref name="fullPath"/> if the shell will recycle it. With <paramref name="askOnly"/> the delete is
     /// refused either way, so nothing is touched and only the answer comes back.
     /// </summary>
-    public static ShellDeleteAnswer Delete(string fullPath, uint operationFlags, bool askOnly)
+    /// <param name="recycledAs">Told, after a recycle, where in the bin the file now is, or null when the shell does
+    /// not say (T-297).</param>
+    public static ShellDeleteAnswer Delete(
+        string fullPath, uint operationFlags, bool askOnly, Action<string?>? recycledAs = null)
     {
         var answer = ShellDeleteAnswer.NotAsked;
+        string? inBin = null;
         Exception? failure = null;
 
         var thread = new Thread(() =>
         {
             try
             {
-                answer = DeleteOnThisThread(fullPath, operationFlags, askOnly);
+                answer = DeleteOnThisThread(fullPath, operationFlags, askOnly, out inBin);
             }
             catch (Exception ex)
             {
@@ -72,10 +76,16 @@ internal static class ShellFileOperation
             ExceptionDispatchInfo.Capture(failure).Throw();
         }
 
+        if (answer == ShellDeleteAnswer.Recycled)
+        {
+            recycledAs?.Invoke(inBin);
+        }
+
         return answer;
     }
 
-    private static ShellDeleteAnswer DeleteOnThisThread(string fullPath, uint operationFlags, bool askOnly)
+    private static ShellDeleteAnswer DeleteOnThisThread(
+        string fullPath, uint operationFlags, bool askOnly, out string? inBin)
     {
         var type = Type.GetTypeFromCLSID(FileOperationClass, throwOnError: true)!;
         var operation = (IFileOperation)Activator.CreateInstance(type)!;
@@ -92,6 +102,7 @@ internal static class ShellFileOperation
 
             // Fails whenever the gate refused. What matters is what the gate saw, and the caller checks the file.
             operation.PerformOperations();
+            inBin = gate.InBin;
             return gate.Answer;
         }
         finally
@@ -120,6 +131,9 @@ internal static class ShellFileOperation
         public RecycleOnlyGate(bool askOnly) => _askOnly = askOnly;
 
         public ShellDeleteAnswer Answer { get; private set; }
+
+        /// <summary>The path of the item the shell made in the bin, when it gives one.</summary>
+        public string? InBin { get; private set; }
 
         public int PreDeleteItem(uint flags, IShellItem item)
         {
@@ -153,6 +167,7 @@ internal static class ShellFileOperation
             if (result >= 0 && created is not null)
             {
                 Answer = ShellDeleteAnswer.Recycled;
+                InBin = PathOf(created);
             }
 
             return 0;
@@ -169,6 +184,35 @@ internal static class ShellFileOperation
         public int PauseTimer() => 0;
 
         public int ResumeTimer() => 0;
+
+        private static string? PathOf(IShellItem item)
+        {
+            const uint SIGDN_FILESYSPATH = 0x80058000;
+            if (item is not IShellItemNames names || names.GetDisplayName(SIGDN_FILESYSPATH, out var text) != 0)
+            {
+                return null;
+            }
+
+            try
+            {
+                return Marshal.PtrToStringUni(text);
+            }
+            finally
+            {
+                Marshal.FreeCoTaskMem(text);
+            }
+        }
+    }
+
+    /// <summary><c>IShellItem</c> again, as far as its name: the same object, asked through its first three methods.</summary>
+    [ComImport, Guid("43826d1e-e718-42ee-bc55-a1e261c37bfe"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IShellItemNames
+    {
+        [PreserveSig] int BindToHandler(IntPtr bindContext, ref Guid handler, ref Guid iid, out IntPtr result);
+
+        [PreserveSig] int GetParent(out IntPtr parent);
+
+        [PreserveSig] int GetDisplayName(uint form, out IntPtr name);
     }
 
     // The two interfaces below are COM vtables: every method, in this order, whether or not it is called.

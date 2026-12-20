@@ -26,6 +26,12 @@ public interface IOriginalDisposer
     string? WhyItStays(string path) => null;
 
     /// <summary>
+    /// Set while the caller will empty the Recycle Bin right after these disposals, on the owner's tick (T-297): a
+    /// disposer that leaves a file only for lack of room there need not. A disposer with no bin ignores it.
+    /// </summary>
+    bool BinIsEmptiedNext { set { } }
+
+    /// <summary>
     /// <see cref="DisposeOriginalBackup"/>, saying whether THIS call put the file into the Recycle Bin (T-293): the
     /// proof a caller needs before it empties the bin, which is not this app's own. A file that is merely gone may
     /// have been moved away by someone else, so the default, which has no proof, answers false: only a disposer

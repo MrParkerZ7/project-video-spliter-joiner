@@ -1258,7 +1258,7 @@ public sealed class BulkItemViewModel : ObservableObject
 
     /// <summary>T-306 — the run that last settled this row put its old file into the Recycle Bin (Replace originals), as
     /// the disposer showed it.</summary>
-    internal bool RunBinnedItsOriginal { get; private set; }
+    internal bool RunBinnedItsOriginal { get; set; }
 
     /// <summary>True once this row's source has been binned (T-144) - it cannot be re-cut.</summary>
     public bool OriginalDeleted => _originalDeleted;
