@@ -1513,7 +1513,11 @@ public sealed class MediaProbe : IMediaProbe, IVideoFrameProbe, ISeekLandingProb
         }
     }
 
-    /// <summary>A time printed in seconds (<c>pts_time</c>: a decimal with six places) as a TimeSpan; false for absent, N/A or not a finite number.</summary>
+    /// <summary>
+    /// A time printed in seconds (<c>pts_time</c>: a decimal with six places) as a TimeSpan; false for absent, N/A, not a finite
+    /// number, or an absurd time (T-350: a damaged file can state 1e30, and the probe must not throw for it). The limit is half
+    /// of what a TimeSpan holds, so that two accepted times still add, such as a start and a duration.
+    /// </summary>
     internal static bool TryParseSeconds(string? raw, out TimeSpan value)
     {
         value = TimeSpan.Zero;
@@ -1522,9 +1526,9 @@ public sealed class MediaProbe : IMediaProbe, IVideoFrameProbe, ISeekLandingProb
             return false;
         }
 
+        // The one comparison also turns NaN and the infinities away.
         if (double.TryParse(raw, NumberStyles.Float, CultureInfo.InvariantCulture, out var seconds)
-            && !double.IsNaN(seconds)
-            && !double.IsInfinity(seconds))
+            && Math.Abs(seconds) < TimeSpan.MaxValue.TotalSeconds / 2)
         {
             value = TimeSpan.FromSeconds(seconds);
             return true;

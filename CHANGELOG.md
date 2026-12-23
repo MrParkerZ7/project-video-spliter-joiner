@@ -26,6 +26,8 @@ goal; `0.1.0` is the first end-to-end, shippable cut.
 - **A video you take off the screen is no longer read.** The app lists a video's keyframes in the background, and for a large MKV or
   TS file that reads all of it. After Clear, loading another file or removing a Bulk Cut row it went on to the end of the old
   file and kept it in use. It now stops at once, and Bulk Cut never reads more than three files at a time.
+- **A damaged video with an impossible timestamp no longer makes opening it fail with an error.** A file that states a time of
+  billions of years now opens, and that one time is ignored.
 - **Exact cut no longer reports a broken file as done for a video with two video tracks.** A dual-lens recording cut
   between keyframes gave a file whose second track had timestamp errors. Such a row now takes the lossless cut and says
   why; a cut that only trims the end is still exact.

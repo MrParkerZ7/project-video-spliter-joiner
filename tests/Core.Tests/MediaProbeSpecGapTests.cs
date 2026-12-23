@@ -331,6 +331,72 @@ public class MediaProbeSpecGapTests
         }
         finally { File.Delete(file); }
     }
+    // SPEC-004#I3/I7/I37/I39 (T-350) - an absurd time reads as unparsable, so a bad file never makes the probe throw. Seen on
+    // an Ogg file ffmpeg wrote with -copyinkf. 9e11 fits a TimeSpan, but a start plus a duration of that size does not.
+    [Trait("serves-spec", "SPEC-004")]
+    [Theory]
+    [InlineData("1e30")]
+    [InlineData("-1e30")]
+    [InlineData("9e11")]
+    [InlineData("-9e11")]
+    public async Task ProbeAsync_AbsurdTimes_ReadAsUnparsable(string absurd)
+    {
+        var json = $$$"""
+            {"streams":[
+              {"index":0,"codec_type":"video","codec_name":"theora","start_time":"{{{absurd}}}","duration":"{{{absurd}}}"}
+            ],"format":{"format_name":"ogg","start_time":"{{{absurd}}}","duration":"{{{absurd}}}"}}
+            """;
+        var file = NewTempFile("absurdtimes");
+        try
+        {
+            var result = await MakeProbe(new FakeFfprobeRunner(json)).ProbeAsync(file);
+
+            var info = result.Should().BeOfType<ProbeResult.ProbeSucceeded>().Subject.Info;
+            info.Duration.Should().Be(TimeSpan.Zero);
+            info.StartTime.Should().Be(TimeSpan.Zero);
+            info.VideoStreams.Single().StartTime.Should().BeNull();
+        }
+        finally { File.Delete(file); }
+    }
+
+    // SPEC-004#I3 (T-350) - the packet scan skips such a packet time and keeps the rest.
+    [Trait("serves-spec", "SPEC-004")]
+    [Fact]
+    public async Task GetKeyframesAsync_PacketTimeBeyondTimeSpan_IsSkipped()
+    {
+        const string json = """
+            {"packets":[
+              {"pts_time":"0.000000","dts_time":"0.000000","flags":"K__"},
+              {"pts_time":"1e30","dts_time":"1e30","flags":"K__"},
+              {"pts_time":"2.000000","dts_time":"2.000000","flags":"K__"}
+            ]}
+            """;
+        var file = NewTempFile("absurdpacket");
+        try
+        {
+            var keyframes = await MakeProbe(new FakeFfprobeRunner(json)).GetKeyframesAsync(file);
+
+            keyframes.Should().Equal(TimeSpan.Zero, TimeSpan.FromSeconds(2));
+        }
+        finally { File.Delete(file); }
+    }
+
+    // SPEC-004#I3 (T-350) - the edge: half of what a TimeSpan holds, about 461 billion seconds either side of zero, so that
+    // any two accepted times still add.
+    [Trait("serves-spec", "SPEC-004")]
+    [Theory]
+    [InlineData("461168601842", true)]
+    [InlineData("-461168601842", true)]
+    [InlineData("461168601843", false)]
+    [InlineData("-461168601843", false)]
+    [InlineData("NaN", false)]
+    [InlineData("Infinity", false)]
+    public void TryParseSeconds_AcceptsOnlyTimesThatCanBeAdded(string raw, bool expected)
+    {
+        MediaProbe.TryParseSeconds(raw, out var time).Should().Be(expected);
+        var sum = () => time + time;
+        sum.Should().NotThrow();
+    }
 }
 
 /// <summary>Ffprobe runner that throws <see cref="OperationCanceledException"/> — models a cancelled probe.</summary>
