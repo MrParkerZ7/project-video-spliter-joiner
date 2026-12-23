@@ -275,6 +275,9 @@ public sealed class LosslessBoundaryFixtures : IDisposable
                     return path;
                 }
 
+            case "negkfmov":
+                return await RemuxAsync(await GetAsync("negkf"), "negkf.mov");
+
             // T-340: "negkf" with a first GOP (5 s) longer than the others (1 s), re-cut 4.4 s in: keyframes at -4.4, 0.6, 1.6, 2.6 ... s.
             case "negkflong":
                 {
@@ -767,21 +770,52 @@ public sealed class LosslessBoundaryIntegrationTests : IClassFixture<LosslessBou
         AssertEveryPartExact(checks);
     }
 
-    // serves-spec: SPEC-001#I67 - T-340, the other way round: the first keyframe is 4.4 s BEFORE the video's start (an MP4 re-cut without
-    // shifting its timestamps, its edit list hides them), and it is the first packet the muxer gets. Shipped code's times were 4.4 s too
-    // early, more than the GOPs that follow, so part 2 began at 0.6 s for 3.6 s. The pictures the source hides are packets of part 1
-    // all the same, so only the later parts are counted here.
+    // serves-spec: SPEC-001#I67 - T-340, the other way round: the first keyframe is BEFORE the video's start (an MP4 re-cut without
+    // shifting its timestamps, its edit list hides the pictures up to the start), and it is the first packet the muxer gets. In
+    // "negkflong" the times were 4.4 s too early, more than the GOPs that follow, so part 2 began at 0.6 s for 3.6 s.
+    // serves-spec: SPEC-001#I81 - T-341 repro: part 1 showed the hidden pictures (75 for 51 on "negkf"); the source does not.
     [Trait("serves-spec", "SPEC-001")]
-    [SkippableFact]
-    public async Task FullSplit_WhenTheFirstKeyframeIsFarBeforeZero_TheLaterPartsStartOnTheirKeyframe()
+    [SkippableTheory]
+    [InlineData("negkf", 1.7, 4.2)]
+    [InlineData("negkfmov", 1.7, 4.2)]
+    [InlineData("negkflong", 3.6, 5.6)]
+    public async Task FullSplit_WhenTheFirstKeyframeIsBeforeZero_EveryPartIsExact_AndTheHiddenPicturesStayHidden(string shape, double cut1, double cut2)
     {
         RequireBinaries();
-        var src = await _fx.GetAsync("negkflong");
-        (await Probe().GetKeyframesAsync(src))[0].Should().BeLessThan(S(-4), "precondition: the first keyframe is far before zero");
+        var src = await _fx.GetAsync(shape);
+        (await Probe().GetKeyframesAsync(src))[0].Should().BeLessThan(S(-0.5), "precondition: the first keyframe is well before zero");
 
-        var (checks, _) = await FullSplitAsync(src, 3.6, 5.6);
+        var (checks, _) = await FullSplitAsync(src, cut1, cut2);
 
-        AssertEveryPartExact(checks.Skip(1).ToList());
+        AssertEveryPartExact(checks);
+        var part1 = Directory.GetFiles(Path.Combine(_dir, "full-" + Path.GetFileNameWithoutExtension(src)), "*01.*").Should().ContainSingle().Subject;
+        (await HiddenSoundAsync(part1)).Should().Be(await HiddenSoundAsync(src), "the sound stays hidden with its pictures");
+    }
+
+    /// <summary>How many sound packets are before the file's start, the AAC priming (one or two, 0.023 s each) aside.</summary>
+    private static async Task<int> HiddenSoundAsync(string path) => (await LosslessBoundary.AudioPacketTimesAsync(path)).Count(t => t < -0.03);
+
+    // serves-spec: SPEC-001#I81 - T-341 repro: the first part, exported alone (a Bulk Cut row that trims only the end is this too).
+    // Shipped code moved every timestamp up to zero, so the 24 pictures and 38 sound packets the source hides were shown and heard:
+    // 77 pictures for 51. They are still in the file, before its start, as they are in the source.
+    [Trait("serves-spec", "SPEC-001")]
+    [SkippableTheory]
+    [InlineData("negkf", 1.7)]
+    [InlineData("negkfmov", 1.7)]
+    [InlineData("negkflong", 3.6)]
+    public async Task SubsetFirstPart_WhenTheSourceHidesItsFirstPictures_StartsOnTheFirstPictureItShows(string shape, double cut)
+    {
+        RequireBinaries();
+        var src = await _fx.GetAsync(shape);
+        var hiddenSound = await HiddenSoundAsync(src);
+        hiddenSound.Should().BeGreaterThan(10, "precondition: the source hides sound with the pictures");
+
+        var (check, path) = await SubsetAsync(shape, 1, cut);
+
+        check.StartsRight.Should().BeTrue(check.Describe());
+        (check.Frames - check.PlannedFrames).Should().BeInRange(0, 3, "stream copy's end overrun (T-220) at most: " + check.Describe());
+        (await HiddenSoundAsync(path)).Should().Be(hiddenSound, "the sound stays hidden with its pictures");
+        (await LosslessBoundary.FormatStartTimeAsync(path)).Should().BeApproximately(0, 0.001);
     }
 
     // serves-spec: SPEC-001#I67 - T-340 review: a file whose clock starts again, cut inside its first recording. It was split right before
@@ -1198,8 +1232,7 @@ public sealed class LosslessBoundaryIntegrationTests : IClassFixture<LosslessBou
     }
 
     // serves-spec: SPEC-001#I16 - T-339: the first parts that were right before stay right: a Matroska file whose sound starts
-    // 0.023 s early (its AAC priming), and a TS, which starts after 0. (The MP4 whose first keyframe is before zero, "negkf",
-    // is not here: its format starts at 0, so the change never reaches it.)
+    // 0.023 s early (its AAC priming), and a TS, which starts after 0. (An MP4 whose first keyframe is before zero: T-341's test.)
     [Trait("serves-spec", "SPEC-001")]
     [SkippableTheory]
     [InlineData("mkvnative", 3.0)]

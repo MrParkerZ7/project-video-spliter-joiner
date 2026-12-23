@@ -219,7 +219,7 @@ public sealed class SplitEngine : ISplitEngine
             var produced = isFullSet && (keyframes.Count == 0 || !SplitArgsBuilder.IsAsfContainer(ok.Info.Container))
                 ? await ExtractAllViaSegmentMuxer(req, plan, ok.Info, copyStart, duration, tempDir, progress, partProgress, ct).ConfigureAwait(false)
                 : await ExtractSelectedPerSegment(
-                    req, selected, plan.Segments.Count, fileDuration, ok.Info, keyframes, warnings,
+                    req, selected, plan.Segments.Count, fileDuration, ok.Info, keyframes, copyStart, warnings,
                     tempDir, progress, partProgress, ct).ConfigureAwait(false);
 
             // T-044: ffmpeg finished — entering the finalize phase (temp→move + verify each segment).
@@ -351,7 +351,8 @@ public sealed class SplitEngine : ISplitEngine
         var segmentTimes = ToMuxerSegmentTimes(plan.InteriorSnappedCuts, origin);
         var delta = HalfFrameDelta(video?.FrameRate);
 
-        var args = SplitArgsBuilder.SegmentMuxer(FfmpegInputPath(req), segmentTimes, tempPattern, delta);
+        var args = SplitArgsBuilder.SegmentMuxer(
+            FfmpegInputPath(req), segmentTimes, tempPattern, delta, SplitArgsBuilder.HidesItsFirstPictures(info, copyStart, ext));
         AssertCopyInvariant(args);
 
         // T-069: the muxer stays a SINGLE ffmpeg pass. The runner reports one monotonic overall
@@ -440,7 +441,8 @@ public sealed class SplitEngine : ISplitEngine
     /// ffmpeg's own seek offset made up for (<see cref="SplitArgsBuilder.SeekLead"/>, T-245). A part of an ASF source is read from before its
     /// keyframe, up to which everything is dropped (<see cref="SplitArgsBuilder.PerSegmentFromBefore"/>, T-337). A part that comes out with no
     /// picture is never handed on: an aimed one is cut once more with the plain seek to its keyframe, and one that is still empty
-    /// fails the run (T-245). <paramref name="warnings"/> collects the notes for the result.
+    /// fails the run (T-245). The first part of a source that hides its first pictures (<paramref name="copyStart"/> is before its video's
+    /// start) hides them too (T-341). <paramref name="warnings"/> collects the notes for the result.
     /// </summary>
     private async Task<IReadOnlyList<(PlannedSegment Planned, string TempFile)>> ExtractSelectedPerSegment(
         SplitRequest req,
@@ -449,6 +451,7 @@ public sealed class SplitEngine : ISplitEngine
         TimeSpan fileDuration,
         MediaInfo info,
         IReadOnlyList<TimeSpan> keyframes,
+        TimeSpan? copyStart,
         List<string> warnings,
         string tempDir,
         IProgress<double>? progress,
@@ -458,6 +461,7 @@ public sealed class SplitEngine : ISplitEngine
         var ext = GetOutputExtension(req);
         var sourceStartTime = info.StartTime;
         var firstVideoIsCover = info.VideoStreams.Count > 0 && info.VideoStreams[0].IsCoverPicture;
+        var keepHiddenStart = SplitArgsBuilder.HidesItsFirstPictures(info, copyStart, ext);
         var produced = new List<(PlannedSegment, string)>(selected.Count);
 
         for (var i = 0; i < selected.Count; i++)
@@ -489,7 +493,8 @@ public sealed class SplitEngine : ISplitEngine
 
             // The part that starts at or before the first keyframe is the file's start: a lead would skip the sound before that keyframe.
             var lead = !fromFileStart && keyframes.Count > 0 && planned.SnappedStart > keyframes[0] ? SplitArgsBuilder.SeekLead(info) : TimeSpan.Zero;
-            var args = SplitArgsBuilder.PerSegment(FfmpegInputPath(req), planned.SnappedStart, end, sourceStartTime, tempFile, anchor, lead);
+            var args = SplitArgsBuilder.PerSegment(
+                FfmpegInputPath(req), planned.SnappedStart, end, sourceStartTime, tempFile, anchor, lead, keepHiddenStart);
             if (SplitArgsBuilder.IsAsfContainer(info.Container) && keyframes.Count > 0 && sel.OneBasedIndex > 1)
             {
                 var seekFrom = await AsfSeekFromAsync(req.InputPath, info, planned.SnappedStart, ct).ConfigureAwait(false);

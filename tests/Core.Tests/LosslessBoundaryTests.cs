@@ -487,6 +487,75 @@ public sealed class LosslessBoundaryTests
         runner.Runs[1].TotalDuration.Should().Be(S(10));
     }
 
+    // serves-spec: SPEC-001#I81 — T-341: a part read from the start of a file that hides its first pictures keeps the timestamps as they
+    // are, so the output hides them too; make_zero would move them into view. A part that starts later has none before it.
+    [Trait("serves-spec", "SPEC-001")]
+    [Fact]
+    public async Task Subset_OfAnMp4ThatHidesItsFirstPictures_KeepsTheTimestampsOfTheFirstPartOnly()
+    {
+        var runs = (await HiddenStartSplitAsync("mov,mp4,m4a,3gp,3g2,mj2", "src.mp4", -0.8, new[] { 1, 2 })).Runs;
+
+        runs.Should().HaveCount(2);
+        ValueAfter(runs[0].Tokens, "-avoid_negative_ts").Should().Be("disabled");
+        ValueAfter(runs[1].Tokens, "-avoid_negative_ts").Should().Be("make_zero");
+        runs.Should().AllSatisfy(r => SplitArgsBuilder.SatisfiesCopyInvariant(r.Tokens).Should().BeTrue());
+    }
+
+    // serves-spec: SPEC-001#I81 — T-341: the same for a split into all the parts, where the muxer otherwise moves everything up to zero.
+    [Trait("serves-spec", "SPEC-001")]
+    [Theory]
+    [InlineData("src.mp4", -0.8, 0.0, "2.5,5")]
+    [InlineData("SRC.MOV", -0.8, 0.0, "2.5,5")]
+    [InlineData("src.m4v", -0.8, 0.0, "2.5,5")]
+    [InlineData("src.3gp", -0.8, 0.0, "2.5,5")]
+    [InlineData("src.3g2", -0.8, 0.0, "2.5,5")]
+    [InlineData("src.mp4", -0.033333, 0.0, "1.733333,4.233333")] // one picture hidden
+    [InlineData("src.mp4", 0.4, 1.2, "1.3,3.8")]                 // both tracks delayed: hidden before the video's own start, not before zero
+    public async Task FullSplit_OfAnMp4ThatHidesItsFirstPictures_KeepsTheTimestamps(string name, double firstKeyframe, double videoStart, string times)
+    {
+        var tokens = (await HiddenStartSplitAsync("mov,mp4,m4a,3gp,3g2,mj2", name, firstKeyframe, null, videoStart)).Runs.Single().Tokens;
+
+        ValueAfter(tokens, "-avoid_negative_ts").Should().Be("disabled");
+        ValueAfter(tokens, "-segment_times").Should().Be(times);
+        SplitArgsBuilder.SatisfiesCopyInvariant(tokens).Should().BeTrue();
+    }
+
+    // serves-spec: SPEC-001#I81 (boundary) — every other file keeps the command it had: an MP4 whose first keyframe is where its video
+    // starts, one a rounding away from it, a container that hides nothing (under its own name or another), an MP4 under a name whose
+    // muxer cannot hide a picture, and an MP4 of several edits whose first keyframe in the file is where it starts.
+    [Trait("serves-spec", "SPEC-001")]
+    [Theory]
+    [InlineData("mov,mp4,m4a,3gp,3g2,mj2", "src.mp4", 0.0)]
+    [InlineData("mov,mp4,m4a,3gp,3g2,mj2", "src.mp4", -0.000001)]
+    [InlineData("matroska,webm", "src.mkv", -0.8)]
+    [InlineData("mpegts", "src.ts", -0.8)]
+    [InlineData("matroska,webm", "src.mp4", -0.8)]
+    [InlineData("mov,mp4,m4a,3gp,3g2,mj2", "src.mkv", -0.8)]
+    [InlineData("mov,mp4,m4a,3gp,3g2,mj2", "src.f4v", -0.8)]
+    [InlineData("mov,mp4,m4a,3gp,3g2,mj2", "src.mp4", -0.8, 0.0)]
+    public async Task Split_OfAFileThatHidesNothing_KeepsTodaysTimestampOption(string container, string name, double smallest, double? firstInFile = null)
+    {
+        var first = (await HiddenStartSplitAsync(container, name, smallest, new[] { 1 }, firstInFile: firstInFile)).Runs.Single().Tokens;
+        var all = (await HiddenStartSplitAsync(container, name, smallest, null, firstInFile: firstInFile)).Runs.Single().Tokens;
+
+        ValueAfter(first, "-avoid_negative_ts").Should().Be("make_zero");
+        all.Should().NotContain("-avoid_negative_ts");
+    }
+
+    private static async Task<RecordingTimingRunner> HiddenStartSplitAsync(
+        string container, string name, double firstKeyframe, int[]? parts, double videoStart = 0, double? firstInFile = null)
+    {
+        using var ws = new Workspace();
+        var input = Path.Combine(ws.Dir, name);
+        await File.WriteAllTextAsync(input, "placeholder");
+        var info = Info(S(16.7), S(videoStart), Video(avg: 30, start: S(videoStart)), Audio(S(videoStart))) with { Container = container };
+        var keyframes = new[] { firstKeyframe, 1.7, 4.2, 6.7, 9.2, 11.7, 14.2 }.Select(S).ToList();
+        var runner = new RecordingTimingRunner();
+        await new SplitEngine(runner, new FixedInfoProbe(info, keyframes, firstInFile is { } f ? S(f) : null)).SplitAsync(
+            new SplitRequest(input, new[] { S(1.7), S(4.2) }, ws.OutDir, SelectedSegmentIndices: parts));
+        return runner;
+    }
+
     // ---- MediaProbe mapping, canned JSON (SPEC-004 I37-I39) -------------------------------------------------------
 
     private static async Task<MediaInfo> ProbeJsonAsync(string json)

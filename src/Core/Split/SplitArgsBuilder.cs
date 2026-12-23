@@ -41,11 +41,16 @@ public static class SplitArgsBuilder
     /// first packet sits a frame or two after zero). Half a frame can never reach an earlier keyframe, because keyframes
     /// are at least one frame apart. <see cref="TimeSpan.Zero"/> emits no <c>-segment_time_delta</c> token.</para>
     /// </summary>
+    /// <param name="keepHiddenStart">
+    /// True for a source that hides its first pictures (<see cref="HidesItsFirstPictures"/>, T-341): <c>-avoid_negative_ts disabled</c>, so
+    /// they stay before the first part's start. By default ffmpeg moves everything up to zero for this muxer, which shows them.
+    /// </param>
     public static FfmpegArgs SegmentMuxer(
         string inputPath,
         IReadOnlyList<TimeSpan> interiorSnappedCuts,
         string outputPattern,
-        TimeSpan segmentTimeDelta)
+        TimeSpan segmentTimeDelta,
+        bool keepHiddenStart = false)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(inputPath);
         ArgumentNullException.ThrowIfNull(interiorSnappedCuts);
@@ -70,6 +75,11 @@ public static class SplitArgsBuilder
         if (segmentTimeDelta > TimeSpan.Zero)
         {
             args.Raw("-segment_time_delta", SplitPlanner.ToFfmpegSeconds(segmentTimeDelta));
+        }
+
+        if (keepHiddenStart)
+        {
+            args.Raw("-avoid_negative_ts", "disabled");
         }
 
         return args
@@ -139,6 +149,11 @@ public static class SplitArgsBuilder
     /// the chapters and the progress are those of a seek to the keyframe itself. Moving <c>-ss</c> alone is not enough: a part shorter than
     /// the lead would end before its own time zero, and ffmpeg refuses a <c>-to</c> of 0. Not used for a part read from the file's start.
     /// </param>
+    /// <param name="keepHiddenStart">
+    /// True for a source that hides its first pictures (<see cref="HidesItsFirstPictures"/>, T-341). A part read from the file's start then
+    /// keeps its timestamps (<c>-avoid_negative_ts disabled</c>), so the output hides them as the source does; <c>make_zero</c> would move
+    /// them, and their sound, into view. A part that starts later has none of them, and is written as ever.
+    /// </param>
     public static FfmpegArgs PerSegment(
         string inputPath,
         TimeSpan start,
@@ -146,7 +161,8 @@ public static class SplitArgsBuilder
         TimeSpan sourceStartTime,
         string outputPath,
         TimeSpan? seekAnchor = null,
-        TimeSpan seekLead = default)
+        TimeSpan seekLead = default,
+        bool keepHiddenStart = false)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(inputPath);
         ArgumentException.ThrowIfNullOrWhiteSpace(outputPath);
@@ -192,7 +208,7 @@ public static class SplitArgsBuilder
         return args
             .Raw("-map", "0")
             .Raw("-c", "copy")
-            .Raw("-avoid_negative_ts", "make_zero")
+            .Raw("-avoid_negative_ts", keepHiddenStart && seekOffset == TimeSpan.Zero ? "disabled" : "make_zero")
             .Output(outputPath);
     }
 
@@ -289,6 +305,28 @@ public static class SplitArgsBuilder
     internal static bool IsMovContainer(string? container) =>
         !string.IsNullOrWhiteSpace(container)
         && (container.Contains("mp4", StringComparison.OrdinalIgnoreCase) || container.Contains("mov", StringComparison.OrdinalIgnoreCase));
+
+    /// <summary>
+    /// The names of the MP4 and QuickTime family whose parts, written by ffmpeg, hide a picture both ways (one part, all parts). An
+    /// <c>.f4v</c> is of the family and is left out: its all-parts split shows them whatever the option.
+    /// </summary>
+    private static readonly string[] MovExtensions = { ".mp4", ".m4v", ".mov", ".3gp", ".3g2" };
+
+    /// <summary>
+    /// T-341: true when the source has pictures before its start that it does not show, and a part written under <paramref name="extension"/>
+    /// can hide them as well. An MP4 or QuickTime file cut without re-encoding (by ffmpeg, a trimming tool, a phone) keeps everything from
+    /// the keyframe before the cut and hides what comes before the cut with an edit list, so <paramref name="copyStart"/>, where a stream copy of
+    /// the video starts (T-340), is before the video's own start. A difference under a millisecond is rounding.
+    /// </summary>
+    internal static bool HidesItsFirstPictures(MediaInfo info, TimeSpan? copyStart, string extension)
+    {
+        ArgumentNullException.ThrowIfNull(info);
+
+        return IsMovContainer(info.Container)
+            && MovExtensions.Contains(extension, StringComparer.OrdinalIgnoreCase)
+            && info.VideoStreams.Count > 0
+            && copyStart < (info.VideoStreams[0].StartTime ?? info.StartTime) - TimeSpan.FromMilliseconds(1);
+    }
 
     /// <summary>True for ffprobe's <c>format_name</c> of an ASF file (<c>asf</c>: <c>.wmv</c>, <c>.asf</c>); null or blank is false.</summary>
     internal static bool IsAsfContainer(string? container) =>

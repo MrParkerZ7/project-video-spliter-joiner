@@ -23,6 +23,9 @@ goal; `0.1.0` is the first end-to-end, shippable cut.
   restore.
 
 ### Fixed
+- **Splitting a trimmed video no longer brings back what you trimmed off.** An MP4 or MOV cut without re-encoding by another tool
+  still holds the footage before the cut and only hides it. The first part of a split, and a Bulk Cut that trims only the end,
+  showed it again and played its sound. It now stays hidden.
 - **A recording that starts mid-stream is split where you asked.** A TV or stream capture (`.ts`, and the same in `.mkv`, `.mov` or
   `.mpg`) often begins between two keyframes. Split into all its parts, every part after the first began one keyframe late, up to
   several seconds, or the split failed. The parts now start on their keyframe. Exporting only some parts was already right.
