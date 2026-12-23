@@ -1,3 +1,5 @@
+using System;
+using System.Threading;
 using System.Threading.Tasks;
 using FluentAssertions;
 using VideoSplitJoiner.App.ViewModels;
@@ -38,7 +40,7 @@ public sealed class MainViewModelWindowTitleTests
         {
             op.StatusText = "Splitting… (4 parts)";
             progress.Report(0.5);
-            await Task.Delay(20);
+            await PropertyArrival.WaitAsync(op, () => op.Progress == 0.5);
             titleMidRun = MainViewModel.ComposeWindowTitle(op);
             await gate.Task;
         }, "Splitting…");
@@ -90,7 +92,7 @@ public sealed class MainViewModelWindowTitleTests
             // A real fraction against measured elapsed yields a concrete "~N… left" estimate.
             await Task.Delay(30); // let the run's stopwatch advance (elapsed > 0)
             progress.Report(0.5);
-            await Task.Delay(30); // let the marshalled Progress<T> post land
+            await PropertyArrival.WaitAsync(op, () => op.EtaText?.StartsWith('~') == true); // the ETA follows the progress value
             afterRealFraction = MainViewModel.ComposeWindowTitle(op);
 
             await gate.Task;
@@ -121,7 +123,7 @@ public sealed class MainViewModelWindowTitleTests
         {
             op.StatusText = string.Empty; // a blank status → ShortVerb is empty
             progress.Report(0.25);
-            await Task.Delay(20);
+            await PropertyArrival.WaitAsync(op, () => op.Progress == 0.25);
             titleMidRun = MainViewModel.ComposeWindowTitle(op);
             await gate.Task;
         }, "Splitting…");
@@ -133,6 +135,53 @@ public sealed class MainViewModelWindowTitleTests
             "with no verb the lead is just '{pct}%' — never a stray leading space where the verb would be");
         titleMidRun.Should().EndWith("— " + MainViewModel.BaseTitle,
             "the base title still trails, verb or no verb");
+    }
+
+    // T-334: the same scenario with the progress callback held back, as a loaded machine holds it back. The test waits for the
+    // value to arrive, so a late callback only makes it slower.
+    [Fact]
+    [Trait("serves-spec", "SPEC-015")]
+    public async Task Compose_EmptyVerb_WaitsForAProgressCallbackThatIsHeldBack()
+    {
+        var op = new OperationViewModel();
+        var gate = new TaskCompletionSource();
+        var titleMidRun = string.Empty;
+        var usual = SynchronizationContext.Current;
+        SynchronizationContext.SetSynchronizationContext(new HeldBackProgressContext(TimeSpan.FromMilliseconds(200)));
+        try
+        {
+            var run = op.RunAsync(async (progress, _) =>
+            {
+                op.StatusText = string.Empty;
+                progress.Report(0.25);
+                await PropertyArrival.WaitAsync(op, () => op.Progress == 0.25);
+                titleMidRun = MainViewModel.ComposeWindowTitle(op);
+                await gate.Task;
+            }, "Splitting…");
+
+            gate.SetResult();
+            await run;
+        }
+        finally
+        {
+            SynchronizationContext.SetSynchronizationContext(usual);
+        }
+
+        titleMidRun.Should().StartWith("25%");
+    }
+
+    /// <summary>Holds back what <c>Progress&lt;double&gt;</c> posts (its state is the boxed value); everything else runs at once.</summary>
+    private sealed class HeldBackProgressContext : SynchronizationContext
+    {
+        private readonly TimeSpan _delay;
+
+        public HeldBackProgressContext(TimeSpan delay) => _delay = delay;
+
+        public override void Post(SendOrPostCallback d, object? state)
+        {
+            var wait = state is double ? _delay : TimeSpan.Zero;
+            _ = Task.Delay(wait).ContinueWith(_ => d(state), TaskScheduler.Default);
+        }
     }
 
     [Fact]
@@ -149,12 +198,12 @@ public sealed class MainViewModelWindowTitleTests
         {
             // 0.005 → 0.5% → rounded AWAY FROM ZERO to 1% (banker's rounding would show 0%).
             progress.Report(0.005);
-            await Task.Delay(20);
+            await PropertyArrival.WaitAsync(op, () => op.Progress == 0.005);
             tinyFraction = MainViewModel.ComposeWindowTitle(op);
 
             // Out of range → clamped to 1.0 before the ×100.
             progress.Report(1.5);
-            await Task.Delay(20);
+            await PropertyArrival.WaitAsync(op, () => op.Progress == 1.0);
             aboveOne = MainViewModel.ComposeWindowTitle(op);
 
             await gate.Task;

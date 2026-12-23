@@ -204,7 +204,7 @@ public sealed class MainViewModelSpecGapTests
         {
             vm.Split.Operation.StatusText = "Splitting… (4 parts)";
             progress.Report(0.5);
-            await Task.Delay(20);
+            await PropertyArrival.WaitAsync(vm.Split.Operation, () => vm.Split.Operation.Progress == 0.5);
             captionMidRun = vm.CaptionTitle;
             windowMidRun = vm.WindowTitle;
             await gate.Task;

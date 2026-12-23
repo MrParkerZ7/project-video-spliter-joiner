@@ -131,7 +131,7 @@ public sealed class MainViewModelBulkTabRoutingTests
         {
             bulk.Operation.StatusText = "Trimming… (2)";
             progress.Report(0.5);
-            await Task.Delay(20);
+            await PropertyArrival.WaitAsync(bulk.Operation, () => bulk.Operation.Progress == 0.5);
             titleMidRun = vm.WindowTitle;
             await gate.Task;
         }, "Trimming…");
