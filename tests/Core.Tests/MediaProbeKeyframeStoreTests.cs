@@ -136,6 +136,30 @@ public sealed class MediaProbeKeyframeStoreTests : IDisposable
         runner.TotalCalls.Should().Be(0);
     }
 
+    // T-340: where a stream copy starts is the first time in the FILE from its first keyframe on, not the smallest keyframe time: a file
+    // whose clock starts again (two recordings joined), and one that starts between keyframes with a first keyframe that has no time.
+    [Trait("serves-spec", "SPEC-004")]
+    [Theory]
+    [InlineData("3.9__ 4K 4.1__ 6K 0K 2K", 4.0)]
+    [InlineData("3.9__ -K 4.1__ 0K 2K 4K 6K", 4.1)]
+    [InlineData("-K -K", null)]
+    public async Task Where_a_stream_copy_starts_is_read_in_file_order_and_kept_with_the_list(string packets, double? expected)
+    {
+        var json = "{\"packets\":[" + string.Join(",", packets.Split(' ').Select(p =>
+            p[0] == '-' ? "{\"flags\":\"K__\"}" : $"{{\"pts_time\":\"{p[..p.IndexOfAny(new[] { 'K', '_' })]}\",\"flags\":\"{(p.EndsWith('K') ? "K__" : "___")}\"}}")) + "]}";
+        var file = NewFile("joined.mkv");
+        var first = new MediaProbe(new ScanRunner { Packets = json }, Store());
+        await first.ProbeAsync(file);
+        var scanned = await first.GetKeyframesAndCopyStartAsync(file);
+        scanned.CopyStart.Should().Be(expected is { } e ? Seconds(e) : null);
+
+        var runner = new ScanRunner { Packets = json };
+        var kept = await new MediaProbe(runner, Store()).GetKeyframesAndCopyStartAsync(file);
+        kept.Keyframes.Should().Equal(scanned.Keyframes);
+        kept.CopyStart.Should().Be(scanned.CopyStart);
+        runner.TotalCalls.Should().Be(0, "it is kept with the list");
+    }
+
     // ---- what is not kept -------------------------------------------------------------------
 
     [Trait("serves-spec", "SPEC-004")]

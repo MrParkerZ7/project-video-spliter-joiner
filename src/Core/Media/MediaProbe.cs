@@ -29,6 +29,14 @@ public interface IMediaProbe
     Task<IReadOnlyList<TimeSpan>> GetKeyframesAsync(string path, CancellationToken ct = default);
 
     /// <summary>
+    /// The keyframes of <see cref="GetKeyframesAsync"/> with, from the same scan, the time a stream copy of the video starts at (T-340):
+    /// the first presentation time in the FILE from its first keyframe on. That is the list's first, unless the clock drops below it later
+    /// in the file (two recordings joined byte for byte) or the first keyframe has no time. Null when the probe cannot say.
+    /// </summary>
+    async Task<(IReadOnlyList<TimeSpan> Keyframes, TimeSpan? CopyStart)> GetKeyframesAndCopyStartAsync(string path, CancellationToken ct = default) =>
+        (await GetKeyframesAsync(path, ct).ConfigureAwait(false), null);
+
+    /// <summary>
     /// Snap <paramref name="requested"/> to the nearest entry in <paramref name="keyframes"/>.
     /// Ties resolve to the EARLIER keyframe. A request past the last keyframe clamps to the
     /// last; before the first clamps to the first.
@@ -237,7 +245,11 @@ public sealed class MediaProbe : IMediaProbe, IVideoFrameProbe, ISeekLandingProb
     }
 
     /// <inheritdoc />
-    public async Task<IReadOnlyList<TimeSpan>> GetKeyframesAsync(string path, CancellationToken ct = default)
+    public async Task<IReadOnlyList<TimeSpan>> GetKeyframesAsync(string path, CancellationToken ct = default) =>
+        (await GetKeyframesAndCopyStartAsync(path, ct).ConfigureAwait(false)).Keyframes;
+
+    /// <inheritdoc />
+    public async Task<(IReadOnlyList<TimeSpan> Keyframes, TimeSpan? CopyStart)> GetKeyframesAndCopyStartAsync(string path, CancellationToken ct = default)
     {
         if (string.IsNullOrWhiteSpace(path))
         {
@@ -249,7 +261,8 @@ public sealed class MediaProbe : IMediaProbe, IVideoFrameProbe, ISeekLandingProb
             throw new FileNotFoundException("Cannot read keyframes; file does not exist.", path);
         }
 
-        return (await ScanAsync(path, ct).ConfigureAwait(false)).Keyframes;
+        var scan = await ScanAsync(path, ct).ConfigureAwait(false);
+        return (scan.Keyframes, scan.CopyStart);
     }
 
     /// <summary>This file version's scan: the one in memory, else the one shared scan in flight or started now.</summary>
@@ -358,6 +371,7 @@ public sealed class MediaProbe : IMediaProbe, IVideoFrameProbe, ISeekLandingProb
         }
 
         IReadOnlyList<KeyframeSeekPoint> seekPoints = Array.Empty<KeyframeSeekPoint>();
+        TimeSpan? copyStart = null; // only packets tell: a sample table is read for a file of one edit, whose times only go up
         var packetQueryFailed = false;
 
         // Then (T-031): read keyframe PACKETS at the demux level — no frame decoding, so the
@@ -374,6 +388,7 @@ public sealed class MediaProbe : IMediaProbe, IVideoFrameProbe, ISeekLandingProb
                     LastScanPath = KeyframeScanPath.Packets;
                     result = packets.Keyframes;
                     seekPoints = packets.SeekPoints;
+                    copyStart = packets.CopyStart;
                 }
             }
             catch (FfprobeException)
@@ -390,7 +405,7 @@ public sealed class MediaProbe : IMediaProbe, IVideoFrameProbe, ISeekLandingProb
         }
 
         // Success only: promote to the durable cache so repeat calls are cheap.
-        var scan = new KeyframeScan(result, seekPoints);
+        var scan = new KeyframeScan(result, seekPoints, copyStart);
         _keyframeCache.Set(cacheKey, scan);
 
         // T-200: keep it for the next run, when it is worth keeping. A sample-table list already costs milliseconds. A packet
@@ -470,7 +485,7 @@ public sealed class MediaProbe : IMediaProbe, IVideoFrameProbe, ISeekLandingProb
     {
         var json = await _ffprobe.RunJsonAsync(PacketScanArgs(path), ct).ConfigureAwait(false);
         var root = JsonDeserialize<FfprobePacketsRoot>(json);
-        return new KeyframeScan(KeyframeTimes(root).ToList().AsReadOnly(), SeekPoints(root));
+        return new KeyframeScan(KeyframeTimes(root).ToList().AsReadOnly(), SeekPoints(root), CopyStart(root));
     }
 
     /// <inheritdoc />
@@ -509,6 +524,24 @@ public sealed class MediaProbe : IMediaProbe, IVideoFrameProbe, ISeekLandingProb
         }
 
         return points.Select(p => new KeyframeSeekPoint(p.Key, p.Value)).ToList().AsReadOnly();
+    }
+
+    /// <summary>
+    /// The first presentation time in the file from its first keyframe packet on (T-340): what ffmpeg's segment muxer counts from. A stream
+    /// copy drops the packets before that keyframe, and the muxer takes the first time it is given, the next packet's when the keyframe
+    /// has none (a damaged program stream).
+    /// </summary>
+    private static TimeSpan? CopyStart(FfprobePacketsRoot? root)
+    {
+        foreach (var p in (root?.Packets ?? Enumerable.Empty<FfprobePacket>()).SkipWhile(p => !IsKeyframeFlag(p.Flags)))
+        {
+            if (TryParseSeconds(p.PtsTime, out var t))
+            {
+                return t;
+            }
+        }
+
+        return null;
     }
 
     /// <summary>

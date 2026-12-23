@@ -23,6 +23,9 @@ goal; `0.1.0` is the first end-to-end, shippable cut.
   restore.
 
 ### Fixed
+- **A recording that starts mid-stream is split where you asked.** A TV or stream capture (`.ts`, and the same in `.mkv`, `.mov` or
+  `.mpg`) often begins between two keyframes. Split into all its parts, every part after the first began one keyframe late, up to
+  several seconds, or the split failed. The parts now start on their keyframe. Exporting only some parts was already right.
 - **An Exact cut keeps every sound track as your file has it.** A video with two different sound tracks (AAC stereo beside
   AC-3 5.1, as HandBrake's passthrough presets write) came out with the second track broken, reported as done. Exact cuts also
   repeated about a tenth of a second of sound shortly after the start. The sound is now copied, not re-encoded.

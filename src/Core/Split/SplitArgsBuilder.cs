@@ -35,7 +35,7 @@ public static class SplitArgsBuilder
     /// <para><b>The muxer's time base (T-219).</b> ffmpeg's segment muxer counts <c>-segment_times</c> from the first
     /// packet of its reference (video) stream and starts a segment at the first keyframe whose pts is at or after
     /// <c>time + that first pts − delta</c>, comparing in microseconds (libavformat <c>segment.c</c>). So the caller
-    /// passes each boundary as keyframe time − the video stream's start (<see cref="SplitEngine"/> does), and a
+    /// passes each boundary as keyframe time − the first keyframe's (<see cref="SplitEngine"/> does; T-340), and a
     /// <paramref name="segmentTimeDelta"/> of half a frame: without it a keyframe whose pts rounds a fraction of a
     /// microsecond below the target is skipped and the part ends one GOP late (every B-frame H.264/HEVC source, whose
     /// first packet sits a frame or two after zero). Half a frame can never reach an earlier keyframe, because keyframes

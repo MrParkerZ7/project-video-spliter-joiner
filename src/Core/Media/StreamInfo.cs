@@ -21,8 +21,8 @@ namespace VideoSplitJoiner.Core.Media;
 /// <param name="StartTime">
 /// ffprobe's per-stream <c>start_time</c> (the stream's first timestamp, in the file's own time base), or null when
 /// absent or unparsable. It can differ from the format's <see cref="MediaInfo.StartTime"/>, which is the earliest
-/// stream's: on a TS the video typically starts after the audio. The segment muxer counts its split times from the
-/// first video packet, so the split engine converts keyframe times by the video stream's start (T-219).
+/// stream's: on a TS the video typically starts after the audio. The split engine counts from
+/// it only when the file has no keyframe list (T-219, T-340).
 /// </param>
 /// <param name="VideoDelay">
 /// ffprobe <c>has_b_frames</c>: how many frames the decoder holds back to put them in order (0 with no reordering), or null when

@@ -251,6 +251,43 @@ public sealed class LosslessBoundaryFixtures : IDisposable
                     return path;
                 }
 
+            // T-340: recordings that start between two keyframes, as a capture of a running broadcast does: 16 s of picture with a 4 s GOP
+            // whose first 2 s are cut off with -copyinkf, so the pictures before the first keyframe are in the file and cannot be decoded.
+            // The video starts at 1.734 s and its keyframes are at 3.867 + 4k s; in the wrapped one the clock passes 2^33 on the way.
+            case "midgopsource":
+                return await SmartCutJointIntegrityTests.MakeFixtureAsync(
+                    Dir, "midsource.ts", 16, 30, "-c:v", "libx264", "-g", "120", "-keyint_min", "120", "-sc_threshold", "0");
+            case "midgop":
+                return await MidGopAsync("midgop.ts");
+            case "midgopwrap":
+                return await MidGopAsync("midgopwrap.ts", "-output_ts_offset", "95441");
+            case "midgopmkv":
+                return await MidGopAsync("midgop.mkv");
+
+            // T-340 review: two recordings joined byte for byte (copy /b), the second starting at an earlier time than the first: the
+            // first's keyframes are at 2.46 + 2k s, the second's at 1.47 + 2k s, so the smallest keyframe time is not the first in the file.
+            case "tsjoined":
+                {
+                    var second = await GetAsync("ts");
+                    var first = await RemuxAsync(second, "tslate.ts", "-output_ts_offset", "1");
+                    var path = Path.Combine(Dir, "tsjoined.ts");
+                    await File.WriteAllBytesAsync(path, (await File.ReadAllBytesAsync(first)).Concat(await File.ReadAllBytesAsync(second)).ToArray());
+                    return path;
+                }
+
+            // T-340: "negkf" with a first GOP (5 s) longer than the others (1 s), re-cut 4.4 s in: keyframes at -4.4, 0.6, 1.6, 2.6 ... s.
+            case "negkflong":
+                {
+                    var whole = await SmartCutJointIntegrityTests.MakeFixtureAsync(
+                        Dir, "longfirst.mp4", 12, 30, "-c:v", "libx264", "-force_key_frames", "0,5,6,7,8,9,10,11", "-g", "600", "-sc_threshold", "0");
+                    var path = Path.Combine(Dir, "negkflong.mp4");
+                    var run = await Runner().RunAsync(FfmpegArgs.ForFfmpeg()
+                        .Raw("-y", "-loglevel", "error", "-ss", "4.4").Input(whole)
+                        .Raw("-map", "0", "-c", "copy", "-avoid_negative_ts", "disabled").Output(path));
+                    run.ExitCode.Should().Be(0, run.StdErrText);
+                    return path;
+                }
+
             // T-280: a burst-style file (a screen recording, a security camera clip, a timelapse): 30 s of testsrc at 30 fps of which the
             // first 30 frames of every 300 are kept (bursts of 1 s at 0, 10 and 20 s, each followed by 9 s of nothing), x264 -g 30 with
             // three B-frames (has_b_frames 2), AAC. The first packets of each burst carry decoding times from the previous burst's last
@@ -409,6 +446,17 @@ public sealed class LosslessBoundaryFixtures : IDisposable
         var path = Path.Combine(Dir, name);
         var run = await Runner().RunAsync(FfmpegArgs.ForFfmpeg()
             .Raw("-y", "-loglevel", "error").Input(source).Raw("-map", "0", "-c", "copy").Raw(outputOptions).Output(path));
+        run.ExitCode.Should().Be(0, run.StdErrText);
+        return path;
+    }
+
+    /// <summary>T-340: "midgopsource" from 2 s in, its pictures before the next keyframe kept (<c>-copyinkf</c>).</summary>
+    private async Task<string> MidGopAsync(string name, params string[] outputOptions)
+    {
+        var path = Path.Combine(Dir, name);
+        var run = await Runner().RunAsync(FfmpegArgs.ForFfmpeg()
+            .Raw("-y", "-loglevel", "error", "-ss", "2").Input(await GetAsync("midgopsource"))
+            .Raw("-map", "0", "-c", "copy", "-copyinkf").Raw(outputOptions).Output(path));
         run.ExitCode.Should().Be(0, run.StdErrText);
         return path;
     }
@@ -693,6 +741,70 @@ public sealed class LosslessBoundaryIntegrationTests : IClassFixture<LosslessBou
         var (checks, _) = await FullSplitAsync(src, cut1, cut2);
 
         AssertEveryPartExact(checks);
+    }
+
+    // serves-spec: SPEC-001#I67 - T-340 repro: a recording that starts between two keyframes. A stream copy drops the pictures before
+    // the first keyframe, so the muxer counts from that keyframe; shipped code counted from the video stream's start, 2.13 s earlier,
+    // and every part but the first began one GOP late (part 1 held 240 pictures for 120), or, with a cut on the last keyframe as here,
+    // the split failed ("got fewer segments than planned").
+    [Trait("serves-spec", "SPEC-001")]
+    [SkippableTheory]
+    [InlineData("midgop", 7.9, 11.9)]
+    [InlineData("midgopwrap", 4.7, 8.7)]
+    [InlineData("midgopmkv", 6.5, 10.5)]
+    public async Task FullSplit_OfAFileThatStartsBetweenKeyframes_EachPartStartsOnItsKeyframe_AndHoldsItsPlannedFrames(string shape, double cut1, double cut2)
+    {
+        RequireBinaries();
+        var src = await _fx.GetAsync(shape);
+        var probe = Probe();
+        var info = (await probe.ProbeAsync(src)).Should().BeOfType<ProbeResult.ProbeSucceeded>().Which.Info;
+        ((await probe.GetKeyframesAsync(src))[0] - info.VideoStreams[0].StartTime!.Value).Should().BeGreaterThan(
+            S(2), "precondition: the first keyframe is later than the video's start");
+
+        var (checks, _) = await FullSplitAsync(src, cut1, cut2);
+
+        checks.Select(c => c.PlannedFrames).Take(2).Should().Equal(new[] { 120, 120 }, "precondition: a part is one 4 s GOP");
+        AssertEveryPartExact(checks);
+    }
+
+    // serves-spec: SPEC-001#I67 - T-340, the other way round: the first keyframe is 4.4 s BEFORE the video's start (an MP4 re-cut without
+    // shifting its timestamps, its edit list hides them), and it is the first packet the muxer gets. Shipped code's times were 4.4 s too
+    // early, more than the GOPs that follow, so part 2 began at 0.6 s for 3.6 s. The pictures the source hides are packets of part 1
+    // all the same, so only the later parts are counted here.
+    [Trait("serves-spec", "SPEC-001")]
+    [SkippableFact]
+    public async Task FullSplit_WhenTheFirstKeyframeIsFarBeforeZero_TheLaterPartsStartOnTheirKeyframe()
+    {
+        RequireBinaries();
+        var src = await _fx.GetAsync("negkflong");
+        (await Probe().GetKeyframesAsync(src))[0].Should().BeLessThan(S(-4), "precondition: the first keyframe is far before zero");
+
+        var (checks, _) = await FullSplitAsync(src, 3.6, 5.6);
+
+        AssertEveryPartExact(checks.Skip(1).ToList());
+    }
+
+    // serves-spec: SPEC-001#I67 - T-340 review: a file whose clock starts again, cut inside its first recording. It was split right before
+    // T-340, and counting from the smallest keyframe time of the file (the second recording's) made part 1 one GOP too long.
+    [Trait("serves-spec", "SPEC-001")]
+    [SkippableFact]
+    public async Task FullSplit_OfTwoRecordingsJoined_CutsTheFirstOneOnItsKeyframes()
+    {
+        RequireBinaries();
+        var src = await _fx.GetAsync("tsjoined");
+        var probe = Probe();
+        var (keyframes, first) = await probe.GetKeyframesAndCopyStartAsync(src);
+        first.Should().NotBeNull();
+        (first!.Value - keyframes[0]).Should().BeGreaterThan(S(0.5), "precondition: the first keyframe in the file is not the smallest time");
+        var cuts = new[] { first.Value + S(2), first.Value + S(6) };
+        cuts.Should().BeSubsetOf(keyframes, "precondition: both cuts are keyframes of the first recording");
+        var source = await LosslessBoundary.FramesAsync(src, _dir);
+
+        var result = await Engine(probe).SplitAsync(new SplitRequest(src, cuts, Path.Combine(_dir, "joined")));
+
+        (await LosslessBoundary.CountFramesAsync(result.Segments[0].Path)).Should().Be(60);
+        (await LosslessBoundary.CountFramesAsync(result.Segments[1].Path)).Should().Be(120);
+        (await LosslessBoundary.FramesAsync(result.Segments[1].Path, _dir))[0].Hash.Should().Be(source[60].Hash);
     }
 
     // serves-spec: SPEC-001#I7 - T-233 repro: a cut near the very start of a TS snaps to the file's FIRST keyframe (1.47 s, a source pts;

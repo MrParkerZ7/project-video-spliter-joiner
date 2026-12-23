@@ -184,11 +184,11 @@ public sealed class LosslessBoundaryTests
         SplitEngine.HalfFrameDelta(fps).Should().Be(TimeSpan.Zero);
     }
 
-    // serves-spec: SPEC-001#I67 — the muxer's boundaries are keyframe − video start, clamped at 0; a zero start leaves
+    // serves-spec: SPEC-001#I67 — the boundaries are keyframe − origin, clamped at 0; a zero origin leaves
     // the plan's list unchanged.
     [Trait("serves-spec", "SPEC-001")]
     [Fact]
-    public void ToMuxerSegmentTimes_SubtractsTheVideoStart_AndClampsAtZero()
+    public void ToMuxerSegmentTimes_SubtractsTheOrigin_AndClampsAtZero()
     {
         SplitEngine.ToMuxerSegmentTimes(new[] { S(3), S(6) }, TimeSpan.Zero).Should().Equal(S(3), S(6));
         SplitPlanner.ToSegmentTimes(SplitEngine.ToMuxerSegmentTimes(new[] { S(3.466667), S(5.466667) }, S(1.466667)))
@@ -296,11 +296,11 @@ public sealed class LosslessBoundaryTests
         }
     }
 
-    // serves-spec: SPEC-001#I67 — on a TS the muxer counts from the VIDEO stream's start (1.466667 s), not the format's
+    // serves-spec: SPEC-001#I67 — on a TS the muxer counts from the first keyframe (1.466667 s, the video's start), not the format's start
     // (1.443444 s, the audio's): keyframes 3.466667 and 5.466667 become 2 and 4.
     [Trait("serves-spec", "SPEC-001")]
     [Fact]
-    public async Task FullSplit_OnTs_ConvertsTheSegmentTimesByTheVideoStart()
+    public async Task FullSplit_OnTs_CountsTheSegmentTimesFromTheVideo_NotTheFormatStart()
     {
         var info = Info(S(10.023223), S(1.443444), Video(avg: 30, start: S(1.466667)), Audio(S(1.443444)));
 
@@ -323,19 +323,93 @@ public sealed class LosslessBoundaryTests
         tokens.Should().NotContain("-segment_time_delta");
     }
 
-    // serves-spec: SPEC-001#I67 + I58 — with a format StartTime of 1.445333 s and no video start, the muxer's times
-    // are the keyframes minus 1.445333, and the per-part progress boundaries are that same list: a runner time= just
-    // past the first converted boundary (2.021334 s) reports part 2, not part 1 (the unconverted 3.466667 s would).
+    // serves-spec: SPEC-001#I67 — T-340: the muxer counts from the first packet it gets, which is the first keyframe, whether the
+    // video stream starts before it (a recording that starts between keyframes: 1.734144 s against 3.867478 s) or after it (an MP4
+    // whose first keyframe is hidden before zero: 0 against -4.4 s).
+    [Trait("serves-spec", "SPEC-001")]
+    [Theory]
+    [InlineData(1.734144, new[] { 3.867478, 7.867478, 11.867478, 15.867478 }, 7.9, 15.9, "4,12")]
+    [InlineData(-1.4278, new[] { 0.705533, 4.705533, 8.705533, 12.705533 }, 4.7, 8.7, "4,8")]
+    [InlineData(0.0, new[] { -4.4, 0.6, 1.6, 2.6, 3.6, 4.6, 5.6 }, 3.6, 5.6, "8,10")]
+    public async Task FullSplit_CountsTheSegmentTimesFromTheFirstKeyframe(
+        double videoStart, double[] keyframes, double cut1, double cut2, string expected)
+    {
+        var info = Info(S(20), S(videoStart), Video(avg: 30, start: S(videoStart)), Audio(S(videoStart)));
+
+        var runner = await FullSplitAsync(info, keyframes.Select(S).ToList(), cut1, cut2);
+
+        ValueAfter(runner.Runs.Single().Tokens, "-segment_times").Should().Be(expected);
+    }
+
+    // serves-spec: SPEC-001#I67 — T-340 review: the first keyframe is the one that is first in the FILE. Two recordings joined byte for byte
+    // have a clock that starts again, so the smallest time of the sorted list can belong to the second one (1.466667 s here), and
+    // counted from that every cut landed late. A probe that cannot say which is first leaves the list's first.
+    [Trait("serves-spec", "SPEC-001")]
+    [Theory]
+    [InlineData(1.7, "2,6")]
+    [InlineData(null, "2.233333,6.233333")]
+    public async Task FullSplit_OfAFileWhoseClockStartsAgain_CountsFromWhereAStreamCopyStarts(double? copyStart, string expected)
+    {
+        using var ws = new Workspace();
+        var info = Info(S(20), S(1.466667), Video(avg: 30, start: S(1.466667)));
+        var keyframes = new[] { 1.466667, 1.7, 3.466667, 3.7, 5.466667, 5.7, 7.466667, 7.7, 9.466667, 9.7 }.Select(S).ToList();
+        var runner = new RecordingTimingRunner();
+
+        await new SplitEngine(runner, new FixedInfoProbe(info, keyframes, copyStart is { } c ? S(c) : null)).SplitAsync(
+            new SplitRequest(ws.Input, new[] { S(3.7), S(7.7) }, ws.OutDir));
+
+        ValueAfter(runner.Runs.Single().Tokens, "-segment_times").Should().Be(expected);
+    }
+
+    // serves-spec: SPEC-001#I67 (boundary) — with no keyframe list the first keyframe is not known: the video stream's start.
     [Trait("serves-spec", "SPEC-001")]
     [Fact]
-    public async Task FullSplit_OnTs_PartProgressBoundaries_AreTheConvertedSegmentTimes()
+    public async Task FullSplit_WithoutAKeyframeList_ConvertsByTheVideoStart()
+    {
+        var info = Info(S(10.023223), S(1.443444), Video(avg: 30, start: S(1.466667)), Audio(S(1.443444)));
+
+        var runner = await FullSplitAsync(info, Array.Empty<TimeSpan>(), 3.466667, 5.466667);
+
+        ValueAfter(runner.Runs.Single().Tokens, "-segment_times").Should().Be("2,4");
+    }
+
+    // serves-spec: SPEC-001#I67 + I58 — T-340: ffmpeg's time= counts from the file's start, not from the first keyframe, so the per-part
+    // progress keeps boundaries of its own: on a recording whose first keyframe is 2.467478 s after the format's start, the muxer cuts
+    // at 4 s of its own count while time= is 6.467478 there (measured: part 2's file was opened between 6.38 and 6.52). Not counted from the
+    // video's start (1.734144 s) either, which is later than the sound's.
+    [Trait("serves-spec", "SPEC-001")]
+    [Fact]
+    public async Task FullSplit_OfAFileThatStartsBetweenKeyframes_KeepsThePartProgressOnTheFilesOwnTime()
+    {
+        using var ws = new Workspace();
+        var duration = S(18.467477);
+        var info = Info(duration, S(1.4), Video(avg: 30, start: S(1.734144)), Audio(S(1.4)));
+        var keyframes = new[] { 3.867478, 7.867478, 11.867478, 15.867478 }.Select(S).ToList();
+        double At(double seconds) => seconds / duration.TotalSeconds;
+        var runner = new RecordingTimingRunner(At(4.1), At(6.4), At(6.5), At(10.4), At(10.5));
+        var samples = new List<PartProgress>();
+
+        await new SplitEngine(runner, new FixedInfoProbe(info, keyframes)).SplitAsync(
+            new SplitRequest(ws.Input, new[] { S(7.9), S(11.9) }, ws.OutDir),
+            partProgress: new CollectingProgress<PartProgress>(samples.Add));
+
+        ValueAfter(runner.Runs.Single().Tokens, "-segment_times").Should().Be("4,8");
+        samples.Take(5).Select(p => p.PartIndex).Should().Equal(1, 1, 2, 2, 3);
+    }
+
+    // serves-spec: SPEC-001#I67 + I58 — with a format StartTime of 1.445333 s and no video start, the per-part progress
+    // boundaries are the keyframes minus 1.445333: a runner time= just past the first of them (2.021334 s) reports part 2,
+    // not part 1 (the unconverted 3.466667 s would). The muxer's own times count from the first keyframe (T-340).
+    [Trait("serves-spec", "SPEC-001")]
+    [Fact]
+    public async Task FullSplit_OnTs_PartProgressBoundaries_CountFromTheFilesStart()
     {
         using var ws = new Workspace();
         var duration = S(10.023223);
         var info = Info(duration, S(1.445333), Video(avg: 30));
         double At(double seconds) => seconds / duration.TotalSeconds;
 
-        // Just before / just after each converted boundary (2.021334 and 4.021334).
+        // Just before / just after each boundary (2.021334 and 4.021334).
         var runner = new RecordingTimingRunner(At(2.0), At(2.05), At(4.0), At(4.05));
         var samples = new List<PartProgress>();
         await new SplitEngine(runner, new FixedInfoProbe(info, TsKeyframes)).SplitAsync(
@@ -345,9 +419,9 @@ public sealed class LosslessBoundaryTests
             status: null,
             partProgress: new CollectingProgress<PartProgress>(samples.Add));
 
-        ValueAfter(runner.Runs.Single().Tokens, "-segment_times").Should().Be("2.021334,4.021334");
+        ValueAfter(runner.Runs.Single().Tokens, "-segment_times").Should().Be("2,4");
         samples.Take(4).Select(p => p.PartIndex).Should().Equal(new[] { 1, 2, 2, 3 },
-            "the PartAt boundaries are the converted -segment_times, token for token");
+            "the boundaries are on the clock ffmpeg's time= counts by");
         samples[^1].Should().Be(new PartProgress(3, 3, 1.0));
     }
 
@@ -625,8 +699,11 @@ internal sealed class FixedInfoProbe : IMediaProbe
     private readonly IReadOnlyList<TimeSpan> _keyframes;
     private readonly MediaProbe _real = new(new FakeFfprobeRunner("{}"));
 
-    public FixedInfoProbe(MediaInfo info, IReadOnlyList<TimeSpan> keyframes)
+    private readonly TimeSpan? _copyStart;
+
+    public FixedInfoProbe(MediaInfo info, IReadOnlyList<TimeSpan> keyframes, TimeSpan? copyStart = null)
     {
+        _copyStart = copyStart;
         _info = info;
         _keyframes = keyframes;
     }
@@ -636,6 +713,9 @@ internal sealed class FixedInfoProbe : IMediaProbe
 
     public Task<IReadOnlyList<TimeSpan>> GetKeyframesAsync(string path, CancellationToken ct = default) =>
         Task.FromResult(_keyframes);
+
+    public Task<(IReadOnlyList<TimeSpan> Keyframes, TimeSpan? CopyStart)> GetKeyframesAndCopyStartAsync(string path, CancellationToken ct = default) =>
+        Task.FromResult((_keyframes, _copyStart));
 
     public KeyframeSnap SnapToNearestKeyframe(IReadOnlyList<TimeSpan> keyframes, TimeSpan requested) =>
         _real.SnapToNearestKeyframe(keyframes, requested);

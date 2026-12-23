@@ -142,8 +142,11 @@ public sealed class SplitEngine : ISplitEngine
         // REUSED here — this call awaits that running scan or hits its cached result rather than
         // launching a SECOND full ffprobe pass. Zero redundant scan when the UI already has (or is
         // computing) the keyframes.
-        var keyframes = await _probe.GetKeyframesAsync(req.InputPath, ct).ConfigureAwait(false);
+        var (keyframes, copyStart) = await _probe.GetKeyframesAndCopyStartAsync(req.InputPath, ct).ConfigureAwait(false);
         var averageGop = _probe.AverageGop(keyframes);
+
+        // T-340: where the segment muxer's time base starts, null when no keyframe is known.
+        copyStart = keyframes.Count == 0 ? null : copyStart ?? keyframes[0];
 
         // --- Plan (pure): validate cuts, snap, build contiguous ranges. ---
         var plan = SplitPlanner.Plan(
@@ -208,13 +211,13 @@ public sealed class SplitEngine : ISplitEngine
             // path). A strict SUBSET → the per-segment -ss/-to copy path, one ffmpeg run per selected
             // part, so ONLY the chosen ranges are written.
             // T-219: both paths convert the plan's source timestamps to ffmpeg's time base from the probe made above
-            // (the muxer by the video stream's start, the per-segment seek by the format's start_time).
+            // (the muxer by the first keyframe, the per-segment seek by the format's start_time).
             // T-337: not the muxer for an ASF file. The muxer cuts on no packet without a presentation time, and a .wmv with a video
             // delay (Windows' own encoder writes one) has none, so it came out as one file. Without a keyframe list (sound only, a cover
             // stored before the video) a part cannot be cut at one, and the muxer is still the better of the two.
             var warnings = new List<string>(plan.Warnings);
             var produced = isFullSet && (keyframes.Count == 0 || !SplitArgsBuilder.IsAsfContainer(ok.Info.Container))
-                ? await ExtractAllViaSegmentMuxer(req, plan, ok.Info, duration, tempDir, progress, partProgress, ct).ConfigureAwait(false)
+                ? await ExtractAllViaSegmentMuxer(req, plan, ok.Info, copyStart, duration, tempDir, progress, partProgress, ct).ConfigureAwait(false)
                 : await ExtractSelectedPerSegment(
                     req, selected, plan.Segments.Count, fileDuration, ok.Info, keyframes, warnings,
                     tempDir, progress, partProgress, ct).ConfigureAwait(false);
@@ -320,13 +323,15 @@ public sealed class SplitEngine : ISplitEngine
     /// destinations. T-219: the boundaries are handed to the muxer in its own time base
     /// (<see cref="ToMuxerSegmentTimes"/>) with a half-frame tolerance (<see cref="HalfFrameDelta"/>), so on a
     /// B-frame source or one whose video does not start at 0 every part starts on its planned keyframe. (A cut on
-    /// the first keyframe of a source whose video starts after 0 would convert to 0, which the muxer does not cut at; the planner
-    /// drops such a cut, SPEC-001 I7, so no boundary at 0 reaches the muxer: T-233.)
+    /// the first keyframe would convert to 0, which the muxer does not cut at; the planner
+    /// drops such a cut, SPEC-001 I7, so no boundary at 0 reaches the muxer: T-233.) <paramref name="copyStart"/> is the time a
+    /// stream copy of the video starts at, null when no keyframe is known: it is where the muxer's time base starts (T-340).
     /// </summary>
     private async Task<IReadOnlyList<(PlannedSegment Planned, string TempFile)>> ExtractAllViaSegmentMuxer(
         SplitRequest req,
         SplitPlan plan,
         MediaInfo info,
+        TimeSpan? copyStart,
         TimeSpan duration,
         string tempDir,
         IProgress<double>? progress,
@@ -338,11 +343,12 @@ public sealed class SplitEngine : ISplitEngine
         // read back below by their real names in the real folder.
         var tempPattern = SplitArgsBuilder.SegmentPattern(tempDir, ext);
 
-        // ONE converted list feeds both the muxer's -segment_times and the per-part progress boundaries below: the
-        // runner's time= counts output time from 0, which is the muxer's time base too (on a TS the unconverted list
-        // would flip the per-part rows about 1.4 s late).
+        // T-340: the muxer counts from the first packet it is handed, and a stream copy drops the video before its first keyframe. That is
+        // the video's start on most files, but a recording can start between two keyframes, and an MP4 can hide its first keyframe before 0.
+        // First in the file, not the smallest time: they differ when the clock starts again inside it (two recordings joined).
         var video = info.VideoStreams.Count > 0 ? info.VideoStreams[0] : null;
-        var segmentTimes = ToMuxerSegmentTimes(plan.InteriorSnappedCuts, video?.StartTime ?? info.StartTime);
+        var origin = video is null ? info.StartTime : copyStart ?? video.StartTime ?? info.StartTime;
+        var segmentTimes = ToMuxerSegmentTimes(plan.InteriorSnappedCuts, origin);
         var delta = HalfFrameDelta(video?.FrameRate);
 
         var args = SplitArgsBuilder.SegmentMuxer(FfmpegInputPath(req), segmentTimes, tempPattern, delta);
@@ -352,8 +358,9 @@ public sealed class SplitEngine : ISplitEngine
         // fraction (elapsed/duration); DERIVE the per-part sample from it — no extra ffmpeg runs.
         // Wrap the overall reporter so each fraction both drives the overall bar (forwarded verbatim)
         // AND is mapped through the pure PartAt(time, boundaries, duration) function to a PartProgress.
+        // Its boundaries are not the muxer's: the runner's time= counts from the format's start, whatever the first keyframe is (T-340).
         var partCount = plan.Segments.Count;
-        var boundaries = segmentTimes;
+        var boundaries = ToMuxerSegmentTimes(plan.InteriorSnappedCuts, info.StartTime);
         IProgress<double>? runnerProgress = progress is null && partProgress is null
             ? null
             : new SyncProgress<double>(fraction =>
@@ -384,21 +391,20 @@ public sealed class SplitEngine : ISplitEngine
     }
 
     /// <summary>
-    /// T-219: the plan's interior keyframe times (source timestamps) in the segment muxer's time base. The muxer counts
-    /// <c>-segment_times</c> from the first packet of its reference stream, the first video stream, so each boundary
-    /// is <c>keyframe − videoStart</c> (clamped at zero). <paramref name="videoStart"/> is the video stream's probed
-    /// <c>start_time</c> — 0 on an ordinary MP4 (so the list is unchanged), 1.47 s on the test suite's TS, 0.021-0.023 s
-    /// on an MP4 or MKV made by a <c>-c copy</c> remux or concat — and the format's start when the stream has none.
-    /// The format's start is not the right base: it is the earliest stream's, and on a TS the audio starts first.
+    /// T-219: the plan's interior keyframe times (source timestamps), counted from <paramref name="origin"/> and clamped at zero.
+    /// For the segment muxer that is the first packet it gets of its reference stream, the first video stream: the file's first keyframe
+    /// (T-340), 0 on an ordinary MP4 (so the list is unchanged), 1.47 s on the test suite's TS, 0.021-0.023 s on an MP4 or MKV made
+    /// by a <c>-c copy</c> remux or concat; with no keyframe list the video stream's probed <c>start_time</c>, or the format's when
+    /// the stream has none. The format's start is not the right base: it is the earliest stream's, and on a TS the audio starts first.
     /// </summary>
-    internal static IReadOnlyList<TimeSpan> ToMuxerSegmentTimes(IReadOnlyList<TimeSpan> interiorSnappedCuts, TimeSpan videoStart)
+    internal static IReadOnlyList<TimeSpan> ToMuxerSegmentTimes(IReadOnlyList<TimeSpan> interiorSnappedCuts, TimeSpan origin)
     {
         ArgumentNullException.ThrowIfNull(interiorSnappedCuts);
 
         var times = new List<TimeSpan>(interiorSnappedCuts.Count);
         foreach (var cut in interiorSnappedCuts)
         {
-            var t = cut - videoStart;
+            var t = cut - origin;
             times.Add(t < TimeSpan.Zero ? TimeSpan.Zero : t);
         }
 
