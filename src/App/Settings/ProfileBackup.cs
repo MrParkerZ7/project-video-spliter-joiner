@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using VideoSplitJoiner.Core.Profiles;
@@ -24,6 +25,11 @@ namespace VideoSplitJoiner.App.Settings;
 /// costs little — an 11-profile backup measured ~0.23–1.1MB at 640 — and removes any question of relative
 /// paths, missing siblings, or zip handling.</para>
 ///
+/// <para><b>Text is written as itself (T-178).</b> The default JSON encoder guards against a file being pasted
+/// into HTML, so it wrote every '+' of a picture as a six-character escape and every non-ASCII letter of a name
+/// as another. This is a local file, so the relaxed encoder is used; it still escapes what JSON requires, and
+/// a backup written with the escapes reads back the same.</para>
+///
 /// <para><b>Import is an upsert, never a wipe.</b> Importing must not be able to cost someone the profiles
 /// they already had — that would make "restore" the most dangerous button in the app. Collisions are the
 /// caller's decision, surfaced through <see cref="ImportPlan"/>, not resolved silently here.</para>
@@ -37,6 +43,7 @@ public static class ProfileBackup
     {
         WriteIndented = true,
         DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
+        Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
     };
 
     // ---- The file shape ---------------------------------------------------------------------------

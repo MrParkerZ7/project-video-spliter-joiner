@@ -479,6 +479,68 @@ public sealed class CutProfilesScenarioTests : IDisposable
         profiles[1].TryGetProperty("imageBase64", out _).Should().BeFalse("a profile with no picture carries no picture field");
     }
 
+    /// <summary>Three bytes whose base64 is "++++", then a few that add a '/' and letters.</summary>
+    private static readonly byte[] PlusHeavyPicture = { 0xFB, 0xEF, 0xBE, 0xFF, 0x00, (byte)'P', (byte)'N', (byte)'G' };
+
+    private const string AwkwardName = "อนิเมะ OP + <ตอน 1> & 'x'";
+
+    [Fact]
+    [Trait("case", "SC-cut-profiles-R81-S2")]
+    [Trait("serves-spec", "SPEC-007")]
+    public void SC_cut_profiles_R81_S2_ThePictureAndTheName_AreWrittenAsThemselves()
+    {
+        var backup = Path.Combine(_dir, "backup.json");
+
+        ProfileBackup.Export(
+            new[] { new CutProfile(AwkwardName, Sec(90), Sec(30), Source("p.png", PlusHeavyPicture)) }, backup);
+
+        var text = File.ReadAllText(backup);
+        text.Should().Contain($"\"name\": \"{AwkwardName}\"", "a reader of the file sees the profile's name");
+        text.Should().Contain("\"imageBase64\": \"++++/wBQTkc=\"", "a '+' costs one byte, not six");
+        text.Should().NotContain("\\u", "nothing in this file needs an escape");
+    }
+
+    /// <summary>
+    /// What the app wrote up to 1.3.0, taken from that code's own output (T-178): the default JSON encoder, with '+',
+    /// '&lt;', '&amp;', the apostrophe and every non-ASCII letter written as a six-character escape.
+    /// </summary>
+    private const string EscapedBackup = """
+        {
+          "version": 1,
+          "exportedUtc": "2026-12-23T07:31:18.2552930Z",
+          "profiles": [
+            {
+              "name": "\u0E2D\u0E19\u0E34\u0E40\u0E21\u0E30 OP \u002B \u003C\u0E15\u0E2D\u0E19 1\u003E \u0026 \u0027x\u0027",
+              "introSeconds": 90,
+              "outroSeconds": 30,
+              "imageBase64": "\u002B\u002B\u002B\u002B/wBQTkc=",
+              "imageExtension": ".png"
+            }
+          ]
+        }
+        """;
+
+    [Fact]
+    [Trait("case", "SC-cut-profiles-R91-S2")]
+    [Trait("serves-spec", "SPEC-007")]
+    public void SC_cut_profiles_R91_S2_ABackupWrittenWithEscapes_StillRestoresByteForByte()
+    {
+        var backup = Path.Combine(_dir, "old.json");
+        File.WriteAllText(backup, EscapedBackup);
+        var settings = new AppSettings(SettingsFile());
+
+        var plan = ProfileBackup.Plan(backup, Array.Empty<CutProfile>());
+        var result = ProfileBackup.Apply(
+            plan, settings, new ProfileThumbnailStore(Path.Combine(_dir, "root")), includeColliding: false);
+
+        result.Should().Be((1, 1));
+        var restored = settings.CutProfiles.Should().ContainSingle().Which;
+        restored.Name.Should().Be(AwkwardName);
+        restored.IntroFromStart.Should().Be(Sec(90));
+        restored.OutroFromEnd.Should().Be(Sec(30));
+        File.ReadAllBytes(restored.ThumbnailPath!).Should().Equal(PlusHeavyPicture);
+    }
+
     [Fact]
     [Trait("case", "SC-cut-profiles-R86-F1")]
     [Trait("serves-spec", "SPEC-007")]

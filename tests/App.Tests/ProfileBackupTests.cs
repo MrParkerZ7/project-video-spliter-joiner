@@ -188,15 +188,15 @@ public sealed class ProfileBackupTests : IDisposable
         var landed = settings.CutProfiles.Single().ThumbnailPath!;
         File.ReadAllBytes(landed).Should().Equal(original, "a 640px picture comes back byte for byte");
 
-        // base64 is 4/3 of the picture, and System.Text.Json's default encoder writes each '+' of it as the
-        // six-character escape (backslash, u, 002B) — five bytes more. Anything past that plus a little JSON is not the picture.
+        // base64 is 4/3 of the picture, each character written as itself (T-178). Anything past that plus a little
+        // JSON is not the picture.
         var backupBytes = new FileInfo(dest).Length;
-        var escapedPlus = CountOf(File.ReadAllText(dest), "\\u002B");
-        var budget = (original.Length + 2) / 3 * 4 + 5L * escapedPlus + 4_096;
+        var budget = (original.Length + 2) / 3 * 4 + 4_096;
+        File.ReadAllText(dest).Should().Contain(Convert.ToBase64String(original), "the picture is written unescaped");
         backupBytes.Should().BeLessThan(
             budget,
-            $"a {original.Length:N0}-byte 640px picture made a {backupBytes:N0}-byte backup " +
-            $"({escapedPlus:N0} '+' escaped); the backup must carry the picture and little else");
+            $"a {original.Length:N0}-byte 640px picture made a {backupBytes:N0}-byte backup; " +
+            "the backup must carry the picture and little else");
         backupBytes.Should().BeLessThan(
             120_000,
             $"one profile with a 640px picture backs up in {backupBytes:N0} bytes. T-172 measured an 11-profile " +
@@ -204,15 +204,25 @@ public sealed class ProfileBackupTests : IDisposable
             "lands far past this bound");
     }
 
-    private static int CountOf(string text, string needle)
+    /// <summary>
+    /// T-178 — the backup's encoder escapes only what JSON requires. These are the characters where a looser encoder
+    /// would show: what it must still escape, a line separator, and a character outside the BMP.
+    /// </summary>
+    [Trait("serves-spec", "SPEC-007")]
+    [Theory]
+    [InlineData("say \"cheese\"")]
+    [InlineData("back\\slash \\u002B")]
+    [InlineData("tab\there\nnew line")]
+    [InlineData("line\u2028separator")]
+    [InlineData("film 🎬 ตอน 1")]
+    public void ANameJsonMustTreatWithCare_ComesBackUnchanged(string name)
     {
-        var count = 0;
-        for (var at = text.IndexOf(needle, StringComparison.Ordinal); at >= 0; at = text.IndexOf(needle, at + 1, StringComparison.Ordinal))
-        {
-            count++;
-        }
+        var dest = Path_("backup.json");
 
-        return count;
+        ProfileBackup.Export(new[] { Profile(name) }, dest);
+
+        ProfileBackup.Plan(dest, Array.Empty<CutProfile>()).New.Should().ContainSingle()
+            .Which.Name.Should().Be(name);
     }
 
     private static void WritePicture(string path, int width, int height)

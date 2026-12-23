@@ -7,6 +7,11 @@ goal; `0.1.0` is the first end-to-end, shippable cut.
 
 ## [Unreleased]
 
+### Changed
+- **A profile backup file is readable and a little smaller.** A profile's name is written as you typed it, Thai and other
+  letters included, instead of as `\uXXXX` codes, and each picture takes less room. Backups made by earlier versions still
+  restore.
+
 ## [1.3.0] - 2026-12-23
 
 The first release since 1.1.0. It also carries everything listed under 1.2.0 below, which was prepared on 2026-09-02 but never published.
