@@ -23,6 +23,9 @@ goal; `0.1.0` is the first end-to-end, shippable cut.
   restore.
 
 ### Fixed
+- **Exact cut no longer reports a broken file as done for a video with two video tracks.** A dual-lens recording cut
+  between keyframes gave a file whose second track had timestamp errors. Such a row now takes the lossless cut and says
+  why; a cut that only trims the end is still exact.
 - **Splitting a trimmed video no longer brings back what you trimmed off.** An MP4 or MOV cut without re-encoding by another tool
   still holds the footage before the cut and only hides it. The first part of a split, and a Bulk Cut that trims only the end,
   showed it again and played its sound. It now stays hidden.

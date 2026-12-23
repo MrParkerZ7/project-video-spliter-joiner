@@ -614,6 +614,9 @@ public sealed class BulkItemViewModel : ObservableObject
             ? null
             : why ?? "this video cannot be cut frame-exactly";
 
+        // T-345: whether a cut that re-encodes is refused for this source depends on where the intro is, so only the fact is kept here.
+        _manyVideoTracks = SmartCutArgsBuilder.HasManyVideoTracks(info);
+
         // T-196: the start time belongs to the file, not to the Exact verdict: a re-probe that changes it (the file was replaced) moves
         // every chip's seek offset, even when the verdict is the same.
         var startChanged = _sourceKnown && info.StartTime != _sourceStartTime;
@@ -659,10 +662,8 @@ public sealed class BulkItemViewModel : ObservableObject
     private void RefreshKeyframeKindCore()
     {
         if (!_exactCut
-            || !_isH264
             || _exactUnavailableReason is not null
-            || !KeyframesReady
-            || _probe is not IVideoFrameProbe frames)
+            || !KeyframesReady)
         {
             CancelKindQuery();
             SetKeyframeKindReason(null);
@@ -684,7 +685,18 @@ public sealed class BulkItemViewModel : ObservableObject
             return;
         }
 
-        if (plan.Strategy != SmartCutStrategy.HeadReencode || plan.HeadEnd is not { } headEnd)
+        // T-345: the engine refuses every cut that re-encodes a source with two video tracks, with no question to the probe.
+        if (_manyVideoTracks && plan.HasReencode)
+        {
+            CancelKindQuery();
+            SetKeyframeKindReason(SmartCutArgsBuilder.ManyVideoTracksReason);
+            return;
+        }
+
+        if (!_isH264
+            || _probe is not IVideoFrameProbe frames
+            || plan.Strategy != SmartCutStrategy.HeadReencode
+            || plan.HeadEnd is not { } headEnd)
         {
             CancelKindQuery(); // a start on a keyframe, or none ahead: no joint, nothing to ask
             SetKeyframeKindReason(null);
@@ -844,8 +856,10 @@ public sealed class BulkItemViewModel : ObservableObject
     // T-223: why Exact cannot cut this row AT ITS CURRENT INTRO - the keyframe its head would end on is not an IDR picture (an
     // open-GOP H.264 file; the engine falls back on the same question). Unlike _exactUnavailableReason it depends on the cut
     // point, so it follows the intro and is asked of the probe only when the keyframe the head ends on changes.
+    // T-345: the same for a source with two video tracks, refused only where the cut would re-encode (no probe question).
     private string? _keyframeKindReason;
     private bool _isH264;
+    private bool _manyVideoTracks;
 
     // T-196: the format start time its probe reported (about 1.4 s on an MPEG-TS, zero on an ordinary MP4); the chip's seek offset is
     // a keyframe time minus it. Zero until the row is probed (SetSourceMedia).
@@ -873,7 +887,8 @@ public sealed class BulkItemViewModel : ObservableObject
 
     /// <summary>
     /// T-223: why Exact cannot cut this row at its current intro - the keyframe the head would end on is not an IDR (see the field) -
-    /// or null when it can, when the answer has not come yet, or when the row's source is not H.264 or its probe cannot say.
+    /// or, T-345, the source has two video tracks and the cut would re-encode; null when it can, when the answer has not come yet,
+    /// or when the row's source is not H.264 or its probe cannot say (the IDR question only).
     /// </summary>
     internal string? KeyframeKindReason => _keyframeKindReason;
 

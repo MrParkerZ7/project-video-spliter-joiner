@@ -177,6 +177,22 @@ public static class SmartCutArgsBuilder
     /// </summary>
     internal const string ExtraStreamsReason = "frame-exact cutting is not supported yet for videos with subtitle, cover picture or data tracks";
 
+    /// <summary>
+    /// Why Exact does not RE-ENCODE a source with more than one video track (T-345), in the words the row and the run's warning
+    /// show. The head command re-encodes every video track with the first one's encoder, pixel format and size, and the keyframes
+    /// are the first track's: a full decode of the Done file printed "non monotonically increasing dts" for the second track, with
+    /// its keyframes on the same instants as the first one's and off them. A cut that only trims the end re-encodes nothing and
+    /// stays exact. No parentheses and no internal terms (the row warning wraps the reason in its own).
+    /// </summary>
+    public const string ManyVideoTracksReason = "frame-exact cutting is not supported yet for videos with more than one video track";
+
+    /// <summary>True for a source with two or more video tracks, a cover picture not counted (<see cref="ManyVideoTracksReason"/>).</summary>
+    public static bool HasManyVideoTracks(MediaInfo info)
+    {
+        ArgumentNullException.ThrowIfNull(info);
+        return info.VideoStreams.Count(v => !v.IsCoverPicture) > 1;
+    }
+
     /// <summary>The Matroska/WebM file extensions (<c>.mka</c> is Matroska audio): ffmpeg picks the muxer from them.</summary>
     private static readonly string[] MatroskaExtensions = { ".mkv", ".webm", ".mka" };
 

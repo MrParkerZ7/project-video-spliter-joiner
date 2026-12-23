@@ -216,6 +216,14 @@ public sealed class SmartCutEngine : ISmartCutEngine
             }
         }
 
+        // T-345: a cut that re-encodes (a head, or a whole range inside one GOP) does it to every video track with the first one's
+        // settings, so a second track is not reproduced. Asked on the final plan: a start the snap moved onto a keyframe is an end
+        // trim, which re-encodes nothing and is exact with any number of tracks.
+        if (plan.HasReencode && SmartCutArgsBuilder.HasManyVideoTracks(ok.Info))
+        {
+            return new SmartCutResult(null, plan.Strategy, FellBack: true, SmartCutArgsBuilder.ManyVideoTracksReason, TimeSpan.Zero);
+        }
+
         // T-223: the copied part starts at HeadEnd, and behind a keyframe that is not an IDR (an open GOP: x264 open-gop=1, some
         // cameras) it is not self-contained - its frames refer to the GOP before it and the SPS/PPS are the head's - so the final
         // printed decoder errors and lost frames at the joint with exit code 0. Asked per HeadEnd (a file can mix both), only

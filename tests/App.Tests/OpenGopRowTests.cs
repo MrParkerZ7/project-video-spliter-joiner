@@ -317,6 +317,45 @@ public sealed class OpenGopRowTests : IDisposable
         row.KeyframeKindReason.Should().BeNull("the second answer is an IDR");
     }
 
+    // serves-spec: SPEC-011#I164 / SPEC-001#I71 - T-345: a source with two video tracks, of any codec, is not re-encoded. The
+    // row says so before Run while the cut would re-encode, without asking the probe about the keyframe, and drops the reason
+    // when the intro sits on a keyframe (an end trim, which stays exact).
+    [Trait("serves-spec", "SPEC-011")]
+    [Theory]
+    [InlineData("h264")]
+    [InlineData("vp9")]
+    public async Task ARowWithTwoVideoTracks_StatesTheReason_WhileTheCutWouldReencode(string codec)
+    {
+        var (vm, probe, _) = Build();
+        vm.ExactCut = true;
+        var path = MakeVideo("dual.mp4");
+        probe.Inner.SetUniform(path, S(60), 2);
+        probe.Inner.StreamsByPath[path] = (
+            new[]
+            {
+                new StreamInfo(0, codec, "video", 1920, 1080, "yuv420p", null, null, "1/30"),
+                new StreamInfo(1, codec, "video", 640, 480, "yuv420p", null, null, "1/30"),
+            },
+            new[] { new StreamInfo(2, "aac", "audio", null, null, null, 48000, 2, "1/48000") });
+        await vm.AddFilesAsync(new[] { path });
+        var row = vm.Items.Single(i => i.Path == path);
+        await row.CurrentScanTask;
+
+        row.IntroEnd.Requested = S(3.4);
+        await SettleAsync(row);
+
+        row.KeyframeKindReason.Should().Be(SmartCutArgsBuilder.ManyVideoTracksReason);
+        row.ExactCutApplies.Should().BeFalse();
+        row.Warning.Should().Contain(
+            $"{BulkTrimEngine.ExactFallbackPrefix} ({SmartCutArgsBuilder.ManyVideoTracksReason}) - cut snapped to the nearest keyframe");
+        probe.Asked.Should().BeEmpty("no keyframe question for a cut that is refused");
+
+        row.IntroEnd.Requested = S(6);
+
+        row.KeyframeKindReason.Should().BeNull("on a keyframe nothing is re-encoded");
+        row.ExactCutApplies.Should().BeTrue();
+    }
+
     private static async Task WaitForAsync(Func<bool> condition)
     {
         var until = DateTime.UtcNow.AddSeconds(10);
