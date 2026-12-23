@@ -8,6 +8,10 @@ goal; `0.1.0` is the first end-to-end, shippable cut.
 ## [Unreleased]
 
 ### Changed
+- **A large MKV or TS file opens its keyframes much faster the second time, even after a restart.** The app keeps the list it
+  read and uses it while the file is unchanged, in `%LOCALAPPDATA%\VideoSplitJoiner\keyframes` (no file names inside, at
+  most 32 MB). An update of the app reads each file again once. A very long session also no longer keeps growing what it
+  remembers about the files it opened.
 - **A profile backup file is readable and a little smaller.** A profile's name is written as you typed it, Thai and other
   letters included, instead of as `\uXXXX` codes, and each picture takes less room. Backups made by earlier versions still
   restore.

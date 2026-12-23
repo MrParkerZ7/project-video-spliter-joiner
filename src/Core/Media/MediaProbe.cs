@@ -51,18 +51,31 @@ public sealed class MediaProbe : IMediaProbe, IVideoFrameProbe, ISeekLandingProb
         PropertyNameCaseInsensitive = true,
     };
 
-    private readonly IFfprobeRunner _ffprobe;
-    private readonly ConcurrentDictionary<string, IReadOnlyList<TimeSpan>> _keyframeCache = new();
+    /// <summary>How many files' keyframe scans and probes are held (T-200): past it the least recently used goes.</summary>
+    internal const int ScanCacheCapacity = 512;
 
-    // T-311: the same scan's keyframes with their decoding times, keyed alike. Only the packet scan has them.
-    private readonly ConcurrentDictionary<string, IReadOnlyList<KeyframeSeekPoint>> _seekPointCache = new();
+    /// <inheritdoc cref="ScanCacheCapacity"/>
+    internal const int ProbeCacheCapacity = 2048;
+
+    /// <summary>How far the last keyframe and the stated end may disagree, past the longest gap, for a list to be kept on disk.</summary>
+    private static readonly TimeSpan StoredEndAllowance = TimeSpan.FromSeconds(2);
+
+    /// <summary>The most one gap between keyframes may excuse at the end: a long still stretch says nothing about the last one.</summary>
+    private static readonly TimeSpan StoredEndLongestGap = TimeSpan.FromSeconds(30);
+
+    private readonly IFfprobeRunner _ffprobe;
+    private readonly KeyframeDiskStore? _store;
+
+    // One entry per file version holds the keyframes and (T-311) their two times, which only the packet scan has, so the
+    // bound (T-200) can never drop one and keep the other.
+    private readonly LruCache<KeyframeScan> _keyframeCache;
 
     // T-193: successful metadata probes, keyed exactly like _keyframeCache (BuildCacheKey: full path | mtime ticks |
     // length), so Join, Split and Bulk Cut stop re-running ffprobe for a file they already probed. Success only: a
     // ProbeFailed or a cancellation is never stored, so a retry probes again. No in-flight dedup (none of the callers
     // probes one file twice at once; two simultaneous calls would each run ffprobe and store equal results). The
     // MediaInfo record is immutable (IReadOnlyList streams), so callers can share the cached instance.
-    private readonly ConcurrentDictionary<string, ProbeResult.ProbeSucceeded> _probeCache = new();
+    private readonly LruCache<ProbeResult.ProbeSucceeded> _probeCache;
 
     // T-093: in-flight dedup. A keyframe scan for a given file (keyed exactly like _keyframeCache)
     // registers its running Task here so a SECOND concurrent caller for the same key awaits the
@@ -73,7 +86,7 @@ public sealed class MediaProbe : IMediaProbe, IVideoFrameProbe, ISeekLandingProb
     // settles (RunSharedScanAsync), whether the scan succeeded or failed; only SUCCESSFUL results are promoted
     // to _keyframeCache. So a settled scan is never left registered, a failed/cancelled shared scan is never
     // served to a later call, and a later retry re-scans cleanly.
-    private readonly ConcurrentDictionary<string, Task<IReadOnlyList<TimeSpan>>> _inFlightScans = new();
+    private readonly ConcurrentDictionary<string, Task<KeyframeScan>> _inFlightScans = new();
 
     /// <summary>
     /// Test-only seam (T-239): called with the shared scan's Task right after the scan has been started and before
@@ -103,10 +116,21 @@ public sealed class MediaProbe : IMediaProbe, IVideoFrameProbe, ISeekLandingProb
     internal Func<Func<Stream>, CancellationToken, SampleTableKeyframes?> KeyframeIndexReader { get; set; } =
         (open, ct) => IsoBmffKeyframeIndex.TryRead(open, ct);
 
-    /// <summary>Create a probe over an existing ffprobe runner.</summary>
-    public MediaProbe(IFfprobeRunner ffprobe)
+    /// <summary>
+    /// Create a probe over an existing ffprobe runner. With a <paramref name="store"/> the keyframe scans are also kept
+    /// between runs (T-200); without one, nothing is written to disk.
+    /// </summary>
+    public MediaProbe(IFfprobeRunner ffprobe, KeyframeDiskStore? store = null)
+        : this(ffprobe, store, ScanCacheCapacity, ProbeCacheCapacity)
+    {
+    }
+
+    internal MediaProbe(IFfprobeRunner ffprobe, KeyframeDiskStore? store, int scanCapacity, int probeCapacity)
     {
         _ffprobe = ffprobe ?? throw new ArgumentNullException(nameof(ffprobe));
+        _store = store;
+        _keyframeCache = new LruCache<KeyframeScan>(scanCapacity);
+        _probeCache = new LruCache<ProbeResult.ProbeSucceeded>(probeCapacity);
     }
 
     /// <inheritdoc />
@@ -206,7 +230,7 @@ public sealed class MediaProbe : IMediaProbe, IVideoFrameProbe, ISeekLandingProb
         var success = new ProbeResult.ProbeSucceeded(info2);
         if (hasKey)
         {
-            _probeCache[cacheKey] = success; // success only — every failure path above returned before this line
+            _probeCache.Set(cacheKey, success); // success only — every failure path above returned before this line
         }
 
         return success;
@@ -225,6 +249,12 @@ public sealed class MediaProbe : IMediaProbe, IVideoFrameProbe, ISeekLandingProb
             throw new FileNotFoundException("Cannot read keyframes; file does not exist.", path);
         }
 
+        return (await ScanAsync(path, ct).ConfigureAwait(false)).Keyframes;
+    }
+
+    /// <summary>This file version's scan: the one in memory, else the one shared scan in flight or started now.</summary>
+    private async Task<KeyframeScan> ScanAsync(string path, CancellationToken ct)
+    {
         var cacheKey = BuildCacheKey(path);
         if (_keyframeCache.TryGetValue(cacheKey, out var cached))
         {
@@ -248,7 +278,7 @@ public sealed class MediaProbe : IMediaProbe, IVideoFrameProbe, ISeekLandingProb
     /// stored BEFORE the scan starts, so the scan's own removal can never run ahead of the registration: whoever
     /// wins <c>TryAdd</c> owns the scan, and the removal below only ever removes that very entry.
     /// </summary>
-    private Task<IReadOnlyList<TimeSpan>> GetOrStartSharedScan(string path, string cacheKey)
+    private Task<KeyframeScan> GetOrStartSharedScan(string path, string cacheKey)
     {
         while (true)
         {
@@ -257,7 +287,7 @@ public sealed class MediaProbe : IMediaProbe, IVideoFrameProbe, ISeekLandingProb
                 return existing;
             }
 
-            var completion = new TaskCompletionSource<IReadOnlyList<TimeSpan>>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var completion = new TaskCompletionSource<KeyframeScan>(TaskCreationOptions.RunContinuationsAsynchronously);
             if (!_inFlightScans.TryAdd(cacheKey, completion.Task))
             {
                 continue; // another caller registered first (or the entry just settled): look again
@@ -276,9 +306,9 @@ public sealed class MediaProbe : IMediaProbe, IVideoFrameProbe, ISeekLandingProb
     /// <see cref="_inFlightScans"/> entry (compared by instance, T-239) BEFORE it completes the shared task — so a
     /// failed/cancelled scan caches nothing, is never served to a later call, and a later call re-scans from scratch.
     /// </summary>
-    private async Task RunSharedScanAsync(string path, string cacheKey, TaskCompletionSource<IReadOnlyList<TimeSpan>> completion)
+    private async Task RunSharedScanAsync(string path, string cacheKey, TaskCompletionSource<KeyframeScan> completion)
     {
-        IReadOnlyList<TimeSpan>? scanned = null;
+        KeyframeScan? scanned = null;
         Exception? failure = null;
         try
         {
@@ -291,7 +321,7 @@ public sealed class MediaProbe : IMediaProbe, IVideoFrameProbe, ISeekLandingProb
 
         // Drop the entry first (only if it is still this scan's task), then settle: a caller that sees the result
         // can never find the settled entry still registered. On success the result already lives in _keyframeCache.
-        _inFlightScans.TryRemove(new KeyValuePair<string, Task<IReadOnlyList<TimeSpan>>>(cacheKey, completion.Task));
+        _inFlightScans.TryRemove(new KeyValuePair<string, Task<KeyframeScan>>(cacheKey, completion.Task));
         if (failure is null)
         {
             completion.SetResult(scanned!);
@@ -302,20 +332,33 @@ public sealed class MediaProbe : IMediaProbe, IVideoFrameProbe, ISeekLandingProb
         }
     }
 
-    private async Task<IReadOnlyList<TimeSpan>> ScanSharedAsync(string path, string cacheKey)
+    private async Task<KeyframeScan> ScanSharedAsync(string path, string cacheKey)
     {
         // Run the scan body off the caller's synchronous stretch.
         await Task.Yield();
+
+        // T-200: a scan an earlier run kept answers with no ffprobe at all. Off the caller's context: it is file I/O,
+        // and Split and Bulk Cut start the scan from the UI thread.
+        if (_store is not null && await Task.Run(() => _store.TryLoad(cacheKey)).ConfigureAwait(false) is { } stored)
+        {
+            LastScanPath = KeyframeScanPath.Stored;
+            _keyframeCache.Set(cacheKey, stored);
+            return stored;
+        }
 
         // First (T-194): an MP4/MOV file lists its keyframes in its own sample table, which is read in a few
         // milliseconds without touching the media data; two short ffprobe packet windows at the ends of the file then
         // check the list against the demuxer. Anything the reader cannot prove, and any disagreement, leaves this null
         // and the whole-file scan below runs exactly as it always did.
         IReadOnlyList<TimeSpan>? result = await TryKeyframesFromSampleTableAsync(path).ConfigureAwait(false);
-        if (result is not null)
+        var fromSampleTable = result is not null;
+        if (fromSampleTable)
         {
             LastScanPath = KeyframeScanPath.Index;
         }
+
+        IReadOnlyList<KeyframeSeekPoint> seekPoints = Array.Empty<KeyframeSeekPoint>();
+        var packetQueryFailed = false;
 
         // Then (T-031): read keyframe PACKETS at the demux level — no frame decoding, so the
         // scan is fast even on 4K clips. Fall back to the frame-decode scan if the packet query
@@ -325,16 +368,18 @@ public sealed class MediaProbe : IMediaProbe, IVideoFrameProbe, ISeekLandingProb
         {
             try
             {
-                var packetKeyframes = await ScanKeyframesFromPacketsAsync(path, CancellationToken.None, cacheKey).ConfigureAwait(false);
-                if (packetKeyframes.Count > 0)
+                var packets = await ScanKeyframesFromPacketsAsync(path, CancellationToken.None).ConfigureAwait(false);
+                if (packets.Keyframes.Count > 0)
                 {
                     LastScanPath = KeyframeScanPath.Packets;
-                    result = packetKeyframes;
+                    result = packets.Keyframes;
+                    seekPoints = packets.SeekPoints;
                 }
             }
             catch (FfprobeException)
             {
                 // Packet query failed outright — fall through to the frame scan below.
+                packetQueryFailed = true;
             }
         }
 
@@ -345,15 +390,69 @@ public sealed class MediaProbe : IMediaProbe, IVideoFrameProbe, ISeekLandingProb
         }
 
         // Success only: promote to the durable cache so repeat calls are cheap.
-        _keyframeCache[cacheKey] = result;
-        return result;
+        var scan = new KeyframeScan(result, seekPoints);
+        _keyframeCache.Set(cacheKey, scan);
+
+        // T-200: keep it for the next run, when it is worth keeping. A sample-table list already costs milliseconds. A packet
+        // query that failed may work next time, with its seek points. And a list that cannot be shown to reach the end (a
+        // read error can end a scan early with no error) stays in memory.
+        if (_store is not null
+            && !fromSampleTable
+            && !packetQueryFailed
+            && _probeCache.TryGetValue(cacheKey, out var probed)
+            && ReachesTheEnd(result, probed.Info.Duration, FileStartOf(probed.Info)))
+        {
+            await Task.Run(() => _store.Save(cacheKey, scan)).ConfigureAwait(false);
+        }
+
+        return scan;
+    }
+
+    /// <summary>
+    /// What the probed duration is counted from (T-200): zero for Matroska, whose header states the END time; the format's
+    /// start time for every other container, negative on a transport stream whose timestamps wrap. Some of those (ASF, NUT,
+    /// some fragmented MP4s) state an end time too: one that starts late then looks to run past its end and is not kept,
+    /// which costs a rescan and nothing else.
+    /// </summary>
+    private static TimeSpan FileStartOf(MediaInfo info) =>
+        info.Container.Contains("matroska", StringComparison.Ordinal) ? TimeSpan.Zero : info.StartTime;
+
+    /// <summary>
+    /// True when the list's last keyframe is where the file ends (T-200): no further before it than the longest gap between
+    /// keyframes (30 s at most) plus 2 s, and no more than 2 s past it, which would mean the two are not on one timeline.
+    /// <paramref name="fileStart"/> is what <paramref name="duration"/> is counted from.
+    /// </summary>
+    internal static bool ReachesTheEnd(IReadOnlyList<TimeSpan> keyframes, TimeSpan duration, TimeSpan fileStart)
+    {
+        if (keyframes.Count == 0 || duration <= TimeSpan.Zero)
+        {
+            return false;
+        }
+
+        var longestGap = TimeSpan.Zero;
+        for (var i = 1; i < keyframes.Count; i++)
+        {
+            var gap = keyframes[i] - keyframes[i - 1];
+            if (gap > longestGap)
+            {
+                longestGap = gap;
+            }
+        }
+
+        if (longestGap > StoredEndLongestGap)
+        {
+            longestGap = StoredEndLongestGap;
+        }
+
+        var left = duration - (keyframes[^1] - fileStart);
+        return left >= -StoredEndAllowance && left <= longestGap + StoredEndAllowance;
     }
 
     /// <summary>
     /// Test-only: run ONLY the fast packet path (no fallback, no cache). Used by parity/perf tests.
     /// </summary>
-    internal Task<IReadOnlyList<TimeSpan>> ScanKeyframesFromPacketsForTestAsync(string path, CancellationToken ct = default) =>
-        ScanKeyframesFromPacketsAsync(path, ct);
+    internal async Task<IReadOnlyList<TimeSpan>> ScanKeyframesFromPacketsForTestAsync(string path, CancellationToken ct = default) =>
+        (await ScanKeyframesFromPacketsAsync(path, ct).ConfigureAwait(false)).Keyframes;
 
     /// <summary>
     /// Test-only: run ONLY the decode-based frame path (no fallback, no cache). Used by parity/perf tests.
@@ -367,16 +466,11 @@ public sealed class MediaProbe : IMediaProbe, IVideoFrameProbe, ISeekLandingProb
     /// <c>dts_time</c>). Returns sorted-distinct times. Packets arrive in DTS order, so sorting
     /// is required. A program stream's packets are asked for with their missing times worked out (<see cref="ProgramStream"/>).
     /// </summary>
-    private async Task<IReadOnlyList<TimeSpan>> ScanKeyframesFromPacketsAsync(string path, CancellationToken ct, string? seekPointsKey = null)
+    private async Task<KeyframeScan> ScanKeyframesFromPacketsAsync(string path, CancellationToken ct)
     {
         var json = await _ffprobe.RunJsonAsync(PacketScanArgs(path), ct).ConfigureAwait(false);
         var root = JsonDeserialize<FfprobePacketsRoot>(json);
-        if (seekPointsKey is not null)
-        {
-            _seekPointCache[seekPointsKey] = SeekPoints(root);
-        }
-
-        return KeyframeTimes(root).ToList().AsReadOnly();
+        return new KeyframeScan(KeyframeTimes(root).ToList().AsReadOnly(), SeekPoints(root));
     }
 
     /// <inheritdoc />
@@ -387,17 +481,16 @@ public sealed class MediaProbe : IMediaProbe, IVideoFrameProbe, ISeekLandingProb
             return null;
         }
 
-        var cacheKey = BuildCacheKey(path);
         try
         {
-            await GetKeyframesAsync(path, ct).ConfigureAwait(false);
+            // From the scan's own result, not a second lookup: another file's scan may have evicted this one meanwhile.
+            var points = (await ScanAsync(path, ct).ConfigureAwait(false)).SeekPoints;
+            return points.Count > 0 ? points : null;
         }
         catch (Exception ex) when (ex is FfprobeException or JsonException or IOException)
         {
             return null;
         }
-
-        return _seekPointCache.TryGetValue(cacheKey, out var points) && points.Count > 0 ? points : null;
     }
 
     /// <summary>
@@ -1011,7 +1104,7 @@ public sealed class MediaProbe : IMediaProbe, IVideoFrameProbe, ISeekLandingProb
     private int EstimateGopPackets(string path, TimeSpan lastKeyframe)
     {
         if (!TryBuildCacheKey(path, out var key)
-            || !_keyframeCache.TryGetValue(key, out var keyframes)
+            || !_keyframeCache.TryGetValue(key, out var scan)
             || !_probeCache.TryGetValue(key, out var probed)
             || probed.Info.VideoStreams.Count == 0
             || probed.Info.VideoStreams[0].FrameRate is not { } fps
@@ -1022,7 +1115,7 @@ public sealed class MediaProbe : IMediaProbe, IVideoFrameProbe, ISeekLandingProb
         }
 
         var after = lastKeyframe + FrameTimeTolerance;
-        var next = keyframes.FirstOrDefault(k => k > after);
+        var next = scan.Keyframes.FirstOrDefault(k => k > after);
         var gopEnd = next > after ? next : probed.Info.StartTime + probed.Info.Duration;
         var gop = Math.Max(0d, (gopEnd - lastKeyframe).TotalSeconds);
         var estimate = Math.Ceiling(gop * fps) + EndTrimPacketMargin;
@@ -1327,4 +1420,7 @@ internal enum KeyframeScanPath
 
     /// <summary>Decode-level <c>-skip_frame nokey</c> fallback.</summary>
     Frames,
+
+    /// <summary>Read from the store of an earlier run (T-200): no ffprobe ran.</summary>
+    Stored,
 }

@@ -2,12 +2,12 @@ using System;
 using System.ComponentModel;
 using System.Globalization;
 using System.Windows.Input;
+using VideoSplitJoiner.App.Io;
 using VideoSplitJoiner.App.Media;
 using VideoSplitJoiner.App.Settings;
 using VideoSplitJoiner.Core.Ffmpeg;
 using VideoSplitJoiner.Core.Join;
 using VideoSplitJoiner.Core.Media;
-using VideoSplitJoiner.App.Io;
 using VideoSplitJoiner.Core.Split;
 using VideoSplitJoiner.Core.Thumbnails;
 using VideoSplitJoiner.Core.Waveform;
@@ -69,7 +69,8 @@ public sealed class MainViewModel : ObservableObject
         var ffprobeRunner = new FfprobeRunner(locator);
         var ffmpegRunner = new FfmpegRunner(locator);
 
-        var probe = new MediaProbe(ffprobeRunner);
+        // T-200: the app's probe is the only one that keeps its keyframe scans on disk between runs.
+        var probe = new MediaProbe(ffprobeRunner, KeyframeDiskStore.Default());
         // T-122: a replaced original goes to the Recycle Bin, so OutputMode.ReplaceOriginal stays undoable.
         var splitEngine = new SplitEngine(ffmpegRunner, probe, new RecycleBinOriginalDisposer());
         var joinEngine = new JoinEngine(ffmpegRunner, probe);

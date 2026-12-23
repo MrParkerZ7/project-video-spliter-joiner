@@ -143,6 +143,12 @@ A .NET 8 WPF app that splits and joins video **without re-encoding**. See [READM
   cancellable background task (`IsIndexingKeyframes` / `KeyframesReady`), a new load cancels the prior
   index (stale-guard), and a cut placed mid-index awaits the same in-flight scan (snap-before-ready).
   Don't re-block the load on the full scan or add a second keyframe scan pass.
+- **Keyframe scans are kept on disk, and the probe's caches are bounded (T-200, ADR 0028).** Only `MainViewModel` gives
+  `MediaProbe` a `KeyframeDiskStore` (`%LOCALAPPDATA%/VideoSplitJoiner/keyframes`); never give one to a test or the bench
+  (the App suite redirects the default folder, the T-140 lesson). An entry's name hashes Core's module version id, so a
+  changed scan rule needs no version bump. Keep the store best-effort (a failure is a scan, never an error), keep the
+  "reaches the end of the file" rule before saving, and anything new the scan yields goes into the one `KeyframeScan`
+  entry, on disk too, or a restart silently loses it.
 - **The keyframe scan reads the container's sample table first (T-194).** `MediaProbe.GetKeyframesAsync` reads an
   MP4/MOV file's `moov` sample table (`IsoBmffKeyframeIndex`: the `moov` and some box headers, never the media
   data), checked against two short ffprobe packet windows at the ends of the file (the read runs on the thread pool: the scan starts from

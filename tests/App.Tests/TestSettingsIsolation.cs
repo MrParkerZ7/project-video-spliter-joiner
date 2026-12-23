@@ -2,6 +2,7 @@ using System;
 using System.IO;
 using System.Runtime.CompilerServices;
 using VideoSplitJoiner.App.Settings;
+using VideoSplitJoiner.Core.Media;
 
 namespace VideoSplitJoiner.App.Tests;
 
@@ -31,5 +32,8 @@ internal static class TestSettingsIsolation
     {
         Directory.CreateDirectory(Root);
         AppSettings.DefaultFilePathOverride = Path.Combine(Root, "settings.json");
+
+        // T-200: the app's probe keeps keyframe scans under local app data; in a test it keeps them here instead.
+        KeyframeDiskStore.DefaultFolderOverride = Path.Combine(Root, "keyframes");
     }
 }
