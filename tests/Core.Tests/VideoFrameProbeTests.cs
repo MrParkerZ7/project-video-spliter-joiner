@@ -1066,7 +1066,7 @@ public sealed class VideoFrameProbeTests : IDisposable
     [Theory]
     [InlineData("mov,mp4,m4a,3gp,3g2,mj2")]
     [InlineData("mp4")]
-    [InlineData("avi")]
+    [InlineData("flv")]
     public void TryResolveEncoders_StillResolvesTheOtherContainersAtZero(string container)
     {
         var info = new MediaInfo(

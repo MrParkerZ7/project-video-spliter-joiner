@@ -65,6 +65,29 @@ internal static class SmartCutJointTiming
     }
 
     /// <summary>
+    /// A 12 s, 30 fps, 320x240 test-pattern source with a 2 s GOP and a sine track (T-202), in the codec, pixel format and
+    /// audio codec given: <paramref name="video"/> is the encoder and its options, the container follows
+    /// <paramref name="name"/>'s extension.
+    /// </summary>
+    public static async Task<string> MakeCodecSourceAsync(string dir, string name, string video, string pixFmt, string audio)
+    {
+        var path = Path.Combine(dir, name);
+        var run = await Runner().RunAsync(FfmpegArgs.ForFfmpeg()
+            .Raw("-y", "-loglevel", "error")
+            .Raw("-f", "lavfi", "-i", "testsrc2=size=320x240:rate=30:duration=12")
+            .Raw("-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=12")
+            .Raw("-map", "0:v:0", "-map", "1:a:0")
+            .Raw(video.Split(' '))
+            .Raw("-g", "60", "-keyint_min", "60", "-pix_fmt", pixFmt)
+            .Raw("-c:a", audio, "-b:a", "192000", "-ar", "48000", "-ac", "2")
+            .Raw("-t", "12")
+            .Output(path));
+        run.ExitCode.Should().Be(0, "the fixture must be produced before anything is asserted: " + run.StdErrText);
+        File.Exists(path).Should().BeTrue();
+        return path;
+    }
+
+    /// <summary>
     /// A source whose picture stops while its sound goes on (T-190, third pass): 20 s, 30 fps, 48 kHz stereo AAC, video frames
     /// only before 10.2 s and from 12.5 s (the last frame before the gap is at 10.166667 s), audio continuous. libx264 with
     /// <c>-g 60</c> counted in frames, so the keyframes are at 0, 2 ... 10 s and then 14.3 s (frame 360), none at 12.5 s: a
@@ -136,6 +159,39 @@ internal static class SmartCutJointTiming
             .Raw("-y", "-loglevel", "error").Input(source).Raw("-map", "0", "-c", "copy").Output(path));
         run.ExitCode.Should().Be(0, "the remuxed fixture must be produced first: " + run.StdErrText);
         return path;
+    }
+
+    /// <summary>Stream-copy <paramref name="source"/> to <paramref name="name"/> with a display rotation, as a phone writes it (T-202).</summary>
+    public static async Task<string> RotateAsync(string dir, string name, string source, int degrees)
+    {
+        var path = Path.Combine(dir, name);
+        var run = await Runner().RunAsync(FfmpegArgs.ForFfmpeg()
+            .Raw("-y", "-loglevel", "error", "-display_rotation", degrees.ToString(CultureInfo.InvariantCulture))
+            .Input(source).Raw("-map", "0", "-c", "copy").Output(path));
+        run.ExitCode.Should().Be(0, "the rotated fixture must be produced first: " + run.StdErrText);
+        return path;
+    }
+
+    /// <summary>The first video stream's display rotation in degrees, 0 when it has none.</summary>
+    public static async Task<int> RotationAsync(string path)
+    {
+        using var doc = JsonDocument.Parse(await Prober().RunJsonAsync(FfmpegArgs.ForFfprobe()
+            .Raw("-v", "error", "-select_streams", "v:0", "-show_entries", "stream_side_data=rotation", "-print_format", "json").Input(path)));
+        var stream = doc.RootElement.GetProperty("streams")[0];
+        if (!stream.TryGetProperty("side_data_list", out var list))
+        {
+            return 0;
+        }
+
+        foreach (var entry in list.EnumerateArray())
+        {
+            if (entry.TryGetProperty("rotation", out var rotation))
+            {
+                return rotation.GetInt32();
+            }
+        }
+
+        return 0;
     }
 
     // ---- Reading a file ---------------------------------------------------------------------------------------

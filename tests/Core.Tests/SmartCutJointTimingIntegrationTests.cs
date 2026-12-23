@@ -283,30 +283,28 @@ public sealed class SmartCutJointTimingIntegrationTests : IDisposable
     // ---- A container that lists no pts for some packets ----------------------------------------------------------------
 
     // serves-spec: SPEC-001#I43 / SPEC-004#I40 - an AVI with B-frames (about a third of its video packets report no pts, only a dts
-    // on the 1/fps grid) is accepted by the gate. The snap read pts alone and skipped the frame at 4.033333, so a Start at 4.018
-    // began the cut at 4.066667; it now takes the frame's dts like the keyframe scan, and the cut starts on 4.033333 with every
-    // frame of the source from there on present and a clean decode. (Whether AVI joints are right in general is T-202's.)
+    // on the 1/fps grid): the probe's frame question read pts alone and skipped the frame at 4.033333; it takes the frame's dts like
+    // the keyframe scan. Exact itself refuses this MPEG-4 AVI (T-202, I46): neither its codec nor its container holds a joint.
     [Trait("serves-spec", "SPEC-001")]
     [SkippableFact]
-    public async Task AnExactCut_OnAnAviWhosePacketsHaveNoPts_StartsOnTheFirstFrameAtOrAfterTheRequest()
+    public async Task OnAnAviWhosePacketsHaveNoPts_TheFrameQuestionTakesTheDts_AndExactFallsBack()
     {
         RequireBinaries();
         var avi = await MakeAviWithoutPtsAsync(_dir, "bframes.avi");
         (await VideoPacketsWithoutPtsAsync(avi)).Should().BeGreaterThan(50, "precondition: the fixture shows the shape");
+
+        var frame = await Probe().FirstVideoFrameAtOrAfterAsync(avi, S(4.018));
+
+        frame!.Value.TotalSeconds.Should().BeApproximately(4.033333, 1e-6, "the frame at 4.033333 has no pts, only a dts");
+
         var runner = new RecordingRealRunner(new FfmpegRunner(Locator()), Path.Combine(_dir, "kept"));
         var dest = Path.Combine(_dir, "exact.avi");
-
         var result = await new SmartCutEngine(runner, Probe()).CutAsync(avi, S(4.018), null, dest);
 
-        _output.WriteLine($"fell back: {result.FellBack} {result.FallbackReason}; effective {result.EffectiveStart?.TotalSeconds:0.######}; runs {runner.Commands.Count}");
-        result.FellBack.Should().BeFalse(result.FallbackReason);
-        result.EffectiveStart!.Value.TotalSeconds.Should().BeApproximately(4.033333, 1e-6, "the frame at 4.033333 has no pts, only a dts");
-        var sourceFrames = (await PacketsAsync(avi, "v:0")).Count(p => p.Dts >= 4.033333 - 0.001);
-        (await VideoPacketCountAsync(dest)).Should().Be(sourceFrames, "every frame of the source from the effective start on, none lost or repeated");
-        var (errors, lines) = await SmartCutJointIntegrity.DecodeAsync(dest);
-        _output.WriteLine($"output decode: {errors} decoder/demuxer error line(s), {lines.Count} line(s) in all");
-        errors.Should().Be(0);
-        lines.Count.Should().Be(0);
+        result.FellBack.Should().BeTrue();
+        result.FallbackReason.Should().Be("frame-exact cutting is not supported for MPEG-4 Part 2 video such as Xvid or DivX yet");
+        runner.Commands.Should().BeEmpty();
+        File.Exists(dest).Should().BeFalse();
     }
 
     // ---- A Start that leaves no video frame in the head ---------------------------------------------------------------
@@ -444,6 +442,55 @@ public sealed class SmartCutJointTimingIntegrationTests : IDisposable
         probed.Should().BeOfType<ProbeResult.ProbeSucceeded>();
         ((ProbeResult.ProbeSucceeded)probed).Info.Duration.TotalSeconds.Should().BeApproximately(
             12 - 2.0, 0.5, "3 s past the first frame snaps to the keyframe 2 s in (the lossless cut), not to 3 s (Exact would)");
+    }
+
+    // ---- T-202: the other codecs the encoder map keeps ------------------------------------------------
+
+    // serves-spec: SPEC-001#I65 / SPEC-001#I68 — VP9 and AV1 pass every joint criterion H.264 passes, on the engine's own
+    // head (libvpx-vp9, libsvtav1). The AV1 source comes from libaom, so its sequence header differs from the head's.
+    [Trait("serves-spec", "SPEC-001")]
+    [SkippableTheory]
+    [InlineData("vp9.mp4", "-c:v libvpx-vp9 -b:v 1M -cpu-used 4", "libvpx-vp9", "aac", null)]
+    [InlineData("vp9-kept-middle.mp4", "-c:v libvpx-vp9 -b:v 1M -cpu-used 4", "libvpx-vp9", "aac", 9.3)]
+    [InlineData("vp9-opus.mp4", "-c:v libvpx-vp9 -b:v 1M -cpu-used 4", "libvpx-vp9", "libopus", null)]
+    [InlineData("av1.mp4", "-c:v libaom-av1 -usage realtime -cpu-used 8 -crf 30 -b:v 0", "libsvtav1", "aac", null)]
+    [InlineData("av1-kept-middle.mp4", "-c:v libaom-av1 -usage realtime -cpu-used 8 -crf 30 -b:v 0", "libsvtav1", "aac", 9.3)]
+    public async Task AnExactCutOfVp9OrAv1_PassesEveryJointCriterion(
+        string name, string video, string headEncoder, string audio, double? end)
+    {
+        RequireBinaries();
+        Skip.IfNot(await SmartCutJointIntegrityTests.HasEncoderAsync(video.Split(' ')[1]), "the bundled ffmpeg cannot make the source");
+        Skip.IfNot(await SmartCutJointIntegrityTests.HasEncoderAsync(headEncoder), "the bundled ffmpeg has no " + headEncoder);
+        var src = await MakeCodecSourceAsync(_dir, name, video, "yuv420p", audio);
+
+        var cut = await CutAsync(src, 3.3, end, "exact-" + name);
+
+        await AssertJointAsync(cut, name);
+    }
+
+    // serves-spec: SPEC-001#I45 / SPEC-001#I65 — a rotated source (a phone's portrait video carries its rotation in the
+    // container, not in the pictures): the final keeps the rotation and every joint criterion holds. ffmpeg auto-rotates what it
+    // decodes, so a head encoded that way was upright pictures forced back into the coded size, with no rotation, and every
+    // frame after the joint came out sideways (T-202's review).
+    [Trait("serves-spec", "SPEC-001")]
+    [SkippableTheory]
+    [InlineData("rot-h264.mp4", "-c:v libx264 -preset veryfast", "libx264", 90)]
+    [InlineData("rot-vp9.mp4", "-c:v libvpx-vp9 -b:v 1M -cpu-used 4", "libvpx-vp9", 270)]
+    [InlineData("rot-av1.mp4", "-c:v libaom-av1 -usage realtime -cpu-used 8 -crf 30 -b:v 0", "libsvtav1", 180)]
+    public async Task AnExactCutOfARotatedSource_KeepsTheRotation_AndPassesEveryJointCriterion(
+        string name, string video, string headEncoder, int rotation)
+    {
+        RequireBinaries();
+        Skip.IfNot(await SmartCutJointIntegrityTests.HasEncoderAsync(video.Split(' ')[1]), "the bundled ffmpeg cannot make the source");
+        Skip.IfNot(await SmartCutJointIntegrityTests.HasEncoderAsync(headEncoder), "the bundled ffmpeg has no " + headEncoder);
+        var upright = await MakeCodecSourceAsync(_dir, "upright-" + name, video, "yuv420p", "aac");
+        var src = await RotateAsync(_dir, name, upright, rotation);
+        (await RotationAsync(src)).Should().NotBe(0, "precondition: the source is rotated");
+
+        var cut = await CutAsync(src, 3.3, null, "exact-" + name);
+
+        await AssertJointAsync(cut, name);
+        (await RotationAsync(cut.Dest)).Should().Be(await RotationAsync(src), "the final shows the same way up as its source");
     }
 
     // ---- The decision: a source whose VIDEO starts after its audio while its format starts at 0 -----------------------

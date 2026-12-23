@@ -86,7 +86,7 @@ public sealed class SmartCutHeadQualityTests : IDisposable
         tokens.Should().NotContain("-preset").And.NotContain("-crf");
         tokens.Skip(tokens.IndexOf("-y")).Should().Equal(new[]
         {
-            "-y", "-ss", "5", "-i", @"C:\v\clip.mp4", "-t", "3", "-map", "0",
+            "-y", "-noautorotate", "-ss", "5", "-i", @"C:\v\clip.mp4", "-t", "3", "-map", "0",
             "-c:v", encoder, "-pix_fmt", "yuv420p", "-s", "1920x1080",
             "-c:a", "aac", "-ar", "48000", "-ac", "2", @"C:\v\head.mp4",
         });

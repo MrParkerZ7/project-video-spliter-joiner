@@ -523,21 +523,44 @@ public sealed class ExactFallbackRowTests : IDisposable
         (row.Warning ?? string.Empty).Should().NotContain(BulkTrimEngine.ExactFallbackPrefix);
     }
 
-    // serves-spec: SPEC-011#I90 — the mode's own promise names its exceptions: HEVC (T-189) and the transport-stream
-    // extensions .ts / .m2ts / .mts (T-190), the files whose timestamps do not start at zero.
+    // serves-spec: SPEC-011#I90 — the mode's own promise names its exceptions: HEVC (T-189), VP8, MPEG-2 and MPEG-4 Part 2
+    // (T-202, named by what users call them), the .avi files (T-202) and the transport-stream extensions .ts / .m2ts / .mts
+    // (T-190), the files whose timestamps do not start at zero.
     [Trait("serves-spec", "SPEC-011")]
     [Fact]
-    public void PrecisionNote_InExact_NamesTheHevcMatroskaWebmAndTransportStreamExceptions()
+    public void PrecisionNote_InExact_NamesEveryCodecAndFileTypeThatStillSnaps()
     {
         var (vm, _, _, _) = Build();
 
         vm.ExactCut = true;
 
         vm.PrecisionNote.Should().Be(
-            "Exact — cuts land where you set them (re-encodes ~1s per cut; HEVC, .mkv, .webm, .ts, .m2ts and .mts video still snap to keyframes)");
-        vm.PrecisionNote.Should().Contain(".mkv").And.Contain(".webm").And.Contain(".ts").And.Contain(".m2ts").And.Contain(".mts");
-        VideoFileFilter.AcceptVideoFiles(new[] { "clip.mkv", "clip.webm", "clip.ts", "clip.m2ts", "clip.mts" }).Should().HaveCount(5,
+            "Exact — cuts land where you set them (re-encodes ~1s per cut; HEVC, VP8, MPEG-2, Xvid, DivX, .mkv, .webm, .avi, .ts, .m2ts and .mts video still snap to keyframes)");
+        VideoFileFilter.AcceptVideoFiles(new[] { "clip.mkv", "clip.webm", "clip.avi", "clip.ts", "clip.m2ts", "clip.mts" }).Should().HaveCount(6,
             "the extensions the note names are ones the picker and the drop accept");
+    }
+
+    // serves-spec: SPEC-011#I164 / SPEC-001#I45 — a row of a codec whose joint breaks states the reason before Run (T-202).
+    [Trait("serves-spec", "SPEC-011")]
+    [Theory]
+    [InlineData("mpeg4", "frame-exact cutting is not supported for MPEG-4 Part 2 video such as Xvid or DivX yet")]
+    [InlineData("mpeg2video", "frame-exact cutting is not supported for MPEG-2 video yet")]
+    [InlineData("vp8", "frame-exact cutting is not supported for VP8 video yet")]
+    [InlineData("vp9", null)]
+    [InlineData("av1", null)]
+    public async Task ARowOfACodecWhoseJointBreaks_InExact_StatesTheReason_BeforeRun(string codec, string? expectedReason)
+    {
+        var (vm, probe, _, _) = Build();
+        vm.ExactCut = true;
+
+        var row = await AddAsync(vm, probe, MakeVideo("clip.mp4"), codec);
+
+        row.ExactUnavailableReason.Should().Be(expectedReason);
+        row.ExactCutApplies.Should().Be(expectedReason is null);
+        if (expectedReason is not null)
+        {
+            row.Warning.Should().Contain($"{BulkTrimEngine.ExactFallbackPrefix} ({expectedReason}) - cut snapped to the nearest keyframe");
+        }
     }
 
     // serves-spec: SPEC-011#I164 / SPEC-001#I45 — the row's gate reads the source's FILE NAME as well as its probed container
@@ -550,6 +573,8 @@ public sealed class ExactFallbackRowTests : IDisposable
     [InlineData("CAMERA.MKV", "frame-exact cutting is not supported yet for .mkv and .webm files")]
     [InlineData("clip.webm", "frame-exact cutting is not supported yet for .mkv and .webm files")]
     [InlineData("tape.m2ts", "frame-exact cutting is not supported yet for .ts, .m2ts and .mts files or other files whose timestamps do not start at zero")]
+    [InlineData("capture.avi", "frame-exact cutting is not supported yet for .avi files")]
+    [InlineData("CAPTURE.AVI", "frame-exact cutting is not supported yet for .avi files")]
     [InlineData("camera.mp4", null)]
     [InlineData("camera.mov", null)]
     public async Task ARowWhoseFileIsNamedMatroskaOrTransportStream_InExact_StatesTheReason_WhateverTheContainerIs(string fileName, string? expectedReason)

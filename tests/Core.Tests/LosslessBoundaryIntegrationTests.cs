@@ -201,6 +201,9 @@ public sealed class LosslessBoundaryFixtures : IDisposable
                     Dir, "g50bf0.mp4", 12, 25, "-c:v", "libx264", "-g", "50", "-keyint_min", "50", "-sc_threshold", "0", "-bf", "0");
             case "g50avi":
                 return await RemuxAsync(await GetAsync("g50"), "g50.avi");
+            // FLV is the other non-MP4 container Exact still admits for H.264 (without B-frames; with them it starts past 0).
+            case "g50flv":
+                return await RemuxAsync(await GetAsync("g50bf0"), "g50.flv");
 
             // An open-GOP H.264 file (x264 open-gop=1, SmartCutOpenGopIntegrationTests' recipe): every keyframe after the first is a
             // non-IDR I-frame whose leading B-frames are shown before it and decode after it.

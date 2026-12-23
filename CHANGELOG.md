@@ -17,6 +17,13 @@ goal; `0.1.0` is the first end-to-end, shippable cut.
   restore.
 
 ### Fixed
+- **Exact cut keeps a phone's portrait video the right way up.** A rotated video came out sideways after the first couple of
+  seconds, and was still reported as done.
+- **Exact cut no longer writes a broken file from some older formats.** Some MPEG-4 (Xvid, DivX) and MPEG-2 videos, 4:4:4
+  AV1 videos and `.avi` files came out with a broken picture after the first couple of seconds, or with the sound out of
+  step, and were still reported as done. These, and VP8, are now cut on the nearest keyframe for every cut, one that only
+  shortens the end included, and the row says why before you press Run. H.264 in `.mp4` and `.mov`, and VP9 and ordinary AV1
+  in `.mp4`, are still cut exactly.
 - **The app could close by itself, with no message, after a video in the preview was closed or replaced.** The preview's player
   left its sound objects to be cleaned up later, sometimes in an order that crashed the whole app. The
   preview now plays its sound through another part of Windows (WinMM), which is closed with the video. Sound may come up to

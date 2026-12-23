@@ -239,19 +239,26 @@ public sealed class SmartCutLeadingPictureIntegrationTests : IDisposable
         fellBack.Should().BeFalse("a closed-GOP source has no leading pictures: the input-seek head is the shipped head");
     }
 
-    // serves-spec: SPEC-001#I44 / SPEC-001#I46 - the defect: MPEG-4 part 2 with B-frames at K-2 and K-1 (K = 6 s). The input-seek
-    // head held 1 frame where the shipped head held 2, and none at K-1; shipped at 983d668 the engine reported Done anyway. Now it
-    // falls back (or, if a later change makes the head right, the final starts with the shipped head).
+    // serves-spec: SPEC-001#I44 / SPEC-001#I46 - MPEG-4 part 2 with B-frames at K-2 and K-1 (K = 6 s): the input-seek head held 1
+    // frame where the shipped head held 2, and none at K-1, and the engine reported Done at 983d668. Since T-202 MPEG-4 is refused
+    // by its codec before any head is written (its joint does not hold either), with that reason.
     [Trait("serves-spec", "SPEC-001")]
     [SkippableTheory]
     [InlineData(5.933333)]    // K-2
     [InlineData(5.966667)]    // K-1
-    public async Task AnMpeg4SourceWithBFrames_JustBeforeAKeyframe_NeverGivesAWrongHead(double start)
+    public async Task AnMpeg4SourceWithBFrames_JustBeforeAKeyframe_FallsBack_AndWritesNothing(double start)
     {
         RequireBinaries();
         var src = await MakeAsync(Shape.Mpeg4);
+        var dest = Path.Combine(_dir, "out", "exact.mp4");
+        var runner = new RecordingRealRunner(Runner(), Path.Combine(_dir, "kept"));
 
-        await CutAndCheckAsync(src, start, $"MPEG-4 part 2, Start {start}");
+        var result = await new SmartCutEngine(runner, Probe()).CutAsync(src, S(start), null, dest);
+
+        result.FellBack.Should().BeTrue();
+        result.FallbackReason.Should().Be("frame-exact cutting is not supported for MPEG-4 Part 2 video such as Xvid or DivX yet");
+        runner.Commands.Should().BeEmpty();
+        File.Exists(dest).Should().BeFalse();
     }
 
     // serves-spec: SPEC-001#I44 / SPEC-001#I46 - the same on an x264 open-GOP source at K-2 and K-1 of the key frames that have

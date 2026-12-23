@@ -538,13 +538,13 @@ public sealed class EndTrimSeekUnitTests : IDisposable
         aim >= S(8) && aim < S(8.1) ? S(6) : OnTheGrid(aim);
 
     // serves-spec: SPEC-001#I75 - every case off the route keeps today's concat list, byte for byte, and never asks the bound when it cannot
-    // be used: an aim T-237 moved later (8.15 s for the keyframe at 8 s), a landing the probe could not verify, two video streams, an AVI.
+    // be used: an aim T-237 moved later (8.15 s for the keyframe at 8 s), a landing the probe could not verify, two video streams, an FLV.
     [Trait("serves-spec", "SPEC-001")]
     [Theory]
     [InlineData("moved", ".mp4", 8.15)]
     [InlineData("unverified", ".mp4", 8.0)]
     [InlineData("twoVideoStreams", ".mp4", 8.0)]
-    [InlineData("avi", ".avi", 8.0)]
+    [InlineData("flv", ".flv", 8.0)]
     public async Task EndTrim_OffTheRoute_KeepsTheConcatList_AndAsksNoBound(string why, string extension, double inpoint)
     {
         Func<TimeSpan, TimeSpan?> landing = why switch
@@ -556,7 +556,7 @@ public sealed class EndTrimSeekUnitTests : IDisposable
         var info = why switch
         {
             "twoVideoStreams" => Info(videoStreams: 2),
-            "avi" => Info("avi"),
+            "flv" => Info("flv"),
             _ => Info(),
         };
         var probe = new LandingInfoProbe(info, Grid2s, landing, _ => new EndTrimBound(S(1)));

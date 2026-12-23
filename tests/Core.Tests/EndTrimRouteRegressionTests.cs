@@ -69,7 +69,7 @@ public sealed class EndTrimRouteRegressionTests : IClassFixture<LosslessBoundary
         ["burst300"] = new[] { (10.0, 10.2), (10.0, 10.5), (10.0, 10.8), (10.0, 11.5), (0.0, 11.5) },
         ["burst300mov"] = new[] { (10.0, 10.5), (10.0, 11.5) },
         ["opengop"] = new[] { (4.0, 5.95), (4.0, 5.85), (2.0, 7.9) },
-        ["g50avi"] = new[] { (4.0, 9.1) },
+        ["g50flv"] = new[] { (4.023, 9.1) }, // an FLV's times start 23 ms in
         // T-280 review round 1: the keyframes whose microsecond times round up (2.0666667 and 5.1666667 s at 100 ns).
         ["ts1e7"] = new[] { (2.066667, 2.497), (5.166667, 5.597) },
         ["ts1e7vo"] = new[] { (2.066667, 2.497), (5.166667, 5.597) },
@@ -173,7 +173,7 @@ public sealed class EndTrimRouteRegressionTests : IClassFixture<LosslessBoundary
     [InlineData("burst300", false)]
     [InlineData("burst300mov", false)]
     [InlineData("opengop", false)]
-    [InlineData("g50avi", false)]
+    [InlineData("g50flv", false)]
     [InlineData("ts1e7", false)]
     [InlineData("ts1e7vo", false)]
     public async Task EveryEndTrim_IsTodaysCut_OrItLessTheGopAtTheEnd_AndNoFurtherFromTheOracle(string shape, bool unverifiedLanding)
@@ -220,14 +220,14 @@ public sealed class EndTrimRouteRegressionTests : IClassFixture<LosslessBoundary
             unverified!.BoundAsked.Should().Be(rows.Count(r => Math.Abs(r.K - first) <= 0.001), "the bound is asked only from the first keyframe");
         }
 
-        if (shape is "g50avi" or "vfrrandom" && !unverifiedLanding)
+        if (shape is "g50flv" or "vfrrandom" && !unverifiedLanding)
         {
-            rows.Should().Contain(r => r.Kind == Kind.ByteIdentical, "this source keeps the concat (an AVI; aims T-237 moved later)");
+            rows.Should().Contain(r => r.Kind == Kind.ByteIdentical, "this source keeps the concat (an FLV; aims T-237 moved later)");
         }
 
-        if (shape == "g50avi")
+        if (shape == "g50flv")
         {
-            rows.Where(r => r.Kind != Kind.FellBack).Should().OnlyContain(r => r.Kind == Kind.ByteIdentical, "an AVI never takes the seek");
+            rows.Where(r => r.Kind != Kind.FellBack).Should().OnlyContain(r => r.Kind == Kind.ByteIdentical, "an FLV never takes the seek");
         }
 
         if (shape.StartsWith("ts1e7", StringComparison.Ordinal))

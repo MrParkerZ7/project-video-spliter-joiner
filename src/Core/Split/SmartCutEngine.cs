@@ -372,7 +372,7 @@ public sealed class SmartCutEngine : ISmartCutEngine
     ///
     /// <para><b>Every other case: the concat it always was</b>, <see cref="SmartCutArgsBuilder.RenderEndTrimList"/> through the unchanged
     /// <see cref="JoinArgsBuilder.ConcatCopy"/>, byte for byte: an aim T-237 moved later than the keyframe or a landing it could not verify,
-    /// two video streams, a probe that cannot say, and any other container the encoder gate admits (AVI). Its end is a decoding time to the
+    /// two video streams, a probe that cannot say, and any other container the encoder gate admits (FLV, MXF). Its end is a decoding time to the
     /// concat demuxer, so on a source with B-frames the file keeps up to <c>has_b_frames</c> frames past it (T-220).</para>
     /// </summary>
     private async Task<SmartCutResult> TrimEndAsync(
@@ -663,7 +663,7 @@ public sealed class SmartCutEngine : ISmartCutEngine
     /// round number in that range. T-240 moved the head's rate factor from crf 20 to 18 (<see cref="SmartCutArgsBuilder.X264HeadCrf"/>)
     /// and re-timed the heads in an A B A B run of the same scenario on <c>4k</c>, <c>1080</c> and <c>g10</c>: a head took 0.96 to 1.07
     /// times as long (median 1.03, about the spread between two runs of one build) and the concat the same time, so <c>k</c> is still 50.
-    /// The fixtures are libx264 only: a head for another encoder (vp9, vp8, av1, mpeg4, mpeg2) did not get
+    /// The fixtures are libx264 only: a head for another encoder (vp9, av1) did not get
     /// faster and is now weighed about half as heavy as it should be, which moves the bars' shape and the estimate, not what is cut. It is approximate by nature and shapes only how the bars move, never what is cut: the row's
     /// fraction is monotonic whatever it is.
     /// </summary>

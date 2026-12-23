@@ -18,18 +18,19 @@ namespace VideoSplitJoiner.Core.Split;
 /// </summary>
 public static class SmartCutArgsBuilder
 {
-    /// <summary>ffprobe <c>codec_name</c> → the encoder that reproduces it.</summary>
+    /// <summary>
+    /// ffprobe <c>codec_name</c> → the encoder that reproduces it. Every codec here has its joint proven (T-189, T-202):
+    /// the head's parameter sets become the whole file's, so a codec is added only when
+    /// <c>SmartCutJointIntegrity</c> and <c>SmartCutJointTiming</c> pass on it.
+    /// </summary>
     private static readonly IReadOnlyDictionary<string, string> VideoEncoders =
         new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
         {
             ["h264"] = "libx264",
             ["avc1"] = "libx264",
-            // hevc/h265 are deliberately absent: an HEVC joint decodes against the head's parameter sets (T-189); T-201 repairs it.
+            // hevc/h265, vp8, mpeg4 and mpeg2video are deliberately absent: see UnsupportedVideoCodecs.
             ["vp9"] = "libvpx-vp9",
-            ["vp8"] = "libvpx",
             ["av1"] = "libsvtav1",
-            ["mpeg4"] = "mpeg4",
-            ["mpeg2video"] = "mpeg2video",
         };
 
     private static readonly IReadOnlyDictionary<string, string> AudioEncoders =
@@ -46,23 +47,61 @@ public static class SmartCutArgsBuilder
         };
 
     /// <summary>
-    /// Video codecs whose head/tail joint is known to break, each with the reason a user reads on the row (T-189). They
-    /// are checked BEFORE the generic "no known encoder" branch so the row names a cause the user can act on.
+    /// Video codecs whose head/tail joint is known to break, each with the reason a user reads on the row (T-189, T-202).
+    /// They are checked BEFORE the generic "no known encoder" branch so the row names a cause the user can act on.
     ///
     /// <para><b>HEVC.</b> The concat output takes its codec configuration from the first file, the re-encoded head (hev1
     /// extradata), while the copied tail's slices refer to parameter sets that exist only in the source's hvc1 extradata.
     /// The concat demuxer puts parameter sets in-band automatically for H.264 only (<c>h264_mp4toannexb</c>), so an HEVC
     /// final decodes with errors and wrong frames from the joint on. Measured by <c>SmartCutJointIntegrity</c>; the
     /// repair is T-201, and it must pass that check before HEVC goes back into <see cref="VideoEncoders"/>.</para>
+    ///
+    /// <para><b>MPEG-4 Part 2</b> (T-202), the same way: the head's VOL header becomes the file's, so every frame after the
+    /// joint of a source with qpel, MPEG quantisation or Xvid's own settings decoded wrong, and a source with B-frames
+    /// printed muxer timestamp lines besides. Only a source matching the head encoder's own settings passed, and the probe
+    /// cannot tell one.</para>
+    ///
+    /// <para><b>MPEG-2</b> (T-202): an open GOP, which is what a source with B-frames has by default, and interlaced
+    /// pictures decoded wrong after the joint. Progressive closed-GOP sources passed, and the probe cannot tell them
+    /// apart.</para>
+    ///
+    /// <para><b>VP8</b> (T-202): an MP4 or MOV cannot hold it, and the files it comes in, Matroska, WebM and AVI, already fall
+    /// back (<see cref="AviUnsupportedReason"/>). Refused by name, so an odd container (Ogg, ASF) is not cut unproven.</para>
     /// </summary>
     private static readonly IReadOnlyDictionary<string, string> UnsupportedVideoCodecs =
         new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
         {
             ["hevc"] = HevcUnsupportedReason,
             ["h265"] = HevcUnsupportedReason,
+            ["mpeg4"] = Mpeg4UnsupportedReason,
+            ["mpeg2video"] = Mpeg2UnsupportedReason,
+            ["vp8"] = Vp8UnsupportedReason,
         };
 
     private const string HevcUnsupportedReason = "frame-exact cutting is not supported for HEVC/H.265 video yet";
+
+    private const string Mpeg4UnsupportedReason = "frame-exact cutting is not supported for MPEG-4 Part 2 video such as Xvid or DivX yet";
+
+    private const string Mpeg2UnsupportedReason = "frame-exact cutting is not supported for MPEG-2 video yet";
+
+    private const string Vp8UnsupportedReason = "frame-exact cutting is not supported for VP8 video yet";
+
+    /// <summary>
+    /// Why Exact refuses an AV1 source other than 8 or 10 bit 4:2:0 (T-202), in the words the row shows. The head encoder,
+    /// SVT-AV1, writes only those, so a 4:4:4 source's head was 4:2:0 and every frame after the joint decoded wrong.
+    /// </summary>
+    internal const string Av1PixelFormatReason = "frame-exact cutting is not supported yet for this AV1 video's color format";
+
+    /// <summary>The pixel formats the AV1 head encoder writes (<see cref="Av1PixelFormatReason"/>).</summary>
+    private static readonly string[] Av1PixelFormats = { "yuv420p", "yuv420p10le" };
+
+    /// <summary>
+    /// Why Exact refuses an AVI source or output (T-202), by container and by file name like Matroska. Measured with the
+    /// engine's own commands: with VP8, VP9 or MPEG-4 the joint came one frame late and the sound about 48 ms out of step;
+    /// H.264 with B-frames decoded wrong after the joint; H.264 with AAC sound printed 265 lines of timestamp errors. AVI
+    /// stores no presentation times, so the concat cannot time the head against the copied part.
+    /// </summary>
+    internal const string AviUnsupportedReason = "frame-exact cutting is not supported yet for .avi files";
 
     /// <summary>
     /// The x264 preset of an H.264 head (T-192, SPEC-001 I72): <c>veryfast</c>, which keeps CABAC, B-frames and 8x8 transforms
@@ -132,6 +171,9 @@ public static class SmartCutArgsBuilder
     /// <summary>The transport-stream extensions the Exact note names (<c>VideoFileFilter</c> accepts all three).</summary>
     private static readonly string[] TransportStreamExtensions = { ".ts", ".m2ts", ".mts" };
 
+    /// <summary>The AVI extension (<see cref="AviUnsupportedReason"/>).</summary>
+    private const string AviExtension = ".avi";
+
     /// <summary>
     /// Why Exact refuses a file by its NAME alone, or null when the name is fine (T-190, third pass). The engine writes its
     /// head and its final into the container the OUTPUT extension picks, so a source that ffprobe calls <c>mov,mp4</c> but
@@ -140,8 +182,9 @@ public static class SmartCutArgsBuilder
     /// the final was 622.4 s long, its audio packets 1.024 s apart, and the cut was reported Done. The same MP4 content cut
     /// into a <c>.ts</c> or <c>.m2ts</c> output came out three frames early with 547 ms of audio overlap. So the names the
     /// Exact note lists count as well as the container: Matroska/WebM names get <see cref="MatroskaUnsupportedReason"/>,
-    /// transport-stream names get <see cref="NonZeroStartTimeReason"/> (the sentence that names them). Case-insensitive; a
-    /// null or extension-less path is fine.
+    /// <c>.avi</c> gets <see cref="AviUnsupportedReason"/> (T-202), and transport-stream names get
+    /// <see cref="NonZeroStartTimeReason"/> (the sentence that names them). Case-insensitive; a null or extension-less path
+    /// is fine.
     /// </summary>
     public static string? UnsupportedFileNameReason(string? path)
     {
@@ -154,6 +197,11 @@ public static class SmartCutArgsBuilder
         if (MatroskaExtensions.Contains(ext, StringComparer.OrdinalIgnoreCase))
         {
             return MatroskaUnsupportedReason;
+        }
+
+        if (string.Equals(ext, AviExtension, StringComparison.OrdinalIgnoreCase))
+        {
+            return AviUnsupportedReason;
         }
 
         return TransportStreamExtensions.Contains(ext, StringComparer.OrdinalIgnoreCase) ? NonZeroStartTimeReason : null;
@@ -231,6 +279,15 @@ public static class SmartCutArgsBuilder
             }
 
             videoEncoder = enc;
+
+            // T-202: the AV1 head is 8 or 10 bit 4:2:0 whatever the source is.
+            if (string.Equals(codec, "av1", StringComparison.OrdinalIgnoreCase)
+                && !Av1PixelFormats.Contains(info.VideoStreams[0].PixFmt, StringComparer.OrdinalIgnoreCase))
+            {
+                videoEncoder = null;
+                reason = Av1PixelFormatReason;
+                return false;
+            }
         }
 
         if (info.HasAudio)
@@ -251,11 +308,13 @@ public static class SmartCutArgsBuilder
             return false;
         }
 
-        // The container (T-190, second pass) and the file names (third pass). See MatroskaUnsupportedReason and
-        // UnsupportedFileNameReason.
+        // The container (T-190, second pass; AVI, T-202) and the file names (third pass). See MatroskaUnsupportedReason,
+        // AviUnsupportedReason and UnsupportedFileNameReason.
         var containerReason = matroska
             ? MatroskaUnsupportedReason
-            : UnsupportedFileNameReason(sourcePath) ?? UnsupportedFileNameReason(outputPath);
+            : string.Equals(info.Container, "avi", StringComparison.OrdinalIgnoreCase)
+                ? AviUnsupportedReason
+                : UnsupportedFileNameReason(sourcePath) ?? UnsupportedFileNameReason(outputPath);
         if (containerReason is not null)
         {
             videoEncoder = null;
@@ -313,11 +372,19 @@ public static class SmartCutArgsBuilder
             duration = TimeSpan.Zero;
         }
 
-        var args = FfmpegArgs.ForFfmpeg()
-            .Raw("-y")
-            // INPUT seek (T-191): the demuxer jumps to the keyframe before `start`, the decoder drops frames until `start`
-            // (accurate_seek is ffmpeg's default), and the output starts at EXACTLY `start` - decoding one GOP at most.
-            .Raw("-ss", SplitPlanner.ToFfmpegSeconds(start))
+        var args = FfmpegArgs.ForFfmpeg().Raw("-y");
+
+        // T-202: encode the pictures as they are coded and keep the source's display rotation. ffmpeg auto-rotates what it
+        // decodes, so a phone's portrait video became upright pictures forced back into the coded size with no rotation, and
+        // every copied frame after the joint showed sideways.
+        if (info.HasVideo)
+        {
+            args.Raw("-noautorotate");
+        }
+
+        // INPUT seek (T-191): the demuxer jumps to the keyframe before `start`, the decoder drops frames until `start`
+        // (accurate_seek is ffmpeg's default), and the output starts at EXACTLY `start` - decoding one GOP at most.
+        args.Raw("-ss", SplitPlanner.ToFfmpegSeconds(start))
             .Input(inputPath)
             .Raw("-t", SplitPlanner.ToFfmpegSeconds(duration))
             .Raw("-map", "0");

@@ -1342,7 +1342,8 @@ public sealed class BulkCutViewLayoutTests
     // worker fails with "cannot access Freezable across threads".
 
     /// <summary>
-    /// T-190 review — the Exact note names six file types and is long (130 characters). It sits in the footer's WrapPanel;
+    /// T-190 review — the Exact note names every codec and file type that still snaps and is long (about 160 characters). It
+    /// sits in the footer's WrapPanel;
     /// a WrapPanel moves a child to the next line when it does not fit but never shrinks it, so a TextBlock that does not
     /// wrap and is wider than the footer is CLIPPED. Laid out at every window size, in Exact, the note must end inside the
     /// window.

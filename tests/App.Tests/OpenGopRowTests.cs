@@ -175,7 +175,7 @@ public sealed class OpenGopRowTests : IDisposable
         var (vm, probe, _) = Build();
         vm.ExactCut = true;
         probe.Answers[S(4)] = false;
-        var row = await AddAsync(vm, probe, MakeVideo("old.mp4"), videoCodec: "mpeg4");
+        var row = await AddAsync(vm, probe, MakeVideo("old.mp4"), videoCodec: "vp9");
 
         row.IntroEnd.Requested = S(3.4);
 

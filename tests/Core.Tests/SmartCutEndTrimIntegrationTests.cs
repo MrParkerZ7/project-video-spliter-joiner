@@ -180,11 +180,37 @@ public sealed class SmartCutEndTrimIntegrationTests : IClassFixture<LosslessBoun
         Directory.GetDirectories(Path.GetDirectoryName(dest)!, ".vsj-smartcut-*").Should().BeEmpty("the temp dir is swept");
     }
 
-    // serves-spec: SPEC-001#I71 - an AVI remux of the same file keeps the concat (T-280: the new route is for MP4 and QuickTime only): one
-    // run, a concat of the SOURCE ITSELF, inpoint the keyframe and outpoint the end, no encoder; nothing left in the output folder.
+    // serves-spec: SPEC-001#I71 - an FLV remux keeps the concat (T-280: the new route is for MP4 and QuickTime only): one run, a
+    // concat of the SOURCE ITSELF, inpoint the keyframe and outpoint the end, no encoder; nothing left in the output folder.
     [Trait("serves-spec", "SPEC-001")]
     [SkippableFact]
-    public async Task TheEndTrimOfAnAvi_IsStillOneStreamCopyConcat_OfTheSourceItself()
+    public async Task TheEndTrimOfAnFlv_IsStillOneStreamCopyConcat_OfTheSourceItself()
+    {
+        RequireBinaries();
+        var src = await _fx.GetAsync("g50flv");
+        var dest = Path.Combine(_dir, "out", "cut.flv");
+        var runner = new SmartCutJointTiming.RecordingRealRunner(new FfmpegRunner(Locator()), Path.Combine(_dir, "kept"));
+
+        var keyframe = (await Probe().GetKeyframesAsync(src))[2]; // 4.023 s: an FLV's times start a few ms in
+
+        var result = await new SmartCutEngine(runner, Probe()).CutAsync(src, keyframe, S(9.1), dest);
+
+        result.FellBack.Should().BeFalse(result.FallbackReason);
+        result.EffectiveStart.Should().Be(keyframe);
+        runner.Commands.Should().ContainSingle("one concat, no head encode");
+        JoinArgsBuilder.SatisfiesCopyInvariant(runner.Commands.Single()).Should().BeTrue("a stream copy: no encoder token");
+        runner.ConcatLists.Should().ContainSingle().Which.Should().Be(
+            "file '" + Path.GetFullPath(src) + "'\ninpoint " + SplitPlanner.ToFfmpegSeconds(keyframe) + "\noutpoint 9.1\n",
+            "the source itself, from its keyframe to the requested end");
+        File.Exists(dest).Should().BeTrue();
+        Directory.GetDirectories(Path.GetDirectoryName(dest)!, ".vsj-smartcut-*").Should().BeEmpty("the temp dir is swept");
+    }
+
+    // serves-spec: SPEC-001#I46 / SPEC-001#I71 - an AVI is refused whatever the cut (T-202), so its end trim falls back with the
+    // reason and the lossless cut's snapped end is announced: the gate is the one the Bulk Cut row asks before Run.
+    [Trait("serves-spec", "SPEC-001")]
+    [SkippableFact]
+    public async Task TheEndTrimOfAnAvi_FallsBack_WithTheReason_AndRunsNoFfmpeg()
     {
         RequireBinaries();
         var src = await _fx.GetAsync("g50avi");
@@ -193,15 +219,11 @@ public sealed class SmartCutEndTrimIntegrationTests : IClassFixture<LosslessBoun
 
         var result = await new SmartCutEngine(runner, Probe()).CutAsync(src, S(4), S(9.1), dest);
 
-        result.FellBack.Should().BeFalse(result.FallbackReason);
-        result.EffectiveStart.Should().Be(S(4));
-        runner.Commands.Should().ContainSingle("one concat, no head encode");
-        JoinArgsBuilder.SatisfiesCopyInvariant(runner.Commands.Single()).Should().BeTrue("a stream copy: no encoder token");
-        runner.ConcatLists.Should().ContainSingle().Which.Should().Be(
-            "file '" + Path.GetFullPath(src) + "'\ninpoint 4\noutpoint 9.1\n",
-            "the source itself, from its keyframe to the requested end");
-        File.Exists(dest).Should().BeTrue();
-        Directory.GetDirectories(Path.GetDirectoryName(dest)!, ".vsj-smartcut-*").Should().BeEmpty("the temp dir is swept");
+        result.FellBack.Should().BeTrue();
+        result.FallbackReason.Should().Be("frame-exact cutting is not supported yet for .avi files");
+        result.EndSnapped.Should().BeTrue("the lossless cut it falls back to ends on a keyframe, which the row says");
+        runner.Commands.Should().BeEmpty();
+        File.Exists(dest).Should().BeFalse();
     }
 
     // serves-spec: SPEC-001#I71 - without B-frames the outpoint is the end: the file holds exactly the source's frames of [4 s, 9.1 s)
