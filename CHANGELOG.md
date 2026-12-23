@@ -16,6 +16,12 @@ goal; `0.1.0` is the first end-to-end, shippable cut.
   letters included, instead of as `\uXXXX` codes, and each picture takes less room. Backups made by earlier versions still
   restore.
 
+### Fixed
+- **The app could close by itself, with no message, after a video in the preview was closed or replaced.** The preview's player
+  left its sound objects to be cleaned up later, sometimes in an order that crashed the whole app. The
+  preview now plays its sound through another part of Windows (WinMM), which is closed with the video. Sound may come up to
+  about 0.05 s later than before; the picture and your cuts are unchanged.
+
 ## [1.3.0] - 2026-12-23
 
 The first release since 1.1.0. It also carries everything listed under 1.2.0 below, which was prepared on 2026-09-02 but never published.

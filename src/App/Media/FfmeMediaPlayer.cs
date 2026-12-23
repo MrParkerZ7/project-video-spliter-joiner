@@ -775,6 +775,12 @@ public sealed class FfmeMediaPlayer : IMediaPlayer, IReopenTarget
         // MediaOpened is still to be delivered (A, B, A of one file), that late event is told from the newer open's.
         _openGate.OnOpening(e.Info, MediaSourceUri.Reported(e.Info?.MediaSource));
 
+        // T-291: FFME makes this file's sound output right after this event. Asked for each file, since a device can come and go.
+        if (_element is { } element)
+        {
+            PreviewSoundOutput.Choose(element.RendererOptions);
+        }
+
         var video = FindVideoStream(e);
 
         // --- (1) Hardware decoding -----------------------------------------------------------

@@ -170,6 +170,10 @@ A .NET 8 WPF app that splits and joins video **without re-encoding**. See [READM
   transport (skip/frame-step/jump/volume/mute/speed) behind `IMediaPlayer` too. The jog row's skip
   buttons pass signed-seconds `CommandParameter`s to one `SkipCommand` (±1/±5/±10/±20/±60/±300/±600/
   ±1200 — the ±10m/±20m being ±600/±1200); add new skips as buttons, not new commands.
+- **The preview's sound goes out through WinMM, never FFME's DirectSound (T-291, ADR 0029).** FFME leaves its DirectSound objects to
+  the garbage collector, which can release the device before its buffers and end the process (0xC0000005, no managed exception).
+  `PreviewSoundOutput.Choose` sets `RendererOptions.UseLegacyAudioOut` at every `MediaOpening`; with no sound device it stays off,
+  since FFME's WinMM output then fails the open. Don't drop it on an FFME upgrade without the crash probe's loop.
 - **Scrub-bar hover thumbnails come from Core `IThumbnailService` (G-030).** Hovering the timeline shows
   a frame preview at the hovered time. Frames are extracted by a **separate ffmpeg CLI process** (Core
   `FfmpegThumbnailService`: `-ss <t>` fast-seek → `-frames:v 1 -vf scale=W:-1` → a temp jpg, returning
