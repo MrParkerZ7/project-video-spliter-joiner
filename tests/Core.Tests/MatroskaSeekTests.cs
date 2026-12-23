@@ -277,25 +277,18 @@ public sealed class MatroskaSeekTests
     }
 
     // serves-spec: SPEC-001#I74 (boundary) - the part planned from 0 has no lead, also when the format starts before 0 (its sound does): a
-    // lead would skip what comes before the first keyframe. At the format's start it has no seek either (I16).
+    // lead would skip what comes before the first keyframe. It has no seek either, whatever the format start is (I16, T-339).
     [Trait("serves-spec", "SPEC-001")]
     [Theory]
-    [InlineData(0.0, null)]
-    [InlineData(-0.023, "0.023")]
-    public async Task Subset_OnMatroska_TheFirstPart_IsReadFromTheFilesStart(double formatStart, string? expectedSeek)
+    [InlineData(0.0)]
+    [InlineData(-0.023)]
+    public async Task Subset_OnMatroska_TheFirstPart_IsReadFromTheFilesStart(double formatStart)
     {
         var runner = await SubsetAsync("matroska,webm", ".mkv", S(formatStart), 2, new[] { 1 }, 3, 6);
 
         var tokens = runner.Runs.Single().Tokens;
         tokens.Should().NotContain("-itsoffset");
-        if (expectedSeek is null)
-        {
-            tokens.Should().NotContain("-ss");
-        }
-        else
-        {
-            ValueAfter(tokens, "-ss").Should().Be(expectedSeek);
-        }
+        tokens.Should().NotContain("-ss");
     }
 
     // serves-spec: SPEC-001#I74 - the last keyframe is like any other: the end of the file has no part in the aim.

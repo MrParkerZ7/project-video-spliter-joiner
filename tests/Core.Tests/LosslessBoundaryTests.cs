@@ -88,6 +88,20 @@ public sealed class LosslessBoundaryTests
         ValueAfter(tokens, "-to").Should().Be("3");
     }
 
+    // serves-spec: SPEC-001#I16/I17 — T-339: the first part is planned from 0. When the format starts before 0 it is still read
+    // from the file's start, with no seek and no lead, and -to is counted from the format start.
+    [Trait("serves-spec", "SPEC-001")]
+    [Fact]
+    public void PerSegment_FirstPartWithAFormatStartBeforeZero_HasNoSeek_AndMeasuresToFromTheFormatStart()
+    {
+        var tokens = SplitArgsBuilder.PerSegment(
+            In, TimeSpan.Zero, S(3), S(-1.522), Out, seekAnchor: S(0.04), seekLead: S(0.130435)).ToList();
+
+        tokens.Should().NotContain("-ss", "a seek would skip what lies before 0");
+        tokens.Should().NotContain("-itsoffset");
+        ValueAfter(tokens, "-to").Should().Be("4.522");
+    }
+
     // serves-spec: SPEC-001#I18 — the final part keeps no -to with a start time, and its seek is converted.
     [Trait("serves-spec", "SPEC-001")]
     [Fact]

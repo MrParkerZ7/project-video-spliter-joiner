@@ -114,14 +114,16 @@ public static class SplitArgsBuilder
     /// timestamps (keyframe times), but ffmpeg's input <c>-ss</c> is an offset from the format's
     /// <paramref name="sourceStartTime"/> (<see cref="Media.MediaInfo.StartTime"/>, about 1.4 s on an MPEG-TS). The
     /// builder emits <c>-ss (start − sourceStartTime)</c>; passing the raw keyframe time on such a source seeked
-    /// one GOP late. A start at or before the file's own start emits no <c>-ss</c>: the file is read from its start (T-245).</para>
+    /// one GOP late. A start at or before the file's own start emits no <c>-ss</c>: the file is read from its start (T-245).
+    /// So does a start of zero or less, which is the plan's first part (T-339): when the format starts before 0 (sound that begins
+    /// ahead of the picture, a transport stream whose clock wraps round) a seek would skip everything before 0.</para>
     ///
     /// <para>IMPORTANT ffmpeg semantics: because <c>-ss</c> is placed BEFORE <c>-i</c> (an INPUT
     /// seek), the input timeline is reset to zero at the seek point, so <c>-to</c> is measured from
     /// the seek point — i.e. it is effectively a DURATION, not an absolute source timestamp. This
     /// builder therefore emits <c>-to (end − seek point)</c>: <c>end − start</c> whenever the seek is not clamped
     /// (emitting the absolute end would over-run by <c>start</c>), and <c>end − sourceStartTime</c> when it is, so a part
-    /// planned from 0 on a TS does not run <c>sourceStartTime</c> past its end. Under stream copy <c>-to</c> acts on
+    /// planned from 0 on a TS does not run <c>sourceStartTime</c> past its end, and one on a file that starts before 0 ends at its cut. Under stream copy <c>-to</c> acts on
     /// decoding timestamps, so on a B-frame source a part that has an end still keeps the next keyframe and the frame
     /// coded after it (T-220).</para>
     /// </summary>
@@ -149,10 +151,10 @@ public static class SplitArgsBuilder
         ArgumentException.ThrowIfNullOrWhiteSpace(inputPath);
         ArgumentException.ThrowIfNullOrWhiteSpace(outputPath);
 
-        // The seek offset from the format's start; none at (or before) the file's start.
+        // The seek offset from the format's start; none at (or before) the file's start, and none for the part planned from 0.
         var seekTarget = seekAnchor is { } anchor && anchor > start ? anchor : start;
         var seekOffset = seekTarget - sourceStartTime;
-        if (seekOffset <= TimeSpan.Zero)
+        if (start <= TimeSpan.Zero || seekOffset <= TimeSpan.Zero)
         {
             seekOffset = TimeSpan.Zero;
             seekLead = TimeSpan.Zero;

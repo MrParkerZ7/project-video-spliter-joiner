@@ -463,11 +463,14 @@ public sealed class SplitEngine : ISplitEngine
             // the -c copy is clean.
             TimeSpan? end = sel.IsFinalPart ? null : planned.SnappedEnd;
 
+            // T-339: the part planned from 0 is read from the file's start, whatever the format start is: no seek, no lead.
+            var fromFileStart = planned.SnappedStart <= TimeSpan.Zero;
+
             // The run's length for its progress fraction, in the same time base as the seek (T-219): from the seek
-            // point (the planned start, or the file's own start when the plan starts before it) to the end — for the
+            // point (the planned start, or the file's own start when the plan starts before it or at 0) to the end — for the
             // final part the file's last timestamp, start_time + duration. With a zero start_time this is today's
             // (end ?? duration) − start.
-            var seekPoint = planned.SnappedStart < sourceStartTime ? sourceStartTime : planned.SnappedStart;
+            var seekPoint = fromFileStart || planned.SnappedStart < sourceStartTime ? sourceStartTime : planned.SnappedStart;
             var reportedDuration = (end ?? sourceStartTime + fileDuration) - seekPoint;
 
             var anchor = await AnchorAsync(
@@ -475,7 +478,7 @@ public sealed class SplitEngine : ISplitEngine
                 .ConfigureAwait(false);
 
             // The part that starts at or before the first keyframe is the file's start: a lead would skip the sound before that keyframe.
-            var lead = keyframes.Count > 0 && planned.SnappedStart > keyframes[0] ? SplitArgsBuilder.SeekLead(info) : TimeSpan.Zero;
+            var lead = !fromFileStart && keyframes.Count > 0 && planned.SnappedStart > keyframes[0] ? SplitArgsBuilder.SeekLead(info) : TimeSpan.Zero;
             var args = SplitArgsBuilder.PerSegment(FfmpegInputPath(req), planned.SnappedStart, end, sourceStartTime, tempFile, anchor, lead);
             AssertCopyInvariant(args);
 
@@ -547,7 +550,7 @@ public sealed class SplitEngine : ISplitEngine
         List<string> warnings,
         CancellationToken ct)
     {
-        if (!SplitArgsBuilder.IsMovContainer(container) || _landing is null || keyframes.Count == 0 || start <= keyframes[0])
+        if (!SplitArgsBuilder.IsMovContainer(container) || _landing is null || keyframes.Count == 0 || start <= TimeSpan.Zero || start <= keyframes[0])
         {
             return null;
         }

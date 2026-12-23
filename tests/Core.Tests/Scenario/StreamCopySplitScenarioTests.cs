@@ -122,6 +122,48 @@ public sealed class StreamCopySplitScenarioTests : IDisposable
 
     private static IReadOnlyList<TimeSpan> K10Mp4 { get; } = Enumerable.Range(0, 10).Select(i => S(i)).ToList();
 
+    // ---- R16: the first part of a file whose format starts before 0 (T-339) ------------------------------------------------------
+
+    [Trait("case", "SC-split-R16-B1")]
+    [Trait("serves-spec", "SPEC-001")]
+    [Fact]
+    public async Task SC_split_R16_B1_Part1OfAMatroskaFileThatStartsBeforeZero_IsReadFromTheStart_ToItsCut()
+    {
+        var info = new MediaInfo(
+            S(10),
+            "matroska,webm",
+            new[] { new StreamInfo(0, "h264", "video", 320, 240, "yuv420p", null, null, "1/1000", 30, null, TimeSpan.Zero, VideoDelay: 2) },
+            new[] { new StreamInfo(1, "aac", "audio", null, null, null, 44100, 2, "1/1000", null, null, TimeSpan.Zero) },
+            S(-1.5));
+        var probe = new LandingInfoProbe(info, K10Mp4, _ => throw new InvalidOperationException("a Matroska part asks no demuxer"));
+        var runner = new RecordingTimingRunner();
+
+        await Engine(runner, probe).SplitAsync(Request(Input("src.mkv"), Cuts(3, 6), sel: new[] { 1 }));
+
+        var run = runner.Runs.Should().ContainSingle().Subject;
+        run.Tokens.Should().NotContain("-ss").And.NotContain("-itsoffset");
+        Arg(run.Tokens, "-to").Should().Be("4.5");
+        run.TotalDuration.Should().Be(S(4.5), "the progress counts what is read: from the format start to the cut");
+    }
+
+    [Trait("case", "SC-split-R16-B2")]
+    [Trait("serves-spec", "SPEC-001")]
+    [Fact]
+    public async Task SC_split_R16_B2_Part1OfAnMp4ThatStartsBeforeZero_AsksNoDemuxer_AndPart2StillSeeks()
+    {
+        var keyframes = new[] { -1.5, 0.0, 1, 2, 3, 4, 5, 6, 7, 8 }.Select(S).ToList();
+        var probe = new LandingInfoProbe(Mp4Info(S(-1.5)), keyframes, aim => S(Math.Floor(aim.TotalSeconds)));
+        var runner = new RecordingTimingRunner();
+
+        await Engine(runner, probe).SplitAsync(Request(Input("src.mp4"), Cuts(3, 6), sel: new[] { 1, 2 }));
+
+        runner.Runs.Should().HaveCount(2);
+        runner.Runs[0].Tokens.Should().NotContain("-ss");
+        Arg(runner.Runs[0].Tokens, "-to").Should().Be("4.5");
+        Arg(runner.Runs[1].Tokens, "-ss").Should().Be("4.5", "a later part still seeks: its keyframe minus the format start");
+        probe.Asked.Should().NotContain(TimeSpan.Zero, "the first part is not seeked, so nothing is asked about it");
+    }
+
     // ---- R23, R25, R27, R28: which parts, and by which path --------------------------------------------------------------------
 
     [Trait("case", "SC-split-R23-D1")]

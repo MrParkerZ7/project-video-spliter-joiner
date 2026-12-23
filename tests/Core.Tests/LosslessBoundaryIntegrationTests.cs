@@ -213,6 +213,27 @@ public sealed class LosslessBoundaryFixtures : IDisposable
                     Dir, "vfrburst.mp4", 60, 30, "-vf", "select='lt(mod(n,120),20)'", "-fps_mode", "vfr",
                     "-c:v", "libx264", "-g", "20", "-keyint_min", "20", "-sc_threshold", "0", "-bf", "3");
 
+            // T-339: a Matroska file whose sound starts 1.5 s before its picture (a sync offset), so the format starts before 0
+            // (-1.522 s with the AAC priming) while the video starts at 0.
+            case "earlyaudio":
+                {
+                    var path = Path.Combine(Dir, "earlyaudio.mkv");
+                    var run = await Runner().RunAsync(FfmpegArgs.ForFfmpeg()
+                        .Raw("-y", "-loglevel", "error")
+                        .Raw("-f", "lavfi", "-i", "testsrc=size=320x240:rate=30:duration=10")
+                        .Raw("-itsoffset", "-1.5", "-f", "lavfi", "-i", "sine=frequency=440:duration=11.5")
+                        .Raw("-c:v", "libx264", "-g", "30", "-keyint_min", "30", "-sc_threshold", "0", "-pix_fmt", "yuv420p")
+                        .Raw("-c:a", "aac", "-avoid_negative_ts", "disabled")
+                        .Output(path));
+                    run.ExitCode.Should().Be(0, run.StdErrText);
+                    return path;
+                }
+
+            // T-339: a .ts whose 33-bit clock wraps round about 3 s in (2^33 / 90000 = 95443.7 s), so ffmpeg reads the part
+            // before the wrap as negative time and the format starts before 0.
+            case "tswrap":
+                return await RemuxAsync(await GetAsync("bframes"), "wrap.ts", "-output_ts_offset", "95440.7");
+
             // A constant-frame-rate MP4 with a 2.5 s GOP and B-frames (T-237 review: an end trim whose end is before the middle of the GOP).
             case "cfr25":
                 return await SmartCutJointIntegrityTests.MakeFixtureAsync(
@@ -1037,6 +1058,55 @@ public sealed class LosslessBoundaryIntegrationTests : IClassFixture<LosslessBou
         check.PlannedFrames.Should().BeGreaterThan((int)(cut * 30) - 5, "precondition: the cut snaps to its own second");
         check.StartsRight.Should().BeTrue(check.Describe());
         (check.Frames - check.PlannedFrames).Should().BeInRange(0, 3, "an end overrun of stream copy (T-220) at most: " + check.Describe());
+    }
+
+    // serves-spec: SPEC-001#I16 - T-339: the first part of a file whose format starts before 0 is read from the file's start.
+    // Shipped code seeked by the size of that negative start, so the sound before the picture (the Matroska file) and the
+    // pictures before the clock wrapped (the TS) were left out of part 1.
+    [Trait("serves-spec", "SPEC-001")]
+    [SkippableTheory]
+    [InlineData("earlyaudio", 3.0)]
+    [InlineData("tswrap", 1.4)]
+    public async Task SubsetFirstPart_WhenTheFormatStartsBeforeZero_KeepsItsOpeningSoundAndPictures(string shape, double cut)
+    {
+        RequireBinaries();
+        var src = await _fx.GetAsync(shape);
+        (await LosslessBoundary.FormatStartTimeAsync(src)).Should().BeLessThan(-0.5, "precondition: the format starts before 0");
+        var probe = Probe();
+        var end = (await PlanAsync(probe, src, new[] { S(cut) }))[0].End!.Value;
+
+        var (check, path) = await SubsetAsync(shape, 1, cut);
+        var sound = (await LosslessBoundary.AudioPacketTimesAsync(path)).Count;
+        var planned = (await LosslessBoundary.AudioPacketTimesAsync(src)).Count(t => t < end.TotalSeconds);
+        _output.WriteLine($"{shape}: {sound} sound packets (planned {planned})");
+
+        check.StartsRight.Should().BeTrue(check.Describe());
+        (check.Frames - check.PlannedFrames).Should().BeInRange(0, 3, "stream copy's end overrun (T-220) at most: " + check.Describe());
+        sound.Should().BeInRange(planned - 1, planned + 2, "the part holds the file's sound from its first packet to the cut");
+    }
+
+    // serves-spec: SPEC-001#I16 - T-339: the first parts that were right before stay right: a Matroska file whose sound starts
+    // 0.023 s early (its AAC priming), and a TS, which starts after 0. (The MP4 whose first keyframe is before zero, "negkf",
+    // is not here: its format starts at 0, so the change never reaches it.)
+    [Trait("serves-spec", "SPEC-001")]
+    [SkippableTheory]
+    [InlineData("mkvnative", 3.0)]
+    [InlineData("ts", 3.5)]
+    public async Task SubsetFirstPart_OnShapesThatWereRight_KeepsItsFirstPictureAndItsSound(string shape, double cut)
+    {
+        RequireBinaries();
+        var src = await _fx.GetAsync(shape);
+        var probe = Probe();
+        var end = (await PlanAsync(probe, src, new[] { S(cut) }))[0].End!.Value;
+
+        var (check, path) = await SubsetAsync(shape, 1, cut);
+        var sound = (await LosslessBoundary.AudioPacketTimesAsync(path)).Count;
+        var planned = (await LosslessBoundary.AudioPacketTimesAsync(src)).Count(t => t < end.TotalSeconds);
+        _output.WriteLine($"{shape}: format start {await LosslessBoundary.FormatStartTimeAsync(src)}, {sound} sound packets (planned {planned})");
+
+        check.StartsRight.Should().BeTrue(check.Describe());
+        (check.Frames - check.PlannedFrames).Should().BeInRange(0, 3, check.Describe());
+        sound.Should().BeInRange(planned - 1, planned + 2);
     }
 
     // serves-spec: SPEC-001#I74 - T-245: the chapters of a selected part keep their place. Shipped code counted the part from its aim,

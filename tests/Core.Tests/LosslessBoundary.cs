@@ -94,6 +94,18 @@ internal static class LosslessBoundary
             doc.RootElement.GetProperty("format").GetProperty("start_time").GetString()!, CultureInfo.InvariantCulture);
     }
 
+    /// <summary>The presentation time of each packet of the first audio stream, in seconds, as ffprobe reads them (T-339).</summary>
+    public static async Task<IReadOnlyList<double>> AudioPacketTimesAsync(string mediaPath)
+    {
+        var json = await new FfprobeRunner(Locator()).RunJsonAsync(
+            FfmpegArgs.ForFfprobe()
+                .Raw("-v", "error", "-select_streams", "a:0", "-show_entries", "packet=pts_time", "-print_format", "json")
+                .Input(mediaPath));
+        using var doc = JsonDocument.Parse(json);
+        return doc.RootElement.GetProperty("packets").EnumerateArray()
+            .Select(p => double.Parse(p.GetProperty("pts_time").GetString()!, CultureInfo.InvariantCulture)).ToList();
+    }
+
     /// <summary>The start of each chapter of <paramref name="mediaPath"/> in seconds, read with ffprobe directly (T-245).</summary>
     public static async Task<IReadOnlyList<double>> ChapterStartsAsync(string mediaPath)
     {

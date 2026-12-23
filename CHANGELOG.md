@@ -23,6 +23,9 @@ goal; `0.1.0` is the first end-to-end, shippable cut.
   restore.
 
 ### Fixed
+- **The first part of a split keeps its opening when a file starts before zero.** Exporting only some parts (a Bulk Cut that
+  trims only the end included) could drop the start of part 1: the sound of a file whose sound begins ahead of its picture,
+  or the first seconds of a TS recording whose clock wraps round.
 - **A long tooltip is no longer cut off.** Tooltips longer than about 50 characters lost their end instead of wrapping onto a
   second line.
 - **Exact cut keeps a phone's portrait video the right way up.** A rotated video came out sideways after the first couple of
