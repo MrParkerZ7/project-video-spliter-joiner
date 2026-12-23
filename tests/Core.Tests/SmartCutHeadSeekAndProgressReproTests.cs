@@ -102,7 +102,7 @@ public sealed class SmartCutHeadSeekAndProgressReproTests : IDisposable
     public void HeadReencode_PutsTheSeekBeforeTheInput()
     {
         var tokens = SmartCutArgsBuilder.HeadReencode(
-            @"C:\v\clip.mp4", S(104.5), S(106), H264Aac(), "libx264", "aac", @"C:\v\head.mp4").ToList().ToList();
+            @"C:\v\clip.mp4", S(104.5), S(106), H264Aac(), "libx264", @"C:\v\head.mp4").ToList().ToList();
 
         tokens.IndexOf("-ss").Should().BeLessThan(tokens.IndexOf("-i"),
             "-ss <start> before -i <input> is an input seek: the decode starts at the keyframe before the start, not at 0");

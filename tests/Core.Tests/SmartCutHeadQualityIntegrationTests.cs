@@ -78,9 +78,9 @@ public sealed class SmartCutHeadQualityIntegrationTests : IDisposable
     private async Task<string> BuildHeadAsync(string source, TimeSpan start, TimeSpan headEnd, bool withSettings, string name)
     {
         var info = ((ProbeResult.ProbeSucceeded)await Probe().ProbeAsync(source)).Info;
-        SmartCutArgsBuilder.TryResolveEncoders(info, out var venc, out var aenc, out var why).Should().BeTrue(why);
+        SmartCutArgsBuilder.TryResolveEncoders(info, out var venc, out _, out var why).Should().BeTrue(why);
         var headPath = Path.Combine(_dir, name + Path.GetExtension(source));
-        var tokens = SmartCutArgsBuilder.HeadReencode(source, start, headEnd, info, venc!, aenc, headPath).ToList().ToList();
+        var tokens = SmartCutArgsBuilder.HeadReencode(source, start, headEnd, info, venc!, headPath).ToList().ToList();
         var crf = SmartCutArgsBuilder.X264HeadCrf.ToString(CultureInfo.InvariantCulture);
         if (withSettings)
         {
@@ -225,9 +225,9 @@ public sealed class SmartCutHeadQualityIntegrationTests : IDisposable
         RequireBinaries();
         var src = await MakeSourceAsync("q.mp4", 24, 25, "yuv420p", "-g", "250", "-keyint_min", "250", "-sc_threshold", "0", "-bf", "2");
         var info = ((ProbeResult.ProbeSucceeded)await Probe().ProbeAsync(src)).Info;
-        SmartCutArgsBuilder.TryResolveEncoders(info, out var venc, out var aenc, out _).Should().BeTrue();
+        SmartCutArgsBuilder.TryResolveEncoders(info, out var venc, out _, out _).Should().BeTrue();
         var headPath = Path.Combine(_dir, "head-crf23.mp4");
-        var tokens = SmartCutArgsBuilder.HeadReencode(src, S(2.4), S(10), info, venc!, aenc, headPath).ToList().ToList();
+        var tokens = SmartCutArgsBuilder.HeadReencode(src, S(2.4), S(10), info, venc!, headPath).ToList().ToList();
         tokens[tokens.IndexOf("-crf") + 1] = "23";
         (await Runner().RunAsync(FfmpegArgs.ForFfmpeg().Raw(tokens.Skip(2).ToArray()))).ExitCode.Should().Be(0);
         var slow = await BuildHeadAsync(src, S(2.4), S(10), withSettings: false, "head-default");
@@ -268,9 +268,9 @@ public sealed class SmartCutHeadQualityIntegrationTests : IDisposable
         RequireBinaries();
         var src = await MakeSourceAsync("u.mp4", 12, 25, "yuv420p", "-g", "50", "-keyint_min", "50", "-sc_threshold", "0", "-bf", "2");
         var info = ((ProbeResult.ProbeSucceeded)await Probe().ProbeAsync(src)).Info;
-        SmartCutArgsBuilder.TryResolveEncoders(info, out var venc, out var aenc, out _).Should().BeTrue();
+        SmartCutArgsBuilder.TryResolveEncoders(info, out var venc, out _, out _).Should().BeTrue();
         var headPath = Path.Combine(_dir, "head-ultrafast.mp4");
-        var tokens = SmartCutArgsBuilder.HeadReencode(src, S(3.4), S(4.0), info, venc!, aenc, headPath).ToList().ToList();
+        var tokens = SmartCutArgsBuilder.HeadReencode(src, S(3.4), S(4.0), info, venc!, headPath).ToList().ToList();
         tokens[tokens.IndexOf("-preset") + 1] = "ultrafast";
         (await Runner().RunAsync(FfmpegArgs.ForFfmpeg().Raw(tokens.Skip(2).ToArray()))).ExitCode.Should().Be(0);
 

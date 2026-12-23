@@ -37,9 +37,9 @@ public sealed class SmartCutHeadQualityTests : IDisposable
         new[] { new StreamInfo(0, video, "video", 1920, 1080, "yuv420p", null, null, "1/12800") },
         new[] { new StreamInfo(1, audio, "audio", null, null, null, 48000, 2, "1/48000") });
 
-    private static List<string> HeadTokens(string videoEncoder, string audioEncoder = "aac") =>
+    private static List<string> HeadTokens(string videoEncoder) =>
         SmartCutArgsBuilder.HeadReencode(
-            @"C:\v\clip.mp4", S(5), S(8), Info(), videoEncoder, audioEncoder, @"C:\v\head.mp4").ToList().ToList();
+            @"C:\v\clip.mp4", S(5), S(8), Info(), videoEncoder, @"C:\v\head.mp4").ToList().ToList();
 
     // serves-spec: SPEC-001#I45 / SPEC-001#I72 - the repro, written first. A libx264 head is `-c:v libx264 -preset veryfast -crf N`:
     // the preset and the crf directly after the codec, both named constants of the builder (one place to change them). The shipped
@@ -71,7 +71,7 @@ public sealed class SmartCutHeadQualityTests : IDisposable
     }
 
     // serves-spec: SPEC-001#I45 - every other encoder is unchanged: no -preset and no -crf, and the tokens are exactly the ones the
-    // head had (codec, pix_fmt, size, the audio codec/rate/channels).
+    // head had (codec, pix_fmt, size), and the sound copied (T-331).
     [Trait("serves-spec", "SPEC-001")]
     [Theory]
     [InlineData("libvpx-vp9")]
@@ -88,7 +88,7 @@ public sealed class SmartCutHeadQualityTests : IDisposable
         {
             "-y", "-noautorotate", "-ss", "5", "-i", @"C:\v\clip.mp4", "-t", "3", "-map", "0",
             "-c:v", encoder, "-pix_fmt", "yuv420p", "-s", "1920x1080",
-            "-c:a", "aac", "-ar", "48000", "-ac", "2", @"C:\v\head.mp4",
+            "-c:a", "copy", "-copypriorss", "0", @"C:\v\head.mp4",
         });
     }
 
@@ -99,7 +99,7 @@ public sealed class SmartCutHeadQualityTests : IDisposable
     {
         var silent = new MediaInfo(S(60), "mov,mp4", Info().VideoStreams, Array.Empty<StreamInfo>());
 
-        var tokens = SmartCutArgsBuilder.HeadReencode(@"C:\v\clip.mp4", S(5), S(8), silent, "libx264", null, @"C:\v\head.mp4").ToList().ToList();
+        var tokens = SmartCutArgsBuilder.HeadReencode(@"C:\v\clip.mp4", S(5), S(8), silent, "libx264", @"C:\v\head.mp4").ToList().ToList();
 
         tokens.Should().ContainInOrder("-c:v", "libx264", "-preset", "veryfast", "-crf");
     }

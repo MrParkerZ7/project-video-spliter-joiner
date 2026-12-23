@@ -87,6 +87,87 @@ internal static class SmartCutJointTiming
         return path;
     }
 
+    /// <summary>One sound track of <see cref="MakeTracksSourceAsync"/>: the encoder, channel count, sample rate, length and late start.</summary>
+    internal readonly record struct Track(string Encoder, int Channels, int SampleRate, double Seconds = 12, double Delay = 0);
+
+    /// <summary>
+    /// A 12 s, 30 fps H.264 source with a 2 s GOP and one sound track per <paramref name="tracks"/> entry, each with its own
+    /// tone (T-331): the shape a "passthrough" preset writes, AAC stereo beside AC-3 5.1. <paramref name="audioFirst"/> puts
+    /// the first sound track before the picture, as some muxers do.
+    /// </summary>
+    public static async Task<string> MakeTracksSourceAsync(string dir, string name, IReadOnlyList<Track> tracks, bool audioFirst = false)
+    {
+        var path = Path.Combine(dir, name);
+        var args = FfmpegArgs.ForFfmpeg()
+            .Raw("-y", "-loglevel", "error")
+            .Raw("-f", "lavfi", "-i", "testsrc2=size=320x240:rate=30:duration=12");
+        for (var i = 0; i < tracks.Count; i++)
+        {
+            var tone = (440 * (i + 1)).ToString(CultureInfo.InvariantCulture);
+            var rate = tracks[i].SampleRate.ToString(CultureInfo.InvariantCulture);
+            var length = tracks[i].Seconds.ToString(CultureInfo.InvariantCulture);
+            if (tracks[i].Delay > 0)
+            {
+                args.Raw("-itsoffset", tracks[i].Delay.ToString(CultureInfo.InvariantCulture));
+            }
+
+            args.Raw("-f", "lavfi", "-i", $"sine=frequency={tone}:sample_rate={rate}:duration={length}");
+        }
+
+        var order = Enumerable.Range(1, tracks.Count).Select(i => $"{i}:a:0").ToList();
+        order.Insert(audioFirst ? 1 : 0, "0:v:0");
+        foreach (var map in order)
+        {
+            args.Raw("-map", map);
+        }
+
+        args.Raw("-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p", "-g", "60", "-keyint_min", "60", "-sc_threshold", "0", "-bf", "2");
+        for (var i = 0; i < tracks.Count; i++)
+        {
+            var n = i.ToString(CultureInfo.InvariantCulture);
+            args.Raw($"-c:a:{n}", tracks[i].Encoder, $"-ac:a:{n}", tracks[i].Channels.ToString(CultureInfo.InvariantCulture));
+        }
+
+        var run = await Runner().RunAsync(args.Raw("-t", "12").Output(path));
+        run.ExitCode.Should().Be(0, "the fixture must be produced before anything is asserted: " + run.StdErrText);
+        return path;
+    }
+
+    /// <summary>Codec, channels and sample rate of every sound track, in file order (T-331).</summary>
+    public static async Task<IReadOnlyList<string>> AudioShapesAsync(string path)
+    {
+        using var doc = JsonDocument.Parse(await Prober().RunJsonAsync(FfmpegArgs.ForFfprobe()
+            .Raw("-v", "error", "-select_streams", "a", "-show_entries", "stream=codec_name,channels,sample_rate", "-print_format", "json").Input(path)));
+        return doc.RootElement.GetProperty("streams").EnumerateArray()
+            .Select(s => $"{s.GetProperty("codec_name").GetString()} {s.GetProperty("channels").GetInt32()} ch {s.GetProperty("sample_rate").GetString()} Hz")
+            .ToList();
+    }
+
+    /// <summary>
+    /// The content of sound track <paramref name="track"/>: the md5 of every packet's bytes, with its presentation time (T-331).
+    /// A copied track is the source's own packets; a packet written twice, lost or re-encoded shows here even when the muxer has
+    /// squeezed its duration to nothing, which the gap reading cannot see.
+    /// </summary>
+    public static async Task<IReadOnlyList<(double Pts, string Hash)>> AudioPacketHashesAsync(string path, int track)
+    {
+        using var doc = JsonDocument.Parse(await Prober().RunJsonAsync(FfmpegArgs.ForFfprobe()
+            .Raw("-v", "error", "-select_streams", "a:" + track.ToString(CultureInfo.InvariantCulture))
+            .Raw("-show_data_hash", "md5", "-show_entries", "packet=pts_time,data_hash", "-print_format", "json").Input(path)));
+        return doc.RootElement.GetProperty("packets").EnumerateArray()
+            .Select(p => (Num(p, "pts_time"), p.GetProperty("data_hash").GetString()!))
+            .ToList();
+    }
+
+    /// <summary>
+    /// The hashes the Exact result of <c>[<paramref name="start"/>, <paramref name="end"/>)</c> must hold in sound track
+    /// <paramref name="track"/>: the source's own packets whose presentation time falls in the range (T-331).
+    /// </summary>
+    public static async Task<IReadOnlyList<string>> SourceAudioHashesAsync(string source, int track, double start, double? end) =>
+        (await AudioPacketHashesAsync(source, track))
+            .Where(p => p.Pts >= start - 1e-6 && (end is not { } e || p.Pts < e - 1e-6))
+            .Select(p => p.Hash)
+            .ToList();
+
     /// <summary>
     /// A source whose picture stops while its sound goes on (T-190, third pass): 20 s, 30 fps, 48 kHz stereo AAC, video frames
     /// only before 10.2 s and from 12.5 s (the last frame before the gap is at 10.166667 s), audio continuous. libx264 with
@@ -282,9 +363,22 @@ internal static class SmartCutJointTiming
         return sorted[sorted.Count / 2];
     }
 
-    /// <summary>An audio stream's span: first pts to last pts plus that packet's duration (an AAC packet's duration is its own).</summary>
-    private static double Span(IReadOnlyList<Pkt> sortedByPts) =>
-        sortedByPts.Count == 0 ? 0 : sortedByPts[^1].Pts + sortedByPts[^1].Duration - sortedByPts[0].Pts;
+    /// <summary>
+    /// An audio stream's span: first pts to last pts plus that packet's duration (an AAC packet's duration is its own). The MP4
+    /// ffmpeg writes states no duration for a copied file's last Opus packet (its samples are all there, T-331), so that one is
+    /// taken as long as the stream's other packets.
+    /// </summary>
+    private static double Span(IReadOnlyList<Pkt> sortedByPts)
+    {
+        if (sortedByPts.Count == 0)
+        {
+            return 0;
+        }
+
+        var last = sortedByPts[^1];
+        var length = double.IsNaN(last.Duration) ? Median(sortedByPts.Select(p => p.Duration)) : last.Duration;
+        return last.Pts + length - sortedByPts[0].Pts;
+    }
 
     /// <summary>
     /// A video stream's length: its frame count times the frame interval (a constant-rate stream's duration). Not first pts to

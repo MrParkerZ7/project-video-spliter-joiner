@@ -128,10 +128,12 @@ public sealed class SmartCutTests
     {
         var args = SmartCutArgsBuilder.HeadReencode(
             @"C:\v\clip.mp4", TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(8),
-            H264Aac(), "libx264", "aac", @"C:\v\head.mp4").ToList();
+            H264Aac(), "libx264", @"C:\v\head.mp4").ToList();
 
         args.Should().Contain("libx264").And.Contain("yuv420p").And.Contain("1920x1080");
-        args.Should().Contain("aac").And.Contain("48000").And.Contain("2");
+        // T-331 (recorded contract change; this assertion used to demand the first track's codec, rate and channels): the sound is
+        // copied, so every track keeps its own, and none of the sound before the start is kept.
+        args.Should().ContainInOrder("-c:a", "copy", "-copypriorss", "0").And.NotContain("-ar").And.NotContain("-ac");
         // T-191 (recorded contract change; this assertion used to demand an OUTPUT seek, -ss AFTER -i): the INPUT seek (-ss
         // BEFORE -i, ffmpeg's accurate_seek) starts the decode at the keyframe before the start and drops frames until it, so the
         // cut is just as frame-exact and the decode no longer runs from the start of the file.
@@ -148,7 +150,7 @@ public sealed class SmartCutTests
     {
         var tokens = SmartCutArgsBuilder.HeadReencode(
             @"C:\v\clip.mp4", TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(8),
-            H264Aac(), "libx264", "aac", @"C:\v\head.mp4").ToList().ToList();
+            H264Aac(), "libx264", @"C:\v\head.mp4").ToList().ToList();
 
         tokens.Count(t => t == "-ss").Should().Be(1, "one seek, and it is on the input");
         tokens.Should().NotContain("-noaccurate_seek", "accurate_seek (ffmpeg's default) is what makes the start frame-exact");
@@ -171,8 +173,8 @@ public sealed class SmartCutTests
             "-c:v", "libx264", "-preset", SmartCutArgsBuilder.X264HeadPreset,
             "-crf", SmartCutArgsBuilder.X264HeadCrf.ToString(System.Globalization.CultureInfo.InvariantCulture),
             "-pix_fmt", "yuv420p", "-s", "1920x1080",
-            "-c:a", "aac", "-ar", "48000", "-ac", "2", @"C:\v\head.mp4",
-        }, "the codec, pix_fmt, size, sample-rate and channel tokens are unchanged; T-192 (a recorded contract change) put the libx264 preset and crf after the codec, and T-202 (another) -noautorotate before the input");
+            "-c:a", "copy", "-copypriorss", "0", @"C:\v\head.mp4",
+        }, "the codec, pix_fmt and size tokens are unchanged; T-192 (a recorded contract change) put the libx264 preset and crf after the codec, T-202 (another) -noautorotate before the input, and T-331 (another) copies the sound");
     }
 
     // SPEC-001#I44 (T-190) - the kept part is no longer copied into a tail file: the concat reads the SOURCE itself from the

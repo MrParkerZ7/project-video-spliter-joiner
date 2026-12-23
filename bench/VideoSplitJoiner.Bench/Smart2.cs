@@ -110,7 +110,7 @@ internal static class Smart2
                 {
                     if (engine)
                     {
-                        var a = SmartCutArgsBuilder.HeadReencode(fx.Path, plan.Start, headEnd, info, venc!, aenc, head);
+                        var a = SmartCutArgsBuilder.HeadReencode(fx.Path, plan.Start, headEnd, info, venc!, head);
                         var (s, u) = await Meter.Run(async () => ok2 &= (await c.Ffmpeg.RunAsync(a)).Success);
                         times.Add((s, u));
                     }
@@ -136,7 +136,9 @@ internal static class Smart2
                     // T-190: the engine's second run reads the source itself from the boundary keyframe; there is no tail file.
                     var list = Path.Combine(dir, "list.txt");
                     await File.WriteAllTextAsync(list, SmartCutArgsBuilder.RenderJointList(head, dur, fx.Path, headEnd, null));
-                    await c.Ffmpeg.RunAsync(JoinArgsBuilder.ConcatCopy(list, final));
+                    await c.Ffmpeg.RunAsync(info.HasAudio
+                        ? SmartCutArgsBuilder.JointCopy(list, fx.Path, plan.Start, null, info, final)
+                        : JoinArgsBuilder.ConcatCopy(list, final));
                     var finalStarts = await StreamStarts(c, final);
                     var fc = await CountPackets(c, final);
                     var tailPsnr = DPsnr(await c.RunFfmpeg("-ss", sDur, "-t", "2", "-i", final, "-ss", sHeadEnd, "-t", "2", "-i", fx.Path, "-lavfi", "[0:v][1:v]psnr", "-f", "null", "-"));

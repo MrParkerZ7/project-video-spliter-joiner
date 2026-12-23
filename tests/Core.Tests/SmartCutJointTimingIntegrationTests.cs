@@ -138,6 +138,9 @@ public sealed class SmartCutJointTimingIntegrationTests : IDisposable
         report.AllErrorLines.Should().Be(0);
         report.Passes.Should().BeTrue("frames from the joint on are the source's own, in order: " + report.Describe());
 
+        // The sound is the source's own packets of [Start, End), each once (T-331).
+        await AssertSoundIsTheSourcesAsync(cut, track: 0);
+
         // Durations, against the source's own packets.
         var overrunAllowed = cut.End is null ? 0 : m.HasBFrames;
         m.OverrunFrames.Should().BeInRange(0, overrunAllowed, "the end overrun is the source's has_b_frames at most (T-220)");
@@ -163,6 +166,105 @@ public sealed class SmartCutJointTimingIntegrationTests : IDisposable
         var listLines = cut.Runner.ConcatLists[0].Split('\n', StringSplitOptions.RemoveEmptyEntries);
         listLines.Where(l => l.StartsWith("file ", StringComparison.Ordinal)).Skip(1).Should().ContainSingle()
             .Which.Should().Be("file " + JoinArgsBuilder.QuoteConcatPath(Path.GetFullPath(cut.Source)), "the second entry is the source");
+    }
+
+    /// <summary>Sound track <paramref name="track"/> of the final holds the source's own packets of the range, in order, once each.</summary>
+    private static async Task AssertSoundIsTheSourcesAsync(CutRun cut, int track)
+    {
+        var want = await SourceAudioHashesAsync(cut.Source, track, cut.EffectiveStart, cut.End);
+        var got = (await AudioPacketHashesAsync(cut.Dest, track)).Select(p => p.Hash).ToList();
+        got.Count.Should().Be(want.Count, $"sound track {track} holds the source's packets of [Start, End), none twice and none lost");
+        got.Should().Equal(want, $"sound track {track} is the source's own packets, not a re-encode");
+    }
+
+    // ---- T-331: sound tracks that differ, and AC-3 / E-AC-3 ---------------------------------------------------
+
+    // serves-spec: SPEC-001#I68 — AC-3 and E-AC-3 (1536-sample frames, 32 ms) meet every joint criterion AAC meets. The re-encoded
+    // head's sound plus the concat's pre-inpoint packets overlapped by a frame.
+    [Trait("serves-spec", "SPEC-001")]
+    [SkippableTheory]
+    [InlineData("ac3", null)]
+    [InlineData("ac3", 9.3)]
+    [InlineData("eac3", null)]
+    [InlineData("eac3", 9.3)]
+    public async Task AnExactCut_OfAc3OrEac3Sound_PassesEveryJointCriterion(string audio, double? end)
+    {
+        RequireBinaries();
+        var src = await MakeCodecSourceAsync(_dir, audio + ".mp4", "-c:v libx264 -preset veryfast -bf 2", "yuv420p", audio);
+
+        var cut = await CutAsync(src, 3.3, end, "exact.mp4");
+
+        await AssertJointAsync(cut, audio);
+    }
+
+    // serves-spec: SPEC-001#I45 — sound tracks that differ in codec or layout keep their own, track by track. The head re-encoded
+    // every track with the first track's settings and the final took the head's stream settings: AC-3 5.1 beside AAC stereo gave
+    // hundreds of decoder errors on a result reported Done.
+    [Trait("serves-spec", "SPEC-001")]
+    [SkippableTheory]
+    [InlineData("ac3", 6, false, null)]
+    [InlineData("ac3", 6, true, 9.3)]
+    [InlineData("aac", 6, false, null)]
+    [InlineData("libopus", 2, false, null)]
+    [InlineData("ac3", 6, false, 3.9)]    // inside one GOP: a full re-encode, the head is the whole output
+    public async Task AnExactCut_OfSoundTracksThatDiffer_KeepsEachTrackItsOwn(string second, int channels, bool audioFirst, double? end)
+    {
+        RequireBinaries();
+        var tracks = new[] { new Track("aac", 2, 48000), new Track(second, channels, 48000) };
+        var src = await MakeTracksSourceAsync(_dir, "tracks.mp4", tracks, audioFirst);
+
+        var cut = await CutAsync(src, 3.3, end, "exact.mp4");
+
+        cut.Result.FellBack.Should().BeFalse($"the source is exact-cuttable (reason: {cut.Result.FallbackReason})");
+        using var scope = new AssertionScope($"aac + {second} {channels} ch, end {end}");
+        var (_, lines) = await SmartCutJointIntegrity.DecodeAsync(cut.Dest);
+        lines.Should().BeEmpty("a decode of every stream of the final prints no line");
+        (await AudioShapesAsync(cut.Dest)).Should().Equal(await AudioShapesAsync(src), "each track keeps its codec, channels and rate");
+        await AssertSoundIsTheSourcesAsync(cut, track: 0);
+        await AssertSoundIsTheSourcesAsync(cut, track: 1);
+    }
+
+    // serves-spec: SPEC-001#I46 — the concat matches the head's streams to the source's by position, and the MP4 muxer leaves out
+    // a sound track with no packet in the head's window. Ahead of the picture, that put the source's sound where the head's
+    // picture was: a result reported Done with no video. Such a head (the track not begun, already ended, or a head shorter than
+    // one sound frame) is a fall back, never that.
+    [Trait("serves-spec", "SPEC-001")]
+    [SkippableTheory]
+    [InlineData("aac", 6, 6, 3.3)]        // the first track begins at 6 s
+    [InlineData("aac", 1.5, 0, 3.3)]      // the first track ended before the cut
+    [InlineData("flac", 12, 0, 5.967)]    // a 33 ms head between two FLAC frames (96 ms each: 5.952 and 6.048 s)
+    public async Task AnExactCut_WhoseHeadWouldLoseASoundTrackAheadOfThePicture_FallsBack(string first, double seconds, double delay, double start)
+    {
+        RequireBinaries();
+        var tracks = new[] { new Track(first, 2, 48000, seconds, delay), new Track("aac", 2, 48000) };
+        var src = await MakeTracksSourceAsync(_dir, "lost.mp4", tracks, audioFirst: true);
+
+        var cut = await CutAsync(src, start, null, "exact.mp4");
+
+        cut.Result.FellBack.Should().BeTrue("the head has no packet of the first sound track, which stands before the picture");
+        cut.Result.FallbackReason.Should().Be(SmartCutEngine.SoundLayoutReason);
+        File.Exists(cut.Dest).Should().BeFalse("nothing is written for a cut handed back to the lossless path");
+    }
+
+    // serves-spec: SPEC-001#I46 — a file type whose muxer cannot hold one of the source's sound tracks (E-AC-3 in an .m4v, TrueHD
+    // or Opus elsewhere) is handed back with a reason, never a half-made head's error.
+    [Trait("serves-spec", "SPEC-001")]
+    [SkippableFact]
+    public async Task AnExactCut_IntoAFileTypeThatCannotHoldASoundTrack_FallsBackWithTheReason()
+    {
+        RequireBinaries();
+        var tracks = new[] { new Track("aac", 2, 48000), new Track("eac3", 2, 48000) };
+        var mp4 = await MakeTracksSourceAsync(_dir, "two.mp4", tracks);
+        var src = Path.Combine(_dir, "two.m4v");
+        var remux = await new FfmpegRunner(Locator()).RunAsync(FfmpegArgs.ForFfmpeg()
+            .Raw("-y", "-loglevel", "error").Input(mp4).Raw("-map", "0", "-c", "copy", "-f", "mp4").Output(src));
+        remux.ExitCode.Should().Be(0, "the fixture must be produced first: " + remux.StdErrText);
+
+        var cut = await CutAsync(src, 3.3, null, "exact.m4v");
+
+        cut.Result.FellBack.Should().BeTrue("the .m4v muxer has no tag for E-AC-3");
+        cut.Result.FallbackReason.Should().Be(SmartCutEngine.TrackNotHeldReason);
+        File.Exists(cut.Dest).Should().BeFalse("nothing is written for a cut handed back to the lossless path");
     }
 
     // ---- The repro: B-frame H.264 + AAC, 2 s GOP and 10 s GOP, a start-only cut and a kept middle ------------------

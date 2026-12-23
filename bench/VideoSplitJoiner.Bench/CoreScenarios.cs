@@ -843,7 +843,7 @@ internal static class CoreScenarios
             var head = Path.Combine(dir, "head" + ext);
             var final = Path.Combine(dir, "final" + ext);
             var headEnd = plan.HeadEnd ?? plan.End ?? info.Duration;
-            var headArgs = SmartCutArgsBuilder.HeadReencode(fx.Path, plan.Start, headEnd, info, v!, a, head);
+            var headArgs = SmartCutArgsBuilder.HeadReencode(fx.Path, plan.Start, headEnd, info, v!, head);
             FfmpegResult? hr = null;
             var (tHead, hu) = await Meter.Run(async () => hr = await c.Ffmpeg.RunAsync(headArgs));
             c.Results.Add("bulk", $"  Exact {tag}: head re-encode [{start}s..{headEnd.TotalSeconds}s] ({v}, input -ss)", fx.Key, "warm", 1, tHead, hu,
@@ -870,7 +870,10 @@ internal static class CoreScenarios
             await File.WriteAllTextAsync(
                 list, SmartCutArgsBuilder.RenderJointList(head, plan.HeadEnd.Value - plan.Start, fx.Path, plan.HeadEnd.Value, plan.End));
             FfmpegResult? cr = null;
-            var (tCat, cu) = await Meter.Run(async () => cr = await c.Ffmpeg.RunAsync(JoinArgsBuilder.ConcatCopy(list, final)));
+            var joint = info.HasAudio
+                ? SmartCutArgsBuilder.JointCopy(list, fx.Path, plan.Start, plan.End - plan.Start, info, final)
+                : JoinArgsBuilder.ConcatCopy(list, final);
+            var (tCat, cu) = await Meter.Run(async () => cr = await c.Ffmpeg.RunAsync(joint));
             c.Results.Add("bulk", $"  Exact {tag}: concat head + source from {plan.HeadEnd.Value.TotalSeconds}s -c copy", fx.Key, "warm", 1, tCat, cu,
                 $"exit {cr!.ExitCode}; final {(File.Exists(final) ? new FileInfo(final).Length / 1e6 : 0):0.0} MB written");
             return span;

@@ -7,11 +7,14 @@ namespace VideoSplitJoiner.Core.Split;
 /// <summary>
 /// Builds the ffmpeg commands for frame-exact ("smart") cutting (T-124, epic G-042).
 ///
-/// <para>The head fragment is the ONLY thing re-encoded, and it must come out compatible enough with
-/// the source's own packets that follow it for the concat demuxer to join them — same codec, pixel format,
-/// resolution and audio shape. Those parameters are read from the source's own probe result rather than assumed,
+/// <para>The head fragment's PICTURE is the ONLY thing re-encoded, and it must come out compatible enough with
+/// the source's own packets that follow it for the concat demuxer to join them — same codec, pixel format and
+/// resolution. Those parameters are read from the source's own probe result rather than assumed,
 /// and a codec this builder cannot map to an encoder is reported so the caller can fall back to the
 /// lossless cut instead of producing a file that fails (or silently corrupts) at concat time.</para>
+///
+/// <para>Sound is never re-encoded (T-331): every track of the result is the source's own packets of the kept range
+/// (<see cref="JointCopy"/>), so each keeps its codec, channels and rate, and none is written twice at the joint.</para>
 ///
 /// <para>The kept part is never written to a file of its own (T-190): the concat reads the source itself from the
 /// boundary keyframe (<see cref="RenderJointList"/>), so the kept bytes are written once and the joint lands on time.</para>
@@ -33,6 +36,8 @@ public static class SmartCutArgsBuilder
             ["av1"] = "libsvtav1",
         };
 
+    // The first sound track's codec still decides whether Exact runs, although no sound is re-encoded since T-331: which
+    // codecs a copy is proven for is T-344's question, and until then the gate answers as it did.
     private static readonly IReadOnlyDictionary<string, string> AudioEncoders =
         new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
         {
@@ -355,8 +360,11 @@ public static class SmartCutArgsBuilder
     }
 
     /// <summary>
-    /// The head fragment: <c>[start, end)</c> re-encoded to match the source so it can be concatenated
-    /// with the source's own packets from the boundary keyframe. Uses an INPUT seek (<c>-ss</c> BEFORE <c>-i</c>, T-191): with
+    /// The head fragment: <c>[start, end)</c> with its picture re-encoded to match the source so it can be concatenated
+    /// with the source's own packets from the boundary keyframe. Its sound tracks are copied, each as the source has it
+    /// (T-331): on a joint they only keep the head's stream layout the source's, so the concat matches stream to stream,
+    /// and <see cref="JointCopy"/> takes the sound from the source; on a re-encode with no copied part the head IS the result.
+    /// Either way they keep nothing from before the start: sound kept there shifts the joint by its length. Uses an INPUT seek (<c>-ss</c> BEFORE <c>-i</c>, T-191): with
     /// ffmpeg's default <c>accurate_seek</c> the demuxer jumps to the keyframe before <c>start</c>, the decoder drops the frames
     /// before it, and the fragment begins on the exact requested frame, so the decode is bounded by one GOP wherever in the file
     /// the cut is. For a CLOSED-GOP source those are the same frames an output seek gives (proven against the old output-seek
@@ -376,7 +384,6 @@ public static class SmartCutArgsBuilder
         TimeSpan end,
         MediaInfo info,
         string videoEncoder,
-        string? audioEncoder,
         string outputPath)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(inputPath);
@@ -429,22 +436,66 @@ public static class SmartCutArgsBuilder
             }
         }
 
-        if (info.HasAudio && audioEncoder is not null)
+        // T-331: one codec, rate and channel count for every track turned a second track that differs into packets declared as
+        // the first's. -copypriorss 0: the input seek reads from the keyframe before `start`, and none of that sound is kept.
+        if (info.HasAudio)
         {
-            var a = info.AudioStreams[0];
-            args.Raw("-c:a", audioEncoder);
-            if (a.SampleRate is { } sr && sr > 0)
-            {
-                args.Raw("-ar", sr.ToString(System.Globalization.CultureInfo.InvariantCulture));
-            }
-
-            if (a.Channels is { } ch && ch > 0)
-            {
-                args.Raw("-ac", ch.ToString(System.Globalization.CultureInfo.InvariantCulture));
-            }
+            args.Raw("-c:a", "copy", "-copypriorss", "0");
         }
 
         return args.Output(outputPath);
+    }
+
+    /// <summary>
+    /// The joint of a head re-encode (T-331): the picture from the concat of <paramref name="listFilePath"/> (the head, then the
+    /// source from the boundary keyframe), the sound from the source itself over the kept range, every stream copied.
+    ///
+    /// <code>
+    /// -y -f concat -safe 0 -i &lt;list&gt; -ss &lt;start&gt; [-t &lt;length&gt;] -i &lt;source&gt; -map 0:0 -map 1:1 … -c copy -copypriorss 0 -map_chapters -1 &lt;output&gt;
+    /// </code>
+    ///
+    /// <para><b>Why not the concat's own sound.</b> The concat demuxer hands over the second file's sound packets from before its
+    /// <c>inpoint</c>, which repeat what the head's sound already covered: every codec had about 0.1 s of sound written twice right
+    /// after the joint. The MP4 muxer squeezes those packets' durations to nothing for AAC, so only AC-3 and E-AC-3, whose packets
+    /// state their own length, showed it as an overlap. One continuous read of the source has no joint to get wrong.</para>
+    ///
+    /// <para>The maps are by stream index, in the source's order: the head is written with the source's layout, so index
+    /// <c>n</c> of the concat is stream <c>n</c> of the source. <c>-copypriorss 0</c> drops the packets the seek reads before
+    /// <paramref name="start"/>, so the sound begins with the first packet at or after it, at most one audio frame late. No
+    /// chapters are written, as the concat alone wrote none.</para>
+    /// </summary>
+    public static FfmpegArgs JointCopy(
+        string listFilePath, string sourcePath, TimeSpan start, TimeSpan? length, MediaInfo info, string outputPath)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(listFilePath);
+        ArgumentException.ThrowIfNullOrWhiteSpace(sourcePath);
+        ArgumentException.ThrowIfNullOrWhiteSpace(outputPath);
+        ArgumentNullException.ThrowIfNull(info);
+
+        var args = FfmpegArgs.ForFfmpeg()
+            .Raw("-y")
+            .Raw("-f", "concat")
+            .Raw("-safe", "0")
+            .Input(listFilePath)
+            .Raw("-ss", SplitPlanner.ToFfmpegSeconds(start));
+        if (length is { } l)
+        {
+            args.Raw("-t", SplitPlanner.ToFfmpegSeconds(l));
+        }
+
+        args.Input(sourcePath);
+
+        foreach (var stream in info.VideoStreams.Concat(info.AudioStreams).OrderBy(s => s.Index))
+        {
+            var input = stream.IsAudio ? 1 : 0;
+            args.Raw("-map", string.Create(System.Globalization.CultureInfo.InvariantCulture, $"{input}:{stream.Index}"));
+        }
+
+        return args
+            .Raw("-c", "copy")
+            .Raw("-copypriorss", "0")
+            .Raw("-map_chapters", "-1")
+            .Output(outputPath);
     }
 
     /// <summary>
@@ -461,11 +512,11 @@ public static class SmartCutArgsBuilder
     /// <para><c>HeadEnd</c> is by construction a keyframe (SPEC-001 I41), so the demuxer's seek to <c>inpoint</c> lands on it
     /// and no frame before it is copied; <c>inpoint</c> and <c>outpoint</c> are absolute source timestamps, the time base of
     /// the probe's keyframe list. The head's <c>duration</c> is exactly <paramref name="headDuration"/>
-    /// (<c>HeadEnd − Start</c>), whatever the head's AAC priming or padding makes its container duration, which fixes where
+    /// (<c>HeadEnd − Start</c>), whatever the head's container duration says, which fixes where
     /// the source leg starts. Seconds are formatted by <see cref="SplitPlanner.ToFfmpegSeconds"/> and paths are quoted by
     /// <see cref="JoinArgsBuilder.QuoteConcatPath"/>, the way Join's own list is; Join's <c>RenderConcatList</c> is
-    /// untouched. The command that reads it is the unchanged <see cref="JoinArgsBuilder.ConcatCopy"/>, so it still
-    /// satisfies <see cref="JoinArgsBuilder.SatisfiesCopyInvariant"/>.</para>
+    /// untouched. The command that reads it is <see cref="JointCopy"/> (for a source with no sound, the unchanged
+    /// <see cref="JoinArgsBuilder.ConcatCopy"/>), so it still satisfies <see cref="JoinArgsBuilder.SatisfiesCopyInvariant"/>.</para>
     /// </summary>
     public static string RenderJointList(
         string headPath, TimeSpan headDuration, string sourcePath, TimeSpan headEnd, TimeSpan? end)

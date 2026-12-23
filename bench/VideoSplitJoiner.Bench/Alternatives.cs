@@ -250,12 +250,12 @@ internal static class Alternatives
 
             var probe = c.NewProbe();
             if (await probe.ProbeAsync(fx.Path) is ProbeResult.ProbeSucceeded ok
-                && SmartCutArgsBuilder.TryResolveEncoders(ok.Info, out var v, out var a, out _))
+                && SmartCutArgsBuilder.TryResolveEncoders(ok.Info, out var v, out _, out _))
             {
                 foreach (var start in new[] { fx.Intro, fx.Duration - 15.5 })
                 {
                     var headEnd = Math.Ceiling(start / fx.Gop) * fx.Gop;
-                    var head = SmartCutArgsBuilder.HeadReencode(fx.Path, TimeSpan.FromSeconds(start), TimeSpan.FromSeconds(headEnd), ok.Info, v!, a, Path.Combine(tmp, "head" + Path.GetExtension(fx.Path)));
+                    var head = SmartCutArgsBuilder.HeadReencode(fx.Path, TimeSpan.FromSeconds(start), TimeSpan.FromSeconds(headEnd), ok.Info, v!, Path.Combine(tmp, "head" + Path.GetExtension(fx.Path)));
                     await Rec($"exact-cut head re-encode @{start}s, input -ss (SmartCutArgsBuilder.HeadReencode)", head.ToList().Skip(2).ToArray(), false);
                 }
             }
@@ -521,7 +521,7 @@ internal static class Alternatives
                 {
                     // The engine's own head tokens, minus the runner's -hide_banner -nostdin and the output path.
                     ($"current: -ss {sStart} -i in (input seek, T-191; {venc} -preset veryfast and the builder's -crf, X264HeadCrf: 20 from T-192, 18 from T-240; other encoders default)",
-                        SmartCutArgsBuilder.HeadReencode(fx.Path, plan.Start, headEnd, info, venc!, aenc, "<out>").ToList().Skip(2).SkipLast(1).ToArray()),
+                        SmartCutArgsBuilder.HeadReencode(fx.Path, plan.Start, headEnd, info, venc!, "<out>").ToList().Skip(2).SkipLast(1).ToArray()),
                 };
                 variants.AddRange(SmartHeads.Variants(fx, span));
 
@@ -565,7 +565,9 @@ internal static class Alternatives
                         var final = Path.Combine(dir, "final" + Path.GetExtension(fx.Path));
                         var list = Path.Combine(dir, "list.txt");
                         await File.WriteAllTextAsync(list, SmartCutArgsBuilder.RenderJointList(head, headEnd - plan.Start, fx.Path, headEnd, null));
-                        await c.Ffmpeg.RunAsync(JoinArgsBuilder.ConcatCopy(list, final));
+                        await c.Ffmpeg.RunAsync(info.HasAudio
+                            ? SmartCutArgsBuilder.JointCopy(list, fx.Path, plan.Start, null, info, final)
+                            : JoinArgsBuilder.ConcatCopy(list, final));
                         var fc = await CountFrames(c, final);
                         var expectFrames = (int)Math.Round((fx.Duration - start) * 30);
                         eq += $" | final {fc.Frames} frames (expect ~{expectFrames}) {fc.Duration:0.000}s | {await DecodeErrors(c, final)}";

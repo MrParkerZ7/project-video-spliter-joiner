@@ -143,9 +143,9 @@ public sealed class SmartCutLeadingPictureIntegrationTests : IDisposable
     private async Task<IReadOnlyList<string>> ShippedHeadHashesAsync(string source, TimeSpan start, TimeSpan headEnd)
     {
         var info = ((ProbeResult.ProbeSucceeded)await Probe().ProbeAsync(source)).Info;
-        SmartCutArgsBuilder.TryResolveEncoders(info, out var venc, out var aenc, out var why).Should().BeTrue(why);
+        SmartCutArgsBuilder.TryResolveEncoders(info, out var venc, out _, out var why).Should().BeTrue(why);
         var head = Path.Combine(_dir, "reference-head.mp4");
-        var tokens = SmartCutArgsBuilder.HeadReencode(source, start, headEnd, info, venc!, aenc, head).ToList().Skip(2).SkipLast(1).ToList();
+        var tokens = SmartCutArgsBuilder.HeadReencode(source, start, headEnd, info, venc!, head).ToList().Skip(2).SkipLast(1).ToList();
 
         // Move -ss <start> from before -i <input> to after it: the order the head had before T-191 (and the order that is not a seek).
         var ss = tokens.IndexOf("-ss");

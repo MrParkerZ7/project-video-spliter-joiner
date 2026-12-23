@@ -125,11 +125,11 @@ public sealed class SmartCutHeadSeekIntegrationTests : IDisposable, IClassFixtur
     {
         var probe = Probe();
         var info = ((ProbeResult.ProbeSucceeded)await probe.ProbeAsync(source)).Info;
-        SmartCutArgsBuilder.TryResolveEncoders(info, out var venc, out var aenc, out var why).Should().BeTrue(why);
+        SmartCutArgsBuilder.TryResolveEncoders(info, out var venc, out _, out var why).Should().BeTrue(why);
 
         var inputSeekHead = Path.Combine(_dir, "head-input-seek.mp4");
         var outputSeekHead = Path.Combine(_dir, "head-output-seek.mp4");
-        var args = SmartCutArgsBuilder.HeadReencode(source, S(effective), S(headEnd), info, venc!, aenc, inputSeekHead);
+        var args = SmartCutArgsBuilder.HeadReencode(source, S(effective), S(headEnd), info, venc!, inputSeekHead);
         var tokens = args.ToList().ToList();
         tokens.Where(t => t == "-ss").Should().ContainSingle();
         tokens.IndexOf("-ss").Should().BeLessThan(tokens.IndexOf("-i"), "the new head seeks before its input");

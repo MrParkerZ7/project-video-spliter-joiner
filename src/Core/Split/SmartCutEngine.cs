@@ -55,12 +55,13 @@ public interface ISmartCutEngine
 }
 
 /// <summary>
-/// Default <see cref="ISmartCutEngine"/>. Re-encodes only the head fragment (requested start → next
+/// Default <see cref="ISmartCutEngine"/>. Re-encodes only the picture of the head fragment (requested start → next
 /// keyframe) and joins it to the source's own packets from that keyframe on — so the cut is frame-exact while
-/// 99%+ of the output stays untouched bytes.
+/// 99%+ of the output stays untouched bytes. Every sound track is the source's own packets over the kept range (T-331).
 ///
 /// <para><b>Two ffmpeg runs for a head re-encode (T-190):</b> the head encode, then one concat that reads
-/// <c>[head, the source itself with inpoint/outpoint]</c> (<see cref="SmartCutArgsBuilder.RenderJointList"/>). The kept
+/// <c>[head, the source itself with inpoint/outpoint]</c> (<see cref="SmartCutArgsBuilder.RenderJointList"/>), taking the
+/// sound from the source beside it (<see cref="SmartCutArgsBuilder.JointCopy"/>). The kept
 /// part is never copied into a file of its own first, so it is written once, and the joint lands on its boundary frame
 /// with no audio overlap. A source whose format <c>start_time</c> is not zero, or that is Matroska/WebM, is a FALLBACK
 /// (<see cref="SmartCutArgsBuilder.TryResolveEncoders"/>): its keyframe times and the head's <c>-ss</c> offsets would not
@@ -174,7 +175,7 @@ public sealed class SmartCutEngine : ISmartCutEngine
         // same question: the Bulk Cut row decides from this one predicate whether it shows the end as requested, so the row and
         // the run must not disagree (SPEC-001 I71). A source with a subtitle, data or cover-picture stream is refused here too, for
         // the head leg and the end trim alike (T-224, T-238): the lossless cut carries every stream and the reason says so.
-        if (!SmartCutArgsBuilder.TryResolveEncoders(ok.Info, out var vEnc, out var aEnc, out var why, inputPath, outputPath))
+        if (!SmartCutArgsBuilder.TryResolveEncoders(ok.Info, out var vEnc, out _, out var why, inputPath, outputPath))
         {
             return new SmartCutResult(null, plan.Strategy, FellBack: true, why, TimeSpan.Zero, EndSnapped: endTrim);
         }
@@ -280,13 +281,20 @@ public sealed class SmartCutEngine : ISmartCutEngine
                 : plan.End ?? ok.Info.Duration;
 
             var headArgs = SmartCutArgsBuilder.HeadReencode(
-                inputPath, plan.Start, headEnd, ok.Info, vEnc!, aEnc, headPath);
+                inputPath, plan.Start, headEnd, ok.Info, vEnc!, headPath);
 
             // ffmpeg's time= counts the head's OUTPUT time, 0 .. HeadEnd - Start.
             var headRun = await _runner.RunAsync(
                 headArgs, headEnd - plan.Start, rowProgress.Slice(0d, headShare), ct).ConfigureAwait(false);
             if (headRun.ExitCode != 0 || !File.Exists(headPath))
             {
+                // T-331: the output's file type cannot hold one of the source's tracks (E-AC-3 in an .m4v): ffmpeg wrote nothing,
+                // so the cut is handed back with that reason, not reported as a failed re-encode.
+                if (headRun.StdErrText.Contains("Could not write header", StringComparison.Ordinal))
+                {
+                    return new SmartCutResult(null, plan.Strategy, FellBack: true, TrackNotHeldReason, TimeSpan.Zero);
+                }
+
                 throw new SplitException(
                     $"Exact cut failed while re-encoding the leading fragment of '{Path.GetFileName(inputPath)}'.");
             }
@@ -310,8 +318,16 @@ public sealed class SmartCutEngine : ISmartCutEngine
                 return new SmartCutResult(outputPath, plan.Strategy, false, null, plan.ReencodedDuration, plan.Start);
             }
 
-            // --- 3. One concat: the head, then the SOURCE ITSELF from the boundary keyframe (stream copy - reuses the
-            //        Join builder's command, no second impl). The kept bytes are written once, into the final. ---
+            // T-331: the concat matches the head's streams to the source's by position. The MP4 muxer leaves out a sound track with no
+            // packet in the head's window, and one left out ahead of the picture moves the picture up: the concat would then take the
+            // source's sound for it, and the final had no video. Asked only of a file with sound ahead of its picture.
+            if (ok.Info.HasVideo && !await HeadKeepsThePictureInPlaceAsync(headPath, ok.Info, ct).ConfigureAwait(false))
+            {
+                return new SmartCutResult(null, plan.Strategy, FellBack: true, SoundLayoutReason, TimeSpan.Zero);
+            }
+
+            // --- 3. One concat: the head, then the SOURCE ITSELF from the boundary keyframe, the sound from the source over
+            //        the kept range (T-331), all stream copy. The kept bytes are written once, into the final. ---
             var headEndTime = plan.HeadEnd!.Value;
             var listPath = Path.Combine(tempDir, "concat.txt");
             await File.WriteAllTextAsync(
@@ -324,7 +340,15 @@ public sealed class SmartCutEngine : ISmartCutEngine
             var kept = (plan.End ?? ok.Info.Duration) - plan.Start;
             var headFraction = kept > TimeSpan.Zero ? (headEndTime - plan.Start).TotalSeconds / kept.TotalSeconds : 0d;
 
-            var concatArgs = JoinArgsBuilder.ConcatCopy(listPath, finalTemp);
+            var concatArgs = ok.Info.HasAudio
+                ? SmartCutArgsBuilder.JointCopy(listPath, inputPath, plan.Start, plan.End - plan.Start, ok.Info, finalTemp)
+                : JoinArgsBuilder.ConcatCopy(listPath, finalTemp);
+            if (!JoinArgsBuilder.SatisfiesCopyInvariant(concatArgs.ToList()))
+            {
+                throw new SplitException(
+                    "Internal error: built ffmpeg command violates the stream-copy invariant (would re-encode). Refusing to run.");
+            }
+
             var concatRun = await _runner.RunAsync(
                 concatArgs, kept, rowProgress.Slice(headShare, 1d, headFraction), ct).ConfigureAwait(false);
             if (concatRun.ExitCode != 0 || !File.Exists(finalTemp))
@@ -543,6 +567,34 @@ public sealed class SmartCutEngine : ISmartCutEngine
 
     /// <summary>The reason an end trim is not used when no seek aim lands on its keyframe (T-237, SPEC-001 I75). No parentheses and no internal terms.</summary>
     public const string SeekNotExactReason = "frame-exact cutting is not supported yet for this video's timestamps";
+
+    /// <summary>
+    /// Why a cut whose head could not keep the source's stream layout is not used (T-331). No parentheses and no internal terms
+    /// (the row warning wraps the reason in its own parentheses and the user reads it).
+    /// </summary>
+    internal const string SoundLayoutReason = "frame-exact cutting is not supported yet for this video's sound track layout";
+
+    /// <summary>
+    /// True when the head's video streams sit at the source's own stream indices (T-331), or no sound track stands ahead of a
+    /// video stream, where a dropped one cannot move the picture and nothing is asked. A head the probe cannot read is not true.
+    /// </summary>
+    private async Task<bool> HeadKeepsThePictureInPlaceAsync(string headPath, MediaInfo source, CancellationToken ct)
+    {
+        var lastPicture = source.VideoStreams.Max(v => v.Index);
+        if (!source.AudioStreams.Any(a => a.Index < lastPicture))
+        {
+            return true;
+        }
+
+        return await _probe.ProbeAsync(headPath, ct).ConfigureAwait(false) is ProbeResult.ProbeSucceeded head
+            && head.Info.VideoStreams.Select(v => v.Index).SequenceEqual(source.VideoStreams.Select(v => v.Index));
+    }
+
+    /// <summary>
+    /// Why a cut into a file type that cannot hold one of the source's tracks is not made (T-331). No parentheses and no internal
+    /// terms (the row warning wraps the reason in its own parentheses and the user reads it).
+    /// </summary>
+    internal const string TrackNotHeldReason = "frame-exact cutting is not supported for a track this file type cannot hold";
 
     /// <summary>
     /// Why a head with no video frame is not used (T-190): the concat would take its streams from an audio-only file and drop
