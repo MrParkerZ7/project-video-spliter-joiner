@@ -996,4 +996,48 @@ public sealed class BulkCutProfilesOutputAndOriginalsScenarioTests : IDisposable
         File.Exists(path).Should().BeFalse("the original was sent to the bin before the sweep failed");
         r.Split.WasCalled.Should().BeFalse();
     }
+
+    // ---- T-333: the History toggle of the Edit popup (SPEC-011 I201) --------------------------------
+
+    private static Rig EditingWithOneEarlierCut()
+    {
+        var rig = Build(profiles: new[] { new CutProfile("Series", Sec(32), null) });
+        rig.Vm.SelectedProfile = rig.Vm.Profiles.Single();
+        rig.Vm.EditProfileCommand.Execute(null);
+        rig.Vm.NudgeIntroCommand.Execute("5");
+        return rig;
+    }
+
+    [Fact]
+    [Trait("case", "SC-bulk-cut-screen-R201-S1")]
+    [Trait("serves-spec", "SPEC-011")]
+    public void SC_bulk_cut_screen_R201_S1_TheHistory_OpensClosed_EveryTime()
+    {
+        var rig = EditingWithOneEarlierCut();
+        rig.Vm.ShowProfileHistory = true;
+        rig.Vm.IsProfileHistoryShown.Should().BeTrue("precondition: opened");
+        rig.Vm.EndProfileEditCommand.Execute(null);
+
+        rig.Vm.EditProfileCommand.Execute(null);
+
+        rig.Vm.ShowProfileHistory.Should().BeFalse();
+        rig.Vm.IsProfileHistoryShown.Should().BeFalse();
+        rig.Vm.ProfileHistoryLabel.Should().Be("History (1)");
+    }
+
+    [Fact]
+    [Trait("case", "SC-bulk-cut-screen-R201-F1")]
+    [Trait("serves-spec", "SPEC-011")]
+    public void SC_bulk_cut_screen_R201_F1_WithNoEarlierCut_NothingIsShown_AndTheReasonIsGiven()
+    {
+        var rig = Build(profiles: new[] { new CutProfile("Series", Sec(32), null) });
+        rig.Vm.SelectedProfile = rig.Vm.Profiles.Single();
+        rig.Vm.EditProfileCommand.Execute(null);
+
+        rig.Vm.ShowProfileHistory = true;
+
+        rig.Vm.HasProfileVersions.Should().BeFalse();
+        rig.Vm.IsProfileHistoryShown.Should().BeFalse();
+        rig.Vm.ProfileHistoryUnavailableReason.Should().Be("No earlier cuts yet. One is kept here when you change the intro or the outro.");
+    }
 }

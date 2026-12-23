@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Text;
@@ -61,6 +62,11 @@ public sealed class AppSettings : IAppSettings
     private double? _bulkVerticalSplitRatio;
     private List<CutProfile> _cutProfiles = new();
 
+    // T-333: each profile's earlier cuts, newest first, keyed like the profiles themselves (the name, any case). A
+    // profile with none has no entry. Written inside its profile's own entry, so one atomic write holds both.
+    private readonly Dictionary<string, IReadOnlyList<CutProfileVersion>> _histories = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Func<DateTimeOffset> _now;
+
     /// <summary>
     /// Create a settings store over the default per-user file, loading any existing state. Wires the
     /// default <see cref="ProfileThumbnailStore"/> (T-106) so <see cref="DeleteProfile"/> cascades to the
@@ -78,10 +84,11 @@ public sealed class AppSettings : IAppSettings
     /// <paramref name="thumbnailStore"/> (T-106) receives the delete-cascade — when <c>null</c>, deleting
     /// a profile simply skips the thumbnail-file cleanup (the profile persistence is unaffected).
     /// </summary>
-    public AppSettings(string filePath, ProfileThumbnailStore? thumbnailStore = null)
+    public AppSettings(string filePath, ProfileThumbnailStore? thumbnailStore = null, Func<DateTimeOffset>? now = null)
     {
         _filePath = filePath ?? throw new ArgumentNullException(nameof(filePath));
         _thumbnailStore = thumbnailStore;
+        _now = now ?? (() => DateTimeOffset.UtcNow);
         Load();
     }
 
@@ -330,7 +337,10 @@ public sealed class AppSettings : IAppSettings
     public IReadOnlyList<CutProfile> CutProfiles => _cutProfiles;
 
     /// <inheritdoc />
-    public void SaveProfile(CutProfile profile)
+    public void SaveProfile(CutProfile profile) => SaveProfile(profile, sameEdit: false);
+
+    /// <inheritdoc />
+    public void SaveProfile(CutProfile profile, bool sameEdit)
     {
         ArgumentNullException.ThrowIfNull(profile);
 
@@ -338,6 +348,11 @@ public sealed class AppSettings : IAppSettings
             p => string.Equals(p.Name, profile.Name, StringComparison.OrdinalIgnoreCase));
         if (index >= 0)
         {
+            if (!sameEdit)
+            {
+                Keep(_cutProfiles[index], profile);
+            }
+
             _cutProfiles[index] = profile; // upsert-in-place (position preserved)
         }
         else
@@ -346,6 +361,22 @@ public sealed class AppSettings : IAppSettings
         }
 
         Save();
+    }
+
+    /// <inheritdoc />
+    public IReadOnlyList<CutProfileVersion> ProfileHistory(string name) =>
+        !string.IsNullOrWhiteSpace(name) && _histories.TryGetValue(name, out var history)
+            ? history
+            : Array.Empty<CutProfileVersion>();
+
+    /// <summary>T-333 — the cut <paramref name="replaced"/> gives way to <paramref name="next"/>: keep it, by the one rule.</summary>
+    private void Keep(CutProfile replaced, CutProfile next)
+    {
+        var history = CutProfileHistory.Keep(ProfileHistory(replaced.Name), replaced, next, _now());
+        if (history.Count > 0)
+        {
+            _histories[replaced.Name] = history;
+        }
     }
 
     /// <inheritdoc />
@@ -368,6 +399,14 @@ public sealed class AppSettings : IAppSettings
         if (index < 0 || (taken >= 0 && taken != index))
         {
             return false;
+        }
+
+        // T-333: the history follows the profile to its new name, keeping a cut this rename replaced.
+        var current = _cutProfiles[index];
+        Keep(current, renamed);
+        if (_histories.Remove(current.Name, out var history))
+        {
+            _histories[renamed.Name] = history;
         }
 
         _cutProfiles[index] = renamed;
@@ -419,6 +458,8 @@ public sealed class AppSettings : IAppSettings
             p => string.Equals(p.Name, name, StringComparison.OrdinalIgnoreCase));
         if (removed > 0)
         {
+            _histories.Remove(name); // T-333: a later profile of this name starts with none
+
             // T-106 cascade: best-effort delete the profile's thumbnail file(s). Both calls never throw
             // (missing/locked file is swallowed) so a thumbnail problem can never break the profile delete.
             _thumbnailStore?.Delete(name);
@@ -507,7 +548,7 @@ public sealed class AppSettings : IAppSettings
                 _splitAutoEmptyRecycleBin = dto.SplitAutoEmptyRecycleBin; // absent -> null -> OFF
                 _bulkHorizontalSplitRatio = ClampRatio(dto.BulkHorizontalSplitRatio); // absent (older file) → null → default
                 _bulkVerticalSplitRatio = ClampRatio(dto.BulkVerticalSplitRatio);
-                _cutProfiles = MapProfiles(dto.CutProfiles); // missing/empty field → empty list (older files safe)
+                _cutProfiles = MapProfiles(dto.CutProfiles, _histories); // missing/empty field → empty list (older files safe)
             }
         }
         catch
@@ -521,6 +562,7 @@ public sealed class AppSettings : IAppSettings
             _bulkHorizontalSplitRatio = null;
             _bulkVerticalSplitRatio = null;
             _cutProfiles = new List<CutProfile>();
+            _histories.Clear();
         }
     }
 
@@ -531,7 +573,8 @@ public sealed class AppSettings : IAppSettings
     /// SKIPPED rather than crashing the load, so one bad row never loses the good ones. Deduped by name
     /// (case-insensitive, first occurrence wins) to match the upsert contract.
     /// </summary>
-    private static List<CutProfile> MapProfiles(List<CutProfileDto>? dtos)
+    private static List<CutProfile> MapProfiles(
+        List<CutProfileDto>? dtos, Dictionary<string, IReadOnlyList<CutProfileVersion>> histories)
     {
         var result = new List<CutProfile>();
         if (dtos is null)
@@ -576,11 +619,111 @@ public sealed class AppSettings : IAppSettings
             if (seen.Add(profile.Name))
             {
                 result.Add(profile);
+
+                // T-333: a skipped or duplicate row takes its history with it.
+                var history = MapHistory(dto.History);
+                if (history.Count > 0)
+                {
+                    histories[profile.Name] = history;
+                }
             }
         }
 
         return result;
     }
+
+    /// <summary>
+    /// T-333 (D6) — a profile's earlier cuts, from the raw <c>history</c> value. Only an array is read; each entry stands
+    /// alone, so a damaged one costs only itself. The file's order is kept (never sorted by date: a clock may have been
+    /// set back), a cut listed twice keeps its first entry, and only the first
+    /// <see cref="CutProfileHistory.MaxVersions"/> readable ones are kept.
+    /// </summary>
+    private static IReadOnlyList<CutProfileVersion> MapHistory(JsonElement? history)
+    {
+        var kept = new List<CutProfileVersion>();
+        if (history is not { ValueKind: JsonValueKind.Array } entries)
+        {
+            return kept;
+        }
+
+        foreach (var entry in entries.EnumerateArray())
+        {
+            if (kept.Count == CutProfileHistory.MaxVersions)
+            {
+                break;
+            }
+
+            try
+            {
+                if (TryReadVersion(entry, out var version)
+                    && !kept.Any(v => v.IntroFromStart == version.IntroFromStart && v.OutroFromEnd == version.OutroFromEnd))
+                {
+                    kept.Add(version);
+                }
+            }
+            catch
+            {
+                // GetString throws on a lone surrogate, and a throw that left MapProfiles would empty the whole profile
+                // list, which the next save then writes. One unreadable entry costs only itself.
+            }
+        }
+
+        return kept;
+    }
+
+    private static bool TryReadVersion(JsonElement entry, out CutProfileVersion version)
+    {
+        version = null!;
+        if (entry.ValueKind != JsonValueKind.Object
+            || !entry.TryGetProperty("introSeconds", out var introValue)
+            || !TryReadSeconds(introValue, out var intro))
+        {
+            return false;
+        }
+
+        TimeSpan? outro = null;
+        if (entry.TryGetProperty("outroSeconds", out var outroValue) && outroValue.ValueKind != JsonValueKind.Null)
+        {
+            if (!TryReadSeconds(outroValue, out var parsed))
+            {
+                return false;
+            }
+
+            outro = parsed;
+        }
+
+        if (!entry.TryGetProperty("replacedUtc", out var dateValue)
+            || dateValue.ValueKind != JsonValueKind.String
+            || !DateTimeOffset.TryParse(
+                dateValue.GetString(), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out var replacedAt))
+        {
+            return false;
+        }
+
+        version = new CutProfileVersion(intro, outro, replacedAt);
+        return true;
+    }
+
+    private static bool TryReadSeconds(JsonElement value, out TimeSpan result)
+    {
+        result = TimeSpan.Zero;
+        return value.ValueKind == JsonValueKind.Number
+            && value.TryGetDouble(out var seconds)
+            && TryToSeconds(seconds, out result);
+    }
+
+    /// <summary>T-333 — the <c>history</c> value of one profile's entry, or null (the key is omitted) when it has none.</summary>
+    private JsonElement? HistoryOnDisk(string name) =>
+        !_histories.TryGetValue(name, out var history)
+            ? null
+            : JsonSerializer.SerializeToElement(
+                history.Select(v => new CutVersionDto
+                {
+                    IntroSeconds = v.IntroFromStart.TotalSeconds,
+                    OutroSeconds = v.OutroFromEnd?.TotalSeconds,
+                    ReplacedUtc = v.ReplacedAt.UtcDateTime.ToString("O", CultureInfo.InvariantCulture),
+                }).ToList(),
+                SerializerOptions);
 
     private static bool IsFiniteNonNegative(double value) =>
         !double.IsNaN(value) && !double.IsInfinity(value) && value >= 0;
@@ -678,6 +821,7 @@ public sealed class AppSettings : IAppSettings
                         OutroSeconds = p.OutroFromEnd?.TotalSeconds,
                         // T-106: persist the PATH only (never image bytes); null → key omitted (byte-clean).
                         ThumbnailPath = p.ThumbnailPath,
+                        History = HistoryOnDisk(p.Name),
                     }).ToList(),
             };
 
@@ -809,5 +953,26 @@ public sealed class AppSettings : IAppSettings
 
         [JsonPropertyName("thumbnailPath")]
         public string? ThumbnailPath { get; set; }
+
+        /// <summary>
+        /// T-333 — the profile's earlier cuts, read RAW and picked apart by <c>MapHistory</c>: a value of the wrong kind
+        /// in a typed property makes the whole file fail to load, saved profiles included. Null (never an undefined
+        /// element, which would throw inside <c>Save</c>'s catch and stop every setting being written) omits the key.
+        /// </summary>
+        [JsonPropertyName("history")]
+        public JsonElement? History { get; set; }
+    }
+
+    /// <summary>On-disk shape of one earlier cut (T-333): the offsets as seconds, the date as an ISO 8601 UTC string.</summary>
+    private sealed class CutVersionDto
+    {
+        [JsonPropertyName("introSeconds")]
+        public double IntroSeconds { get; set; }
+
+        [JsonPropertyName("outroSeconds")]
+        public double? OutroSeconds { get; set; }
+
+        [JsonPropertyName("replacedUtc")]
+        public string? ReplacedUtc { get; set; }
     }
 }

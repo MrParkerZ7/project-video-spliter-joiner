@@ -7,6 +7,12 @@ goal; `0.1.0` is the first end-to-end, shippable cut.
 
 ## [Unreleased]
 
+### Added
+- **Bulk Cut: version history for a saved cut profile.** The **✎ Edit…** window has a **History** button that lists what the
+  profile's intro and outro were before, newest first, each with **Restore**. One version is kept per edit, the newest 20,
+  across restarts; *Save current as…* over a name and a restore from a file keep the old cut too. The name and the picture
+  are not kept, and a backup file does not carry the history.
+
 ### Changed
 - **A large MKV or TS file opens its keyframes much faster the second time, even after a restart.** The app keeps the list it
   read and uses it while the file is unchanged, in `%LOCALAPPDATA%\VideoSplitJoiner\keyframes` (no file names inside, at
@@ -17,6 +23,8 @@ goal; `0.1.0` is the first end-to-end, shippable cut.
   restore.
 
 ### Fixed
+- **A long tooltip is no longer cut off.** Tooltips longer than about 50 characters lost their end instead of wrapping onto a
+  second line.
 - **Exact cut keeps a phone's portrait video the right way up.** A rotated video came out sideways after the first couple of
   seconds, and was still reported as done.
 - **Exact cut no longer writes a broken file from some older formats.** Some MPEG-4 (Xvid, DivX) and MPEG-2 videos, 4:4:4

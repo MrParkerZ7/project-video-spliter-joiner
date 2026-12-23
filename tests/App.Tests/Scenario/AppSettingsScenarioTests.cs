@@ -679,4 +679,82 @@ public sealed class AppSettingsScenarioTests : IDisposable
 
         File.ReadAllText(path).Should().Be(before);
     }
+
+    // ---- T-333: a profile's earlier cuts in the file (SPEC-009 I35, I36) --------------------------
+
+
+    [Fact]
+    [Trait("case", "SC-settings-R35-S1")]
+    [Trait("serves-spec", "SPEC-009")]
+    public void SC_settings_R35_S1_AProfilesHistory_IsAnOptionalListInItsOwnEntry()
+    {
+        var path = PathOf();
+        var settings = new AppSettings(path, now: () => new DateTimeOffset(2026, 12, 23, 10, 40, 0, TimeSpan.Zero));
+        settings.SaveProfile(new CutProfile("Series", Sec(32), Sec(90)));
+        settings.SaveProfile(new CutProfile("Series", Sec(47), null));
+
+        var json = File.ReadAllText(path);
+
+        json.Should().Contain("\"history\"").And.Contain("\"introSeconds\": 32").And.Contain("\"outroSeconds\": 90")
+            .And.Contain("\"replacedUtc\": \"2026-12-23T10:40:00.0000000Z\"");
+        new AppSettings(path).ProfileHistory("Series").Should().ContainSingle();
+    }
+
+    [Fact]
+    [Trait("case", "SC-settings-R35-F1")]
+    [Trait("serves-spec", "SPEC-009")]
+    public void SC_settings_R35_F1_AProfileWithNone_WritesNoKey_AndAnOlderFileLoads()
+    {
+        var path = Written("{ \"cutProfiles\": [ { \"name\": \"Series\", \"introSeconds\": 32 } ] }");
+
+        var settings = new AppSettings(path);
+        settings.LastInputDir = @"D:\in";
+
+        settings.CutProfiles.Should().ContainSingle();
+        File.ReadAllText(path).Should().NotContain("history");
+    }
+
+    [Fact]
+    [Trait("case", "SC-settings-R36-S1")]
+    [Trait("serves-spec", "SPEC-009")]
+    public void SC_settings_R36_S1_ADamagedHistory_CostsOnlyTheHistory()
+    {
+        var path = Written("{ \"lastInputDir\": \"D:\\\\in\", \"cutProfiles\": [ { \"name\": \"Series\", \"introSeconds\": 32, \"history\": \"x\" }, { \"name\": \"Other\", \"introSeconds\": 1 } ] }");
+
+        var settings = new AppSettings(path);
+
+        settings.CutProfiles.Select(p => p.Name).Should().Equal("Series", "Other");
+        settings.LastInputDir.Should().Be(@"D:\in");
+        settings.ProfileHistory("Series").Should().BeEmpty();
+    }
+
+    [Fact]
+    [Trait("case", "SC-settings-R36-B1")]
+    [Trait("serves-spec", "SPEC-009")]
+    public void SC_settings_R36_B1_OnlyTheFirstTwentyReadableVersions_AreKept()
+    {
+        var versions = string.Join(",", Enumerable.Range(1, 25).Select(i =>
+            "{ \"introSeconds\": " + i.ToString(CultureInfo.InvariantCulture) + ", \"replacedUtc\": \"2026-01-02T03:04:05Z\" }"));
+        var path = Written("{ \"cutProfiles\": [ { \"name\": \"Series\", \"introSeconds\": 99, \"history\": [ 7, " + versions + " ] } ] }");
+
+        var settings = new AppSettings(path);
+
+        settings.ProfileHistory("Series").Select(v => v.IntroFromStart.TotalSeconds)
+            .Should().Equal(Enumerable.Range(1, 20).Select(i => (double)i), "the unreadable entry takes no place");
+    }
+
+    [Fact]
+    [Trait("case", "SC-settings-R36-F1")]
+    [Trait("serves-spec", "SPEC-009")]
+    public void SC_settings_R36_F1_AnUnreadableVersion_IsSkipped_AndTheNextSaveStillWritesTheRest()
+    {
+        var path = Written("{ \"cutProfiles\": [ { \"name\": \"Series\", \"introSeconds\": 32, \"history\": [" +
+            " { \"introSeconds\": 1, \"replacedUtc\": \"\\ud800\" }, { \"introSeconds\": 20, \"replacedUtc\": \"2026-01-02T03:04:05Z\" } ] } ] }");
+        var settings = new AppSettings(path);
+
+        settings.SaveProfile(new CutProfile("Added", Sec(3), null));
+
+        settings.LastWriteSucceeded.Should().BeTrue();
+        new AppSettings(path).ProfileHistory("Series").Should().ContainSingle().Which.IntroFromStart.Should().Be(Sec(20));
+    }
 }

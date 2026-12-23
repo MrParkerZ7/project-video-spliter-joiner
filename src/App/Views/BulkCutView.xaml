@@ -40,6 +40,7 @@
         <conv:PixelWidthBelowToVisibleConverter x:Key="PixelWidthBelowToVisible" />
         <conv:ProfilePreviewBoxSizeConverter x:Key="ProfilePreviewBoxSize" />
         <conv:ProfileCutReadoutConverter x:Key="ProfileCutReadout" />
+        <conv:ProfileVersionReadoutConverter x:Key="ProfileVersionReadout" />
 
         <!-- Profile row: [thumb chip] Name — the ComboBox ItemTemplate (drives BOTH the drop-down rows
              and the selection box). The muted chip is the placeholder; the Image covers it when a
@@ -375,6 +376,78 @@
         <Style x:Key="ProfileNudgeButton" TargetType="Button" BasedOn="{StaticResource ProfileSegmentButton}">
             <Setter Property="FontFamily" Value="{StaticResource MonoFontFamily}" />
             <Setter Property="Padding" Value="0,6" />
+        </Style>
+
+        <!-- T-333: the Edit popup's History toggle: the Profiles caption's chevron (down while open, right while
+             closed) on a flat bordered row, tokens only. The label is a TextBlock of its own, since the implicit
+             TextBlock style would otherwise paint a presented string white. Disabled it keeps its place, dimmed, and its
+             tooltip says why. FocusVisualStyle is left alone, so Tab and Space work and show. -->
+        <Style x:Key="ProfileHistoryToggle" TargetType="ToggleButton">
+            <Setter Property="Foreground" Value="{StaticResource TextSecondaryBrush}" />
+            <Setter Property="Background" Value="{StaticResource Surface2Brush}" />
+            <Setter Property="BorderBrush" Value="{StaticResource BorderBrush}" />
+            <Setter Property="BorderThickness" Value="1" />
+            <Setter Property="FontFamily" Value="{StaticResource AppFontFamily}" />
+            <Setter Property="FontSize" Value="{StaticResource FontSizeSmall}" />
+            <Setter Property="FontWeight" Value="SemiBold" />
+            <Setter Property="Padding" Value="8,4" />
+            <Setter Property="Cursor" Value="Hand" />
+            <Setter Property="SnapsToDevicePixels" Value="True" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="ToggleButton">
+                        <Border x:Name="Bd"
+                                Background="{TemplateBinding Background}"
+                                BorderBrush="{TemplateBinding BorderBrush}"
+                                BorderThickness="{TemplateBinding BorderThickness}"
+                                CornerRadius="{StaticResource RadiusSm}"
+                                Padding="{TemplateBinding Padding}"
+                                SnapsToDevicePixels="True">
+                            <StackPanel Orientation="Horizontal">
+                                <Path x:Name="Chevron"
+                                      Data="M2.5,4 L6,8 L9.5,4"
+                                      Stroke="{StaticResource TextSecondaryBrush}"
+                                      StrokeThickness="1.6"
+                                      StrokeStartLineCap="Round"
+                                      StrokeEndLineCap="Round"
+                                      StrokeLineJoin="Round"
+                                      Width="12" Height="12"
+                                      Margin="0,0,5,0"
+                                      VerticalAlignment="Center"
+                                      RenderTransformOrigin="0.5,0.5">
+                                    <Path.RenderTransform>
+                                        <RotateTransform Angle="-90" />
+                                    </Path.RenderTransform>
+                                </Path>
+                                <TextBlock x:Name="Label"
+                                           Text="{TemplateBinding Content}"
+                                           VerticalAlignment="Center"
+                                           FontSize="{TemplateBinding FontSize}"
+                                           FontWeight="{TemplateBinding FontWeight}"
+                                           Foreground="{TemplateBinding Foreground}" />
+                            </StackPanel>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsChecked" Value="True">
+                                <Setter TargetName="Chevron" Property="RenderTransform">
+                                    <Setter.Value>
+                                        <RotateTransform Angle="0" />
+                                    </Setter.Value>
+                                </Setter>
+                            </Trigger>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Bd" Property="Background" Value="{StaticResource Surface3Brush}" />
+                                <Setter TargetName="Chevron" Property="Stroke" Value="{StaticResource TextPrimaryBrush}" />
+                                <Setter TargetName="Label" Property="Foreground" Value="{StaticResource TextPrimaryBrush}" />
+                            </Trigger>
+                            <Trigger Property="IsEnabled" Value="False">
+                                <Setter Property="Opacity" Value="0.45" />
+                                <Setter Property="Cursor" Value="Arrow" />
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
         </Style>
 
         <!-- T-252: the Profiles card's caption as a disclosure toggle. Flat, tokens only, content-sized (not
@@ -967,6 +1040,61 @@
                                                FontSize="{StaticResource FontSizeSmall}"
                                                Foreground="{StaticResource TextMutedBrush}" />
 
+                                    <!-- T-333: the earlier cuts of this profile. Closed when the popup opens; the list opens
+                                         BELOW the toggle, so the toggle does not move under the pointer (when there is room
+                                         below the button; a popup flipped above it grows upward). Restore is one move
+                                         like the nudges (saved at once), and its handler moves focus to the toggle first:
+                                         the restore re-projects the list, so the clicked button is gone, and with focus
+                                         nowhere in the popup Escape would no longer reach the panel. -->
+                                    <ToggleButton x:Name="EditProfileHistoryToggle"
+                                                  Style="{StaticResource ProfileHistoryToggle}"
+                                                  Margin="0,10,0,0"
+                                                  HorizontalAlignment="Left"
+                                                  Content="{Binding ProfileHistoryLabel, Mode=OneWay}"
+                                                  IsEnabled="{Binding HasProfileVersions, Mode=OneWay}"
+                                                  IsChecked="{Binding ShowProfileHistory, Mode=TwoWay}"
+                                                  ToolTip="{Binding ProfileHistoryUnavailableReason}"
+                                                  ToolTipService.ShowOnDisabled="True" />
+                                    <ScrollViewer x:Name="EditProfileHistoryScroller"
+                                                  MaxHeight="140"
+                                                  Margin="0,4,0,0"
+                                                  Focusable="False"
+                                                  VerticalScrollBarVisibility="Auto"
+                                                  HorizontalScrollBarVisibility="Disabled"
+                                                  Visibility="{Binding IsProfileHistoryShown, Converter={StaticResource BoolToVisibility}}">
+                                        <ItemsControl x:Name="EditProfileHistoryList"
+                                                      ItemsSource="{Binding EditedProfileVersions, Mode=OneWay}"
+                                                      PreviewMouseLeftButtonDown="OnProfileHistoryPreviewMouseDown">
+                                            <ItemsControl.ItemTemplate>
+                                                <DataTemplate>
+                                                    <DockPanel Margin="0,2,0,2">
+                                                        <Button DockPanel.Dock="Right"
+                                                                Content="Restore"
+                                                                Margin="8,0,0,0"
+                                                                Padding="8,2"
+                                                                VerticalAlignment="Center"
+                                                                FontSize="{StaticResource FontSizeSmall}"
+                                                                ToolTip="Put these cuts back. The cuts it has now are added to this list."
+                                                                AutomationProperties.Name="{Binding Converter={StaticResource ProfileVersionReadout}, ConverterParameter=restore-name}"
+                                                                CommandParameter="{Binding}"
+                                                                Command="{Binding DataContext.RestoreProfileVersionCommand, RelativeSource={RelativeSource AncestorType=ItemsControl}}"
+                                                                Click="OnRestoreProfileVersionClicked" />
+                                                        <StackPanel>
+                                                            <TextBlock Text="{Binding Converter={StaticResource ProfileVersionReadout}, ConverterParameter=cuts}"
+                                                                       FontFamily="{StaticResource MonoFontFamily}"
+                                                                       FontSize="{StaticResource FontSizeSmall}"
+                                                                       Foreground="{StaticResource TextPrimaryBrush}" />
+                                                            <TextBlock Text="{Binding Converter={StaticResource ProfileVersionReadout}, ConverterParameter=until}"
+                                                                       FontFamily="{StaticResource MonoFontFamily}"
+                                                                       FontSize="{StaticResource FontSizeSmall}"
+                                                                       Foreground="{StaticResource TextMutedBrush}" />
+                                                        </StackPanel>
+                                                    </DockPanel>
+                                                </DataTemplate>
+                                            </ItemsControl.ItemTemplate>
+                                        </ItemsControl>
+                                    </ScrollViewer>
+
                                     <StackPanel Orientation="Horizontal"
                                                 HorizontalAlignment="Right"
                                                 Margin="0,10,0,0">
@@ -1176,7 +1304,7 @@
                                     AutomationProperties.Name="Set intro-end → this video"
                                     Command="{Binding SetIntroAtPlayheadCommand}">
                                 <Button.ToolTip>
-                                    <TextBlock>
+                                    <TextBlock TextWrapping="Wrap">
                                         <Run Text="Set the cut on the video you are previewing only." />
                                         <LineBreak />
                                         <Run Text="{Binding PrecisionNote, Mode=OneWay}" />
@@ -1192,7 +1320,7 @@
                                     AutomationProperties.Name="Set intro-end → all ticked"
                                     Command="{Binding SetIntroAtPlayheadForAllCommand}">
                                 <Button.ToolTip>
-                                    <TextBlock>
+                                    <TextBlock TextWrapping="Wrap">
                                         <Run Text="Set the intro-end on the video you are previewing and on every ticked video. Their outros are left as they are." />
                                         <LineBreak />
                                         <Run Text="{Binding PrecisionNote, Mode=OneWay}" />
@@ -1208,7 +1336,7 @@
                                     AutomationProperties.Name="Set outro-start → this video"
                                     Command="{Binding SetOutroAtPlayheadCommand}">
                                 <Button.ToolTip>
-                                    <TextBlock>
+                                    <TextBlock TextWrapping="Wrap">
                                         <Run Text="Set the cut on the video you are previewing only." />
                                         <LineBreak />
                                         <Run Text="{Binding PrecisionNote, Mode=OneWay}" />
@@ -1224,7 +1352,7 @@
                                     AutomationProperties.Name="Set outro-start → all ticked"
                                     Command="{Binding SetOutroAtPlayheadForAllCommand}">
                                 <Button.ToolTip>
-                                    <TextBlock>
+                                    <TextBlock TextWrapping="Wrap">
                                         <Run Text="Set the outro on the video you are previewing and on every ticked video, measured from the end of each file, so videos of different lengths keep the same tail. Their intro-ends are left as they are." />
                                         <LineBreak />
                                         <Run Text="{Binding PrecisionNote, Mode=OneWay}" />

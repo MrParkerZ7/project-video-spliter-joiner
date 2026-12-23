@@ -5,6 +5,7 @@ using System.Linq;
 using System.Reflection;
 using System.Threading;
 using System.Threading.Tasks;
+using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Interop;
@@ -1605,6 +1606,686 @@ public sealed class BulkCutProfileEditTests : IDisposable
         });
     }
 
+    // ---- T-333: the earlier cuts of a profile (SPEC-007, SPEC-011) -------------------------------------
+
+    private static readonly DateTimeOffset Stamp = new(2026, 12, 23, 10, 40, 0, TimeSpan.Zero);
+
+    private static double[] Stored(Rig rig, string name = Series) =>
+        rig.Settings.ProfileHistory(name).Select(v => v.IntroFromStart.TotalSeconds).ToArray();
+
+    private static double[] Listed(Rig rig) =>
+        rig.Vm.EditedProfileVersions.Select(v => v.IntroFromStart.TotalSeconds).ToArray();
+
+    private static void Done(Rig rig) => rig.Vm.EndProfileEditCommand.Execute(null);
+
+    private static void Intro(Rig rig, params string[] amounts)
+    {
+        foreach (var amount in amounts)
+        {
+            rig.Vm.NudgeIntroCommand.Execute(amount);
+        }
+    }
+
+    private static void Outro(Rig rig, params string[] amounts)
+    {
+        foreach (var amount in amounts)
+        {
+            rig.Vm.NudgeOutroCommand.Execute(amount);
+        }
+    }
+
+    private static CutProfileVersion ListedAt(Rig rig, double intro) =>
+        rig.Vm.EditedProfileVersions.Single(v => v.IntroFromStart == Sec(intro));
+
+    private static void Restore(Rig rig, double intro)
+    {
+        var version = ListedAt(rig, intro);
+        rig.Vm.RestoreProfileVersionCommand.CanExecute(version).Should().BeTrue();
+        rig.Vm.RestoreProfileVersionCommand.Execute(version);
+    }
+
+    /// <summary>A profile whose history holds <paramref name="versions"/> (newest first) over the cut <paramref name="intro"/>.</summary>
+    private Rig BuildWithHistory(double intro, params double[] versions)
+    {
+        var settings = new FakeSettings();
+        foreach (var older in versions.AsEnumerable().Reverse())
+        {
+            settings.SaveProfile(Profile(Series, older, null));
+        }
+
+        settings.SaveProfile(Profile(Series, intro, null));
+        var rig = Build(settings);
+        Stored(rig).Should().Equal(versions, "precondition: the history was built newest first");
+        return rig;
+    }
+
+    [Trait("serves-spec", "SPEC-007")]
+    [Fact]
+    public void WithNoEarlierCut_TheToggleSaysWhy_AndNothingIsListed()
+    {
+        var rig = Build(Profile(Series, 32, 90));
+        Begin(rig, Series);
+
+        rig.Vm.EditedProfileVersions.Should().BeEmpty();
+        rig.Vm.ProfileHistoryLabel.Should().Be("History");
+        rig.Vm.HasProfileVersions.Should().BeFalse();
+        rig.Vm.ProfileHistoryUnavailableReason.Should()
+            .Be("No earlier cuts yet. One is kept here when you change the intro or the outro.");
+        rig.Vm.IsProfileHistoryShown.Should().BeFalse();
+    }
+
+    [Trait("serves-spec", "SPEC-007")]
+    [Fact]
+    public void ARunOfMoves_KeepsOneVersion_TheCutItStartedFrom_AndTheLabelCountsIt()
+    {
+        var rig = Build(Profile(Series, 32, 90));
+        Begin(rig, Series);
+        var raised = Watch(rig.Vm);
+
+        Intro(rig, "5", "5", "1");
+
+        Persisted(rig).Should().Be(Profile(Series, 43, 90));
+        Stored(rig).Should().Equal(32);
+        rig.Settings.ProfileHistory(Series).Single().ReplacedAt.Should().Be(Stamp);
+        Listed(rig).Should().Equal(32);
+        rig.Vm.ProfileHistoryLabel.Should().Be("History (1)");
+        rig.Vm.HasProfileVersions.Should().BeTrue();
+        rig.Vm.ProfileHistoryUnavailableReason.Should().BeNull();
+        raised.Should().Contain(new[]
+        {
+            nameof(BulkCutViewModel.EditedProfileVersions), nameof(BulkCutViewModel.ProfileHistoryLabel),
+            nameof(BulkCutViewModel.HasProfileVersions), nameof(BulkCutViewModel.ProfileHistoryUnavailableReason),
+        });
+    }
+
+    [Trait("serves-spec", "SPEC-007")]
+    [Fact]
+    public void ANewEdit_StartsANewRun_SoTheNextMoveKeepsTheCutItFinds()
+    {
+        var rig = Build(Profile(Series, 32, 90));
+        Begin(rig, Series);
+        Intro(rig, "5");
+        Done(rig);
+
+        Begin(rig, Series);
+        Intro(rig, "5");
+
+        Persisted(rig).IntroFromStart.Should().Be(Sec(42));
+        Stored(rig).Should().Equal(37, 32);
+    }
+
+    [Trait("serves-spec", "SPEC-007")]
+    [Fact]
+    public void MovesOfTheOutro_AndOfBothRows_AreTheSameRun()
+    {
+        var outro = Build(Profile(Series, 32, 90));
+        Begin(outro, Series);
+        Outro(outro, "5", "1");
+
+        Persisted(outro).Should().Be(Profile(Series, 32, 96));
+        outro.Vm.EditedProfileVersions.Single().OutroFromEnd.Should().Be(Sec(90));
+        Restore(outro, 32);
+        Persisted(outro).Should().Be(Profile(Series, 32, 90));
+        outro.Settings.ProfileHistory(Series).Select(v => v.OutroFromEnd).Should().Equal(Sec(96), Sec(90));
+
+        var both = Build(Profile(Series, 32, 90));
+        Begin(both, Series);
+        Intro(both, "5");
+        Outro(both, "5");
+
+        both.Settings.ProfileHistory(Series).Should().ContainSingle().Which.OutroFromEnd.Should().Be(Sec(90));
+        Stored(both).Should().Equal(32);
+    }
+
+    [Trait("serves-spec", "SPEC-007")]
+    [Fact]
+    public void AMoveBackToTheStart_ListsNothing_AndTheRunGoesOn()
+    {
+        var rig = Build(Profile(Series, 32, null));
+        Begin(rig, Series);
+
+        Intro(rig, "5", "-5");
+
+        Stored(rig).Should().Equal(32);
+        Listed(rig).Should().BeEmpty("the cut the profile has now is not listed");
+        rig.Vm.HasProfileVersions.Should().BeFalse();
+
+        Intro(rig, "1");
+
+        Persisted(rig).IntroFromStart.Should().Be(Sec(33));
+        Stored(rig).Should().Equal(32);
+        Listed(rig).Should().Equal(32);
+    }
+
+    [Trait("serves-spec", "SPEC-007")]
+    [Fact]
+    public void Revert_EndsTheRun_SoTheNextMoveKeepsTheCutAgain_WithItsNewDate()
+    {
+        var rig = Build(Profile(Series, 32, null));
+        var now = Stamp;
+        rig.Settings.Now = () => now;
+        Begin(rig, Series);
+        Intro(rig, "5");
+        rig.Vm.RevertProfileEditCommand.Execute(null);
+
+        Stored(rig).Should().Equal(32);
+        Listed(rig).Should().BeEmpty();
+
+        now = Stamp.AddHours(1);
+        Intro(rig, "1");
+
+        Stored(rig).Should().Equal(32);
+        rig.Settings.ProfileHistory(Series).Single().ReplacedAt.Should().Be(Stamp.AddHours(1));
+    }
+
+    [Trait("serves-spec", "SPEC-007")]
+    [Theory]
+    [InlineData(false, 51, new double[] { 50, 37, 32 }, new double[] { 50, 37, 32 })]
+    [InlineData(true, 32, new double[] { 50, 37, 32 }, new double[] { 50, 37 })]
+    public async Task ASaveOverTheNameWithThePopupOpen_EndsTheRun_SoItsCutIsKeptByTheNextMove(
+        bool revert, double expectedIntro, double[] stored, double[] listed)
+    {
+        var rig = Build(Profile(Series, 32, null));
+        var row = await AddRowAsync(rig, Path.Combine(_dir, "row.mp4"));
+        Begin(rig, Series);
+        Intro(rig, "5");
+
+        row.IntroEnd.Requested = Sec(50);
+        rig.Vm.SaveProfile(Series); // "Save current as…" over the name, the popup still open
+        rig.Vm.IsEditingProfile.Should().BeTrue("precondition: the save keeps the edit (I119)");
+
+        if (revert)
+        {
+            rig.Vm.RevertProfileEditCommand.Execute(null);
+        }
+        else
+        {
+            Intro(rig, "1");
+        }
+
+        Persisted(rig).IntroFromStart.Should().Be(Sec(expectedIntro));
+        Stored(rig).Should().Equal(stored);
+        Listed(rig).Should().Equal(listed);
+    }
+
+    [Trait("serves-spec", "SPEC-007")]
+    [Fact]
+    public void Restore_PutsTheCutBack_KeepsNamePlaceAndPicture_AndTheReplacedCutIsFirst()
+    {
+        var rig = Build(Profile(Other, 1, null), Profile(Series, 32, 90, @"C:\pics\series.png"));
+        Begin(rig, Series);
+        Intro(rig, "5", "5", "1");
+
+        Restore(rig, 32);
+
+        Persisted(rig).Should().Be(Profile(Series, 32, 90, @"C:\pics\series.png"));
+        rig.Settings.CutProfiles.Select(p => p.Name).Should().Equal(Other, Series);
+        rig.Vm.IsEditingProfile.Should().BeTrue();
+        rig.Vm.EditedProfile.Should().Be(Persisted(rig));
+        rig.Vm.SelectedProfile!.Name.Should().Be(Series);
+        Stored(rig).Should().Equal(43, 32);
+        Listed(rig).Should().Equal(43);
+    }
+
+    [Trait("serves-spec", "SPEC-007")]
+    [Fact]
+    public void Restore_OfACutWithNoOutro_RemovesTheOutroTheProfileHasNow()
+    {
+        var rig = Build(Profile(Series, 32, null));
+        Begin(rig, Series);
+        Outro(rig, "5");
+
+        Restore(rig, 32);
+
+        Persisted(rig).Should().Be(Profile(Series, 32, null));
+    }
+
+    [Trait("serves-spec", "SPEC-007")]
+    [Fact]
+    public void AMoveAfterARestore_IsANewRun()
+    {
+        var rig = BuildWithHistory(32, 20);
+        Begin(rig, Series);
+
+        Restore(rig, 20);
+        Intro(rig, "1");
+
+        Persisted(rig).IntroFromStart.Should().Be(Sec(21));
+        Stored(rig).Should().Equal(20, 32);
+    }
+
+    [Trait("serves-spec", "SPEC-007")]
+    [Fact]
+    public void RestoringAndRestoringBack_KeepsEachCutOnce()
+    {
+        var rig = BuildWithHistory(32, 20);
+        Begin(rig, Series);
+
+        Restore(rig, 20);
+        Restore(rig, 32);
+
+        Persisted(rig).IntroFromStart.Should().Be(Sec(32));
+        Stored(rig).Should().Equal(20, 32);
+        Listed(rig).Should().Equal(20);
+    }
+
+    [Trait("serves-spec", "SPEC-007")]
+    [Fact]
+    public void ARestoreAfterAMove_ListsBothOlderCuts_NewestFirst()
+    {
+        var rig = BuildWithHistory(32, 20);
+        Begin(rig, Series);
+        Intro(rig, "5");
+
+        Restore(rig, 20);
+
+        Persisted(rig).IntroFromStart.Should().Be(Sec(20));
+        Stored(rig).Should().Equal(37, 32, 20);
+        Listed(rig).Should().Equal(37, 32);
+    }
+
+    [Trait("serves-spec", "SPEC-007")]
+    [Fact]
+    public void AMoveThroughAnOldCut_DoesNotLoseIt()
+    {
+        var rig = BuildWithHistory(32, 33);
+        Begin(rig, Series);
+
+        Intro(rig, "1", "1");
+
+        Persisted(rig).IntroFromStart.Should().Be(Sec(34));
+        Stored(rig).Should().Equal(32, 33);
+    }
+
+    [Trait("serves-spec", "SPEC-007")]
+    [Fact]
+    public void ARenameDoesNotEndTheRun_AndTheHistoryFollowsIt()
+    {
+        var rig = Build(Profile(Series, 32, null));
+        Begin(rig, Series);
+        Intro(rig, "5");
+
+        Rename(rig, NewName);
+        Intro(rig, "1");
+
+        Stored(rig, NewName).Should().Equal(32);
+        rig.Settings.ProfileHistory(Series).Should().BeEmpty();
+        Listed(rig).Should().Equal(32);
+    }
+
+    /// <summary>A nudge that changes nothing is not the run's own move: it must not make the next one look like one.</summary>
+    [Trait("serves-spec", "SPEC-007")]
+    [Fact]
+    public void AMoveThatChangesNothing_DoesNotStartTheRun_SoTheNextOneKeepsTheCut()
+    {
+        var rig = Build(new CutProfile(Series, TimeSpan.MaxValue, null));
+        Begin(rig, Series);
+
+        Intro(rig, "1"); // held at the top of the range (I121)
+        rig.Settings.ProfileHistory(Series).Should().BeEmpty("nothing changed, nothing is kept");
+        Intro(rig, "-1");
+
+        rig.Settings.ProfileHistory(Series).Should().ContainSingle()
+            .Which.IntroFromStart.Should().Be(TimeSpan.MaxValue);
+    }
+
+    [Trait("serves-spec", "SPEC-007")]
+    [Fact]
+    public void AtTheCap_AMoveThereAndBack_DropsTheOldest_AndListsNineteen()
+    {
+        var versions = Enumerable.Range(1, 20).Select(i => (double)i).ToArray();
+        var rig = BuildWithHistory(100, versions);
+        Begin(rig, Series);
+
+        Intro(rig, "5", "-5");
+
+        Stored(rig).Should().Equal(new[] { 100d }.Concat(versions.Take(19)));
+        Listed(rig).Should().HaveCount(19);
+    }
+
+    [Trait("serves-spec", "SPEC-007")]
+    [Fact]
+    public void RestoreRefusals_NotEditing_OrNotOneOfTheListedVersions_AreDisabled_AndWriteNothing()
+    {
+        var rig = BuildWithHistory(32, 20);
+        var listed = rig.Settings.ProfileHistory(Series).Single();
+        var writes = rig.Settings.ProfileWrites;
+
+        rig.Vm.RestoreProfileVersionCommand.CanExecute(listed).Should().BeFalse("not editing");
+        rig.Vm.RestoreProfileVersionCommand.Execute(listed);
+        rig.Settings.ProfileWrites.Should().Be(writes);
+
+        Begin(rig, Series);
+        object?[] refused =
+        {
+            null,
+            "20",
+            new CutProfileVersion(Sec(99), null, Stamp),                       // a version this profile does not have
+            new CutProfileVersion(Sec(20), Sec(1), Stamp),                     // another cut with the same intro
+            new CutProfileVersion(Sec(32), null, Stamp),                       // the cut the profile has now
+        };
+        foreach (var parameter in refused)
+        {
+            rig.Vm.RestoreProfileVersionCommand.CanExecute(parameter).Should().BeFalse($"{parameter ?? "null"} is not a listed version");
+            rig.Vm.RestoreProfileVersionCommand.Execute(parameter);
+        }
+
+        rig.Settings.ProfileWrites.Should().Be(writes, "a refused restore writes nothing");
+        rig.Vm.RestoreProfileVersionCommand.CanExecute(listed).Should().BeTrue("precondition: the listed one can");
+    }
+
+    [Trait("serves-spec", "SPEC-007")]
+    [Fact]
+    public void TheRestoreCommand_AsksAgain_WhenTheEditChanges()
+    {
+        var rig = BuildWithHistory(32, 20);
+        var asked = 0;
+        rig.Vm.RestoreProfileVersionCommand.CanExecuteChanged += (_, _) => asked++;
+
+        Begin(rig, Series);
+        asked.Should().BeGreaterThan(0);
+
+        var after = asked;
+        Intro(rig, "1");
+        asked.Should().BeGreaterThan(after);
+    }
+
+    [Trait("serves-spec", "SPEC-011")]
+    [Fact]
+    public void ANewEdit_OpensWithTheHistoryClosed_WhateverItWas()
+    {
+        var rig = BuildWithHistory(32, 20);
+        Begin(rig, Series);
+        rig.Vm.ShowProfileHistory.Should().BeFalse();
+        rig.Vm.ShowProfileHistory = true;
+        rig.Vm.IsProfileHistoryShown.Should().BeTrue();
+        Done(rig);
+
+        Begin(rig, Series);
+
+        rig.Vm.ShowProfileHistory.Should().BeFalse();
+        rig.Vm.IsProfileHistoryShown.Should().BeFalse();
+    }
+
+    /// <summary>A picture landing while the list is open must not rebuild its rows and take the focus from one.</summary>
+    [Trait("serves-spec", "SPEC-007")]
+    [Fact]
+    public void APictureChange_KeepsTheSameList_AndRaisesNothingForIt()
+    {
+        var settings = new FakeSettings();
+        settings.SaveProfile(Profile(Series, 20, null));
+        settings.SaveProfile(Profile(Series, 32, null, Path.Combine(_dir, "a.png")));
+        var rig = Build(settings);
+        Begin(rig, Series);
+        var held = rig.Vm.EditedProfileVersions;
+        var raised = Watch(rig.Vm);
+
+        rig.Vm.ClearThumbnail(rig.Vm.Profiles.Single()); // a picture change re-projects the bar
+
+        Persisted(rig).ThumbnailPath.Should().BeNull("precondition: the picture changed");
+        rig.Vm.EditedProfileVersions.Should().BeSameAs(held);
+        raised.Should().NotContain(nameof(BulkCutViewModel.EditedProfileVersions));
+    }
+
+    [Trait("serves-spec", "SPEC-007")]
+    [Fact]
+    public void AfterARestart_TheEarlierCutIsThere_AndRestorePutsItBackAtOnce()
+    {
+        var file = Path.Combine(_dir, "restart-settings.json");
+        var first = new AppSettings(file, now: () => Stamp);
+        first.SaveProfile(Profile(Series, 32, 90));
+        var editing = RealRig(first);
+        Begin(editing.Vm, Series);
+        editing.Vm.NudgeIntroCommand.Execute("5");
+        editing.Vm.EndProfileEditCommand.Execute(null); // Done, and the app closes
+
+        var second = new AppSettings(file, now: () => Stamp.AddDays(1));
+        var reopened = RealRig(second);
+        Begin(reopened.Vm, Series);
+
+        reopened.Vm.ProfileHistoryLabel.Should().Be("History (1)");
+        var version = reopened.Vm.EditedProfileVersions.Single();
+        version.IntroFromStart.Should().Be(Sec(32));
+        version.OutroFromEnd.Should().Be(Sec(90));
+        version.ReplacedAt.Should().Be(Stamp);
+
+        reopened.Vm.RestoreProfileVersionCommand.Execute(version);
+
+        new AppSettings(file).CutProfiles.Single().Should().Be(Profile(Series, 32, 90), "saved at once");
+    }
+
+    // ---- T-333: the popup's history rows -----------------------------------------------------------------
+
+    private static void LayOutEditPopup(BulkCutView view, System.Windows.FrameworkElement child)
+    {
+        StaViewHarness.LayOut(view, 1280, 800);
+        child.Measure(new System.Windows.Size(1280, 800));
+        child.Arrange(new System.Windows.Rect(0, 0, 1280, 800));
+        child.UpdateLayout();
+    }
+
+    [Trait("serves-spec", "SPEC-011")]
+    [Fact]
+    public void TheHistoryToggle_IsShownDisabledWithItsReason_WhenThereIsNoEarlierCut()
+    {
+        StaViewHarness.OnSta(() =>
+        {
+            var rig = Build(Profile(Series, 32, 20));
+            var view = new BulkCutView { DataContext = rig.Vm };
+            StaViewHarness.LayOut(view, 1280, 800);
+            var popup = StaViewHarness.Find<System.Windows.Controls.Primitives.Popup>(view, "EditProfilePopup")!;
+            var child = (System.Windows.FrameworkElement)popup.Child;
+            Begin(rig, Series);
+            LayOutEditPopup(view, child);
+
+            var toggle = StaViewHarness.Find<System.Windows.Controls.Primitives.ToggleButton>(child, "EditProfileHistoryToggle")!;
+            toggle.Visibility.Should().Be(System.Windows.Visibility.Visible, "shown, never hidden (SPEC-011 I110)");
+            toggle.IsEnabled.Should().BeFalse();
+            toggle.Content.Should().Be("History");
+            toggle.ToolTip.Should().Be("No earlier cuts yet. One is kept here when you change the intro or the outro.");
+            System.Windows.Controls.ToolTipService.GetShowOnDisabled(toggle).Should().BeTrue();
+
+            var scroller = StaViewHarness.Find<ScrollViewer>(child, "EditProfileHistoryScroller")!;
+            scroller.Visibility.Should().Be(System.Windows.Visibility.Collapsed);
+            // A collapsed ScrollViewer applies no template, so the list is its content, not yet in the visual tree.
+            ((ItemsControl)scroller.Content).Name.Should().Be("EditProfileHistoryList");
+        });
+    }
+
+    [Trait("serves-spec", "SPEC-011")]
+    [Fact]
+    public void TheHistoryList_ShowsOneRowPerVersion_WithItsRestoreAsItsParameter()
+    {
+        StaViewHarness.OnSta(() =>
+        {
+            var rig = BuildWithHistory(32, 20, 5);
+            var view = new BulkCutView { DataContext = rig.Vm };
+            StaViewHarness.LayOut(view, 1280, 800);
+            var popup = StaViewHarness.Find<System.Windows.Controls.Primitives.Popup>(view, "EditProfilePopup")!;
+            var child = (System.Windows.FrameworkElement)popup.Child;
+            Begin(rig, Series);
+            LayOutEditPopup(view, child);
+            var toggle = StaViewHarness.Find<System.Windows.Controls.Primitives.ToggleButton>(child, "EditProfileHistoryToggle")!;
+            toggle.IsEnabled.Should().BeTrue();
+            toggle.Content.Should().Be("History (2)");
+
+            toggle.IsChecked = true;
+            LayOutEditPopup(view, child);
+
+            rig.Vm.ShowProfileHistory.Should().BeTrue("the toggle is two-way");
+            var scroller = StaViewHarness.Find<ScrollViewer>(child, "EditProfileHistoryScroller")!;
+            scroller.Visibility.Should().Be(System.Windows.Visibility.Visible);
+            scroller.MaxHeight.Should().Be(140);
+
+            var rows = StaViewHarness.Descendants<Button>(scroller).Where(b => (string)b.Content == "Restore").ToList();
+            rows.Should().HaveCount(2);
+            rows.Select(b => b.CommandParameter).Should().Equal(rig.Vm.EditedProfileVersions.Cast<object>());
+            rows.Should().OnlyContain(b => b.Command == rig.Vm.RestoreProfileVersionCommand && b.IsEnabled);
+            rows.Should().OnlyContain(b => (string)b.ToolTip == "Put these cuts back. The cuts it has now are added to this list.");
+            var until = ProfileVersionReadout.Until(rig.Vm.EditedProfileVersions[0].ReplacedAt, TimeZoneInfo.Local);
+            System.Windows.Automation.AutomationProperties.GetName(rows[0]).Should().Be($"Restore the cuts used until {until["until ".Length..]}");
+
+            var texts = StaViewHarness.Descendants<TextBlock>(scroller).Select(t => t.Text).ToList();
+            texts.Should().Contain("Intro 00:20.0 · Outro none");
+            texts.Should().Contain("Intro 00:05.0 · Outro none");
+            texts.Should().Contain(until);
+
+            rows[1].RaiseEvent(new System.Windows.RoutedEventArgs(System.Windows.Controls.Primitives.ButtonBase.ClickEvent));
+            rows[1].Command.Execute(rows[1].CommandParameter);
+            Persisted(rig).IntroFromStart.Should().Be(Sec(5));
+        });
+    }
+
+    /// <summary>The disabled toggle's reason is longer than the app's tooltip is wide: it must wrap, not be cut off.</summary>
+    [Trait("serves-spec", "SPEC-015")]
+    [Fact]
+    public void ALongTooltip_Wraps_InsteadOfBeingCutOff()
+    {
+        StaViewHarness.OnSta(() =>
+        {
+            var tip = new ToolTip { Content = "No earlier cuts yet. One is kept here when you change the intro or the outro." };
+            tip.Measure(new System.Windows.Size(1280, 800));
+            tip.Arrange(new System.Windows.Rect(tip.DesiredSize));
+            tip.UpdateLayout();
+
+            var text = StaViewHarness.Descendants<TextBlock>(tip).Single();
+            tip.DesiredSize.Width.Should().BeLessThanOrEqualTo(360, "precondition: the app's tooltip style applies");
+            text.TextWrapping.Should().Be(System.Windows.TextWrapping.Wrap);
+            text.ActualHeight.Should().BeGreaterThan(2 * text.FontSize, "the sentence takes a second line");
+        });
+    }
+
+    /// <summary>The four set-at-playhead tooltips bring their own TextBlock, which the app's wrap style never reaches.</summary>
+    [Trait("serves-spec", "SPEC-015")]
+    [Fact]
+    public void TheSetAtPlayheadTooltips_Wrap_Too()
+    {
+        StaViewHarness.OnSta(() =>
+        {
+            var view = new BulkCutView { DataContext = Build().Vm };
+            StaViewHarness.LayOut(view, 1280, 800);
+
+            var long_ = new[] { "SetIntroThisButton", "SetIntroAllButton", "SetOutroThisButton", "SetOutroAllButton" }
+                .Select(name => (TextBlock)StaViewHarness.Find<Button>(view, name)!.ToolTip);
+
+            long_.Should().OnlyContain(text => text.TextWrapping == System.Windows.TextWrapping.Wrap);
+        });
+    }
+
+    /// <summary>The list is rebuilt under the pointer by a Restore, so a double-click's second press must not reach it.</summary>
+    [Trait("serves-spec", "SPEC-011")]
+    [Theory]
+    [InlineData(1, false)]
+    [InlineData(2, true)]
+    public void TheSecondPressOfADoubleClick_OnTheHistoryList_IsSwallowed(int clicks, bool swallowed)
+    {
+        StaViewHarness.OnSta(() =>
+        {
+            var rig = BuildWithHistory(32, 20);
+            var view = new BulkCutView { DataContext = rig.Vm };
+            StaViewHarness.LayOut(view, 1280, 800);
+            var popup = StaViewHarness.Find<System.Windows.Controls.Primitives.Popup>(view, "EditProfilePopup")!;
+            var child = (System.Windows.FrameworkElement)popup.Child;
+            Begin(rig, Series);
+            rig.Vm.ShowProfileHistory = true;
+            LayOutEditPopup(view, child);
+            var scroller = StaViewHarness.Find<ScrollViewer>(child, "EditProfileHistoryScroller")!;
+            var restore = StaViewHarness.Descendants<Button>(scroller).Single(b => (string)b.Content == "Restore");
+
+            var press = new MouseButtonEventArgs(Mouse.PrimaryDevice, 0, MouseButton.Left) { RoutedEvent = Mouse.PreviewMouseDownEvent };
+            typeof(MouseButtonEventArgs).GetProperty(nameof(MouseButtonEventArgs.ClickCount))!
+                .GetSetMethod(nonPublic: true)!.Invoke(press, new object[] { clicks });
+            restore.RaiseEvent(press);
+
+            press.Handled.Should().Be(swallowed);
+        });
+    }
+
+    [Trait("serves-spec", "SPEC-007")]
+    [Fact]
+    public void AtTheCap_SwitchingBetweenTwoCuts_DropsNothingMore()
+    {
+        var versions = Enumerable.Range(1, 20).Select(i => (double)i).ToArray();
+        var rig = BuildWithHistory(100, versions);
+        Begin(rig, Series);
+
+        Restore(rig, 20);
+        Stored(rig).Should().Equal(new[] { 100d }.Concat(versions.Take(19)));
+
+        Restore(rig, 100);
+        var twenty = new[] { 20d, 100 }.Concat(versions.Take(18)).ToArray();
+        Stored(rig).Should().Equal(twenty);
+        Persisted(rig).IntroFromStart.Should().Be(Sec(100));
+
+        for (var i = 0; i < 25; i++)
+        {
+            Restore(rig, i % 2 == 0 ? 20 : 100);
+        }
+
+        Stored(rig).Should().BeEquivalentTo(twenty, "the same twenty cuts, whichever two lead");
+    }
+
+    /// <summary>An outro of 0 trims nothing, so it reads and cuts as no outro does: its Restore would do nothing.</summary>
+    [Trait("serves-spec", "SPEC-007")]
+    [Fact]
+    public void AVersionWithNoOutro_IsNotListed_WhenTheProfileHasAnOutroOfZero()
+    {
+        var rig = Build(Profile(Series, 32, null));
+        rig.Settings.SaveProfile(Profile(Series, 32, 0));
+        rig.Vm.Profiles[0] = rig.Settings.CutProfiles[0];
+
+        Begin(rig, Series);
+
+        rig.Settings.ProfileHistory(Series).Should().ContainSingle("precondition: the history holds the no-outro cut");
+        rig.Vm.EditedProfileVersions.Should().BeEmpty();
+    }
+
+    private (BulkCutViewModel Vm, AppSettings Settings) RealRig(AppSettings settings) =>
+        (new BulkCutViewModel(
+            new BulkFakeProbe(), new ThrowingFakeSplitEngine(), new FakeThumbnailService(), settings, new FakeBulkTrimEngine(),
+            thumbnailStore: new ProfileThumbnailStore(Path.Combine(_dir, "store")),
+            thumbnailDelay: NeverSettles,
+            selectionOpenDelay: (_, _) => Task.CompletedTask), settings);
+
+    private static void Begin(BulkCutViewModel vm, string name)
+    {
+        vm.SelectedProfile = vm.Profiles.Single(p => p.Name == name);
+        vm.EditProfileCommand.Execute(null);
+        vm.IsEditingProfile.Should().BeTrue("precondition: the edit began");
+    }
+
+    // ---- T-333: the two texts of a row -------------------------------------------------------------------
+
+    [Trait("serves-spec", "SPEC-011")]
+    [Theory]
+    [InlineData(32, 90.0, "Intro 00:32.0 · Outro 01:30.0")]
+    [InlineData(0, null, "Intro none · Outro none")]
+    [InlineData(5.5, 0.0, "Intro 00:05.5 · Outro none")]
+    public void ProfileVersionReadout_Cuts_WordsAnEndAsTheHoverCardDoes(double intro, double? outro, string expected)
+    {
+        var version = new CutProfileVersion(Sec(intro), outro is { } o ? Sec(o) : null, Stamp);
+
+        ProfileVersionReadout.Cuts(version).Should().Be(expected);
+    }
+
+    [Trait("serves-spec", "SPEC-011")]
+    [Fact]
+    public void ProfileVersionReadout_Until_IsTheLocalDate_InTheInvariantFormat()
+    {
+        var plusSeven = TimeZoneInfo.CreateCustomTimeZone("t333-plus7", TimeSpan.FromHours(7), "+7", "+7");
+        var lateUtc = new DateTimeOffset(2026, 12, 23, 23, 30, 0, TimeSpan.Zero);
+        var before = System.Globalization.CultureInfo.CurrentCulture;
+        System.Globalization.CultureInfo.CurrentCulture = new System.Globalization.CultureInfo("th-TH");
+        try
+        {
+            ProfileVersionReadout.Until(lateUtc, plusSeven).Should().Be("until 2026-12-24 06:30", "the local day, not the UTC one, and no Buddhist year");
+        }
+        finally
+        {
+            System.Globalization.CultureInfo.CurrentCulture = before;
+        }
+    }
+
     private static TimeSpan Sec(double seconds) => TimeSpan.FromSeconds(seconds);
 
     private static CutProfile Profile(string name, double intro, double? outro, string? thumbnail = null) =>
@@ -1614,13 +2295,18 @@ public sealed class BulkCutProfileEditTests : IDisposable
 
     private Rig Build(params CutProfile[] profiles)
     {
-        var probe = new BulkFakeProbe();
         var settings = new FakeSettings();
         foreach (var profile in profiles)
         {
             settings.SaveProfile(profile);
         }
 
+        return Build(settings);
+    }
+
+    private Rig Build(FakeSettings settings)
+    {
+        var probe = new BulkFakeProbe();
         var vm = new BulkCutViewModel(
             probe, new ThrowingFakeSplitEngine(), new FakeThumbnailService(), settings, new FakeBulkTrimEngine(),
             thumbnailStore: new ProfileThumbnailStore(Path.Combine(_dir, "store")),

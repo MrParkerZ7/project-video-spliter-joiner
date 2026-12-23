@@ -56,6 +56,7 @@ public sealed class ProfilePictureRefreshTests : IDisposable
         DeleteAndRecreate,
         NudgeIntro,
         NudgeOutro,
+        RestoreVersion,
     }
 
     public void Dispose()
@@ -439,6 +440,7 @@ public sealed class ProfilePictureRefreshTests : IDisposable
     [InlineData(Change.DeleteAndRecreate)]
     [InlineData(Change.NudgeIntro)]
     [InlineData(Change.NudgeOutro)]
+    [InlineData(Change.RestoreVersion)]
     public async Task AChangeWhileTheGrabIsInFlight_DiscardsTheRefresh(Change change)
     {
         var player = new SnapPlayer();
@@ -1162,6 +1164,15 @@ public sealed class ProfilePictureRefreshTests : IDisposable
                 // T-313: the Edit popup's move keeps the name and the picture, so the picture the user has stands.
                 rig.Vm.EditProfileCommand.Execute(null);
                 (change == Change.NudgeIntro ? rig.Vm.NudgeIntroCommand : rig.Vm.NudgeOutroCommand).Execute("5");
+                return Persisted(rig).ThumbnailPath;
+            case Change.RestoreVersion:
+                // T-333: an earlier cut made behind the view-model's back, so only the restore itself can bump.
+                var now = Persisted(rig);
+                rig.Settings.SaveProfile(now with { IntroFromStart = TimeSpan.FromSeconds(20) });
+                rig.Settings.SaveProfile(now);
+                rig.Vm.EditProfileCommand.Execute(null);
+                rig.Vm.RestoreProfileVersionCommand.Execute(rig.Vm.EditedProfileVersions.Single());
+                Persisted(rig).IntroFromStart.Should().Be(TimeSpan.FromSeconds(20), "precondition: the restore ran");
                 return Persisted(rig).ThumbnailPath;
             default:
                 rig.Vm.DeleteSelectedProfile();

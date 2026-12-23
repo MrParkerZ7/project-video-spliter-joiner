@@ -528,13 +528,31 @@ internal sealed class FakeSettings : IAppSettings
     /// </summary>
     public int ProfileWrites { get; private set; }
 
-    public void SaveProfile(CutProfile profile)
+    // T-333: the history goes through the real rule, CutProfileHistory.Keep, so the fake cannot drift from it.
+    private readonly Dictionary<string, IReadOnlyList<CutProfileVersion>> _histories = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>T-333 — the clock a kept version is stamped with.</summary>
+    public Func<DateTimeOffset> Now { get; set; } = () => new DateTimeOffset(2026, 12, 23, 10, 40, 0, TimeSpan.Zero);
+
+    public IReadOnlyList<CutProfileVersion> ProfileHistory(string name) =>
+        !string.IsNullOrWhiteSpace(name) && _histories.TryGetValue(name, out var history)
+            ? history
+            : Array.Empty<CutProfileVersion>();
+
+    public void SaveProfile(CutProfile profile) => SaveProfile(profile, sameEdit: false);
+
+    public void SaveProfile(CutProfile profile, bool sameEdit)
     {
         ProfileWrites++;
         var index = _cutProfiles.FindIndex(
             p => string.Equals(p.Name, profile.Name, StringComparison.OrdinalIgnoreCase));
         if (index >= 0)
         {
+            if (!sameEdit)
+            {
+                Keep(_cutProfiles[index], profile);
+            }
+
             _cutProfiles[index] = profile;
         }
         else
@@ -543,10 +561,20 @@ internal sealed class FakeSettings : IAppSettings
         }
     }
 
+    private void Keep(CutProfile replaced, CutProfile next)
+    {
+        var history = CutProfileHistory.Keep(ProfileHistory(replaced.Name), replaced, next, Now());
+        if (history.Count > 0)
+        {
+            _histories[replaced.Name] = history;
+        }
+    }
+
     public void DeleteProfile(string name)
     {
         ProfileWrites++;
         _cutProfiles.RemoveAll(p => string.Equals(p.Name, name, StringComparison.OrdinalIgnoreCase));
+        _histories.Remove(name);
     }
 
     /// <summary>T-314 — when set, its answer replaces the list's: the refusal the real settings give after the carry.</summary>
@@ -567,6 +595,13 @@ internal sealed class FakeSettings : IAppSettings
         }
 
         ProfileWrites++;
+        var current = _cutProfiles[index];
+        Keep(current, renamed);
+        if (_histories.Remove(current.Name, out var history))
+        {
+            _histories[renamed.Name] = history;
+        }
+
         _cutProfiles[index] = renamed;
         return true;
     }

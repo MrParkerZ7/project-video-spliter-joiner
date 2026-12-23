@@ -186,8 +186,23 @@ public interface IAppSettings
     /// the same name is replaced in place (position preserved), otherwise the profile is appended.
     /// Persists immediately, best-effort, like the other setters (a write failure keeps the change in
     /// memory for the session and never throws to the caller).
+    /// <para>T-333 — a replaced entry's intro and outro are kept in its <see cref="ProfileHistory"/> by
+    /// <see cref="CutProfileHistory.Keep"/>.</para>
     /// </summary>
     void SaveProfile(CutProfile profile);
+
+    /// <summary>
+    /// T-333 (D2) — <see cref="SaveProfile(CutProfile)"/>, with the history left as it is when
+    /// <paramref name="sameEdit"/> is true: the later moves of one edit add no version. The default keeps no history at
+    /// all, so it is an ordinary save.
+    /// </summary>
+    void SaveProfile(CutProfile profile, bool sameEdit) => SaveProfile(profile);
+
+    /// <summary>
+    /// T-333 — the earlier cuts of the profile named <paramref name="name"/> (case-insensitive), newest first: each
+    /// the intro and outro it had before a save replaced them. Empty for a null, blank or unknown name.
+    /// </summary>
+    IReadOnlyList<CutProfileVersion> ProfileHistory(string name) => Array.Empty<CutProfileVersion>();
 
     /// <summary>
     /// T-314 — replace the cut profile named <paramref name="currentName"/> (case-insensitive) with

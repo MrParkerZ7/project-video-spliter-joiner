@@ -1,4 +1,5 @@
 using System;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using FluentAssertions;
@@ -460,5 +461,332 @@ public sealed class CutProfilePersistenceTests : IDisposable
         reloaded.Should().ContainSingle("the row loads, as it did before T-271");
         reloaded[0].IntroFromStart.Should().Be(TimeSpan.MaxValue);
         reloaded[0].OutroFromEnd.Should().Be(TimeSpan.MaxValue);
+    }
+
+    // ---- T-333: the earlier cuts of a profile ------------------------------------------------------
+
+    private static readonly DateTimeOffset Clock = new(2026, 12, 23, 10, 40, 0, TimeSpan.Zero);
+
+    private DateTimeOffset _now = Clock;
+
+    private AppSettings WithClock() => new(_file, now: () => _now);
+
+    private static CutProfile Series(double intro, double? outro = null, string name = "Series", string? picture = null) =>
+        new(name, TimeSpan.FromSeconds(intro), outro is { } o ? TimeSpan.FromSeconds(o) : null, picture);
+
+    private static double[] Intros(IAppSettings settings, string name) =>
+        settings.ProfileHistory(name).Select(v => v.IntroFromStart.TotalSeconds).ToArray();
+
+    [Trait("serves-spec", "SPEC-009")]
+    [Fact]
+    public void History_RoundTripsToTheTick_WithItsDate()
+    {
+        var settings = WithClock();
+        var replaced = new CutProfile("Series", TimeSpan.FromTicks(320_000_001), TimeSpan.FromTicks(900_000_007));
+        settings.SaveProfile(replaced);
+        _now = Clock.AddTicks(1_234_567);
+        settings.SaveProfile(Series(37, 90));
+
+        var reloaded = new AppSettings(_file);
+
+        reloaded.ProfileHistory("series").Should().Equal(
+            new CutProfileVersion(replaced.IntroFromStart, replaced.OutroFromEnd, _now));
+        File.ReadAllText(_file).Should().Contain("\"history\"").And.Contain("\"replacedUtc\": \"2026-12-23T10:40:00.1234567Z\"",
+            "a Z date, since this file's options would write a +00:00 offset as \\u002B00:00");
+    }
+
+    [Trait("serves-spec", "SPEC-009")]
+    [Fact]
+    public void History_KeepsItsDate_UnderAThaiCulture()
+    {
+        var before = CultureInfo.CurrentCulture;
+        CultureInfo.CurrentCulture = new CultureInfo("th-TH");
+        try
+        {
+            var settings = WithClock();
+            settings.SaveProfile(Series(32));
+            settings.SaveProfile(Series(37));
+
+            var reloaded = new AppSettings(_file);
+
+            reloaded.ProfileHistory("Series").Single().ReplacedAt.Should().Be(Clock);
+            File.ReadAllText(_file).Should().Contain("2026-12-23T10:40:00.0000000Z", "never the Buddhist year");
+        }
+        finally
+        {
+            CultureInfo.CurrentCulture = before;
+        }
+    }
+
+    [Trait("serves-spec", "SPEC-009")]
+    [Fact]
+    public void AProfileWithNoEarlierCut_WritesNoHistoryKey_SoAnOlderFileStaysByteClean()
+    {
+        var settings = WithClock();
+        settings.SaveProfile(Series(32, 90, picture: @"C:\a.png"));
+        settings.SaveProfile(Series(32, 90, picture: @"C:\b.png")); // a picture change keeps nothing
+
+        File.ReadAllText(_file).Should().NotContain("history");
+        settings.ProfileHistory("Series").Should().BeEmpty();
+    }
+
+    [Trait("serves-spec", "SPEC-009")]
+    [Fact]
+    public void AnOlderBuildsFile_LoadsAndIsWrittenBackWithoutHistory()
+    {
+        Directory.CreateDirectory(_dir);
+        File.WriteAllText(_file,
+            "{ \"cutProfiles\": [ { \"name\": \"Series\", \"introSeconds\": 32, \"outroSeconds\": 90 }," +
+            " { \"name\": \"Null\", \"introSeconds\": 1, \"history\": null } ] }");
+
+        var settings = new AppSettings(_file);
+        settings.LastInputDir = @"D:\in"; // force a write
+
+        settings.CutProfiles.Select(p => p.Name).Should().Equal("Series", "Null");
+        File.ReadAllText(_file).Should().NotContain("history");
+    }
+
+    [Trait("serves-spec", "SPEC-009")]
+    [Fact]
+    public void ProfileHistory_OfAnUnknownOrBlankName_IsEmpty()
+    {
+        var settings = WithClock();
+        settings.SaveProfile(Series(32));
+
+        settings.ProfileHistory("Nobody").Should().BeEmpty();
+        settings.ProfileHistory("  ").Should().BeEmpty();
+        settings.ProfileHistory(null!).Should().BeEmpty();
+    }
+
+    [Trait("serves-spec", "SPEC-007")]
+    [Fact]
+    public void SaveProfile_AsTheSameEdit_KeepsNothing_AndLeavesTheHistoryAsItWas()
+    {
+        var settings = WithClock();
+        settings.SaveProfile(Series(32));
+        settings.SaveProfile(Series(37));
+
+        settings.SaveProfile(Series(38), sameEdit: true);
+
+        Intros(settings, "Series").Should().Equal(32);
+        Intros(new AppSettings(_file), "Series").Should().Equal(32);
+    }
+
+    [Trait("serves-spec", "SPEC-007")]
+    [Fact]
+    public void RenameProfile_TakesTheHistoryWithIt_AndKeepsAReplacedCut()
+    {
+        var settings = WithClock();
+        settings.SaveProfile(Series(32));
+        settings.SaveProfile(Series(37));
+
+        settings.RenameProfile("Series", Series(37, name: "SERIES")).Should().BeTrue();
+        Intros(new AppSettings(_file), "SERIES").Should().Equal(32);
+
+        settings.RenameProfile("SERIES", Series(50, name: "Movies")).Should().BeTrue();
+
+        Intros(settings, "Movies").Should().Equal(new[] { 37d, 32 }, "a rename that changes the cut keeps the old one");
+        settings.ProfileHistory("Series").Should().BeEmpty("nothing is left under the old name");
+        Intros(new AppSettings(_file), "Movies").Should().Equal(37, 32);
+    }
+
+    [Trait("serves-spec", "SPEC-007")]
+    [Fact]
+    public void RenameProfile_Refused_LeavesBothHistoriesUnchanged()
+    {
+        var settings = WithClock();
+        settings.SaveProfile(Series(32));
+        settings.SaveProfile(Series(37));
+        settings.SaveProfile(Series(1, name: "Other"));
+        settings.SaveProfile(Series(2, name: "Other"));
+
+        settings.RenameProfile("Series", Series(99, name: "other")).Should().BeFalse();
+
+        Intros(settings, "Series").Should().Equal(32);
+        Intros(settings, "Other").Should().Equal(1);
+    }
+
+    [Trait("serves-spec", "SPEC-007")]
+    [Fact]
+    public void DeleteProfile_DropsTheHistory_AndALaterProfileOfTheNameStartsEmpty()
+    {
+        var settings = WithClock();
+        settings.SaveProfile(Series(32));
+        settings.SaveProfile(Series(37));
+
+        settings.DeleteProfile("series");
+
+        settings.ProfileHistory("Series").Should().BeEmpty();
+        File.ReadAllText(_file).Should().NotContain("history");
+        settings.SaveProfile(Series(40));
+        settings.ProfileHistory("Series").Should().BeEmpty();
+        new AppSettings(_file).ProfileHistory("Series").Should().BeEmpty();
+    }
+
+    [Trait("serves-spec", "SPEC-007")]
+    [Fact]
+    public void MoveProfile_LeavesTheHistoryWithItsProfile()
+    {
+        var settings = WithClock();
+        settings.SaveProfile(Series(1, name: "First"));
+        settings.SaveProfile(Series(32));
+        settings.SaveProfile(Series(37));
+
+        settings.MoveProfile("Series", 0).Should().BeTrue();
+
+        Intros(new AppSettings(_file), "Series").Should().Equal(32);
+        new AppSettings(_file).ProfileHistory("First").Should().BeEmpty();
+    }
+
+    [Trait("serves-spec", "SPEC-007")]
+    [Fact]
+    public void ASaveThatReCasesTheName_KeepsTheHistoryUnderTheNewCase()
+    {
+        var settings = WithClock();
+        settings.SaveProfile(Series(20));
+        settings.SaveProfile(Series(32));
+        settings.SaveProfile(Series(50, name: "SERIES"));
+
+        Intros(settings, "Series").Should().Equal(32, 20);
+        var reloaded = new AppSettings(_file);
+        reloaded.CutProfiles.Single().Name.Should().Be("SERIES");
+        Intros(reloaded, "SERIES").Should().Equal(32, 20);
+    }
+
+    [Trait("serves-spec", "SPEC-009")]
+    [Fact]
+    public void AFileWithTooManyVersions_KeepsTheFirstTwentyOfThem()
+    {
+        var versions = string.Join(",", Enumerable.Range(1, 25).Select(i => Version(i)));
+        WriteWithHistory($"[{versions}]");
+
+        var settings = new AppSettings(_file);
+
+        Intros(settings, "Series").Should().Equal(Enumerable.Range(1, 20).Select(i => (double)i));
+    }
+
+    [Trait("serves-spec", "SPEC-009")]
+    [Fact]
+    public void AFileThatListsOneCutTwice_KeepsTheFirst_AndTheOrderOfTheFileWhateverTheDates()
+    {
+        WriteWithHistory("[" +
+            "{ \"introSeconds\": 5, \"outroSeconds\": null, \"replacedUtc\": \"2030-01-01T00:00:00Z\" }," +
+            "{ \"introSeconds\": 7, \"replacedUtc\": \"2001-01-01T00:00:00Z\" }," +
+            "{ \"introSeconds\": 5, \"replacedUtc\": \"2001-01-01T00:00:00Z\" }," +
+            "{ \"introSeconds\": 5, \"outroSeconds\": 9, \"replacedUtc\": \"2001-01-01T00:00:00Z\" }]");
+
+        var history = new AppSettings(_file).ProfileHistory("Series");
+
+        history.Select(v => (v.IntroFromStart.TotalSeconds, Outro: v.OutroFromEnd?.TotalSeconds)).Should().Equal(
+            (5d, (double?)null), (7d, null), (5d, 9d));
+        history[0].ReplacedAt.Should().Be(new DateTimeOffset(2030, 1, 1, 0, 0, 0, TimeSpan.Zero), "first occurrence wins");
+    }
+
+    [Trait("serves-spec", "SPEC-009")]
+    [Fact]
+    public void ADuplicateProfileRowInTheFile_NeverGivesItsHistoryToTheFirst()
+    {
+        Directory.CreateDirectory(_dir);
+        File.WriteAllText(_file,
+            "{ \"cutProfiles\": [ { \"name\": \"Series\", \"introSeconds\": 32 }," +
+            " { \"name\": \"series\", \"introSeconds\": 40, \"history\": [ " + Version(1) + " ] } ] }");
+
+        var settings = new AppSettings(_file);
+
+        settings.CutProfiles.Should().ContainSingle();
+        settings.ProfileHistory("Series").Should().BeEmpty();
+    }
+
+    [Trait("serves-spec", "SPEC-007")]
+    [Fact]
+    public void WithTheFileHeld_TheChangeAndItsVersionStayInMemory_AndNothingIsThrown()
+    {
+        var settings = WithClock();
+        settings.SaveProfile(Series(32));
+        File.SetAttributes(_file, FileAttributes.ReadOnly);
+        try
+        {
+            settings.SaveProfile(Series(37));
+
+            settings.LastWriteSucceeded.Should().BeFalse();
+            Intros(settings, "Series").Should().Equal(32);
+        }
+        finally
+        {
+            File.SetAttributes(_file, FileAttributes.Normal);
+        }
+    }
+
+    // D6 — a bad history costs history only. A row that damages ONE version puts a good one after it, which must
+    // survive too: one try around the whole loop would lose it.
+    private const string Good = "{ \"introSeconds\": 20, \"replacedUtc\": \"2026-01-02T03:04:05Z\" }";
+
+    [Trait("serves-spec", "SPEC-009")]
+    [Theory]
+    [InlineData("\"x\"", 0)]
+    [InlineData("5", 0)]
+    [InlineData("true", 0)]
+    [InlineData("{}", 0)]
+    [InlineData("[1]", 0)]
+    [InlineData("[null]", 0)]
+    [InlineData("[1, " + Good + "]", 1)]
+    [InlineData("[null, " + Good + "]", 1)]
+    [InlineData("[\"x\", " + Good + "]", 1)]
+    [InlineData("[[], " + Good + "]", 1)]
+    [InlineData("[{ \"replacedUtc\": \"2026-01-01T00:00:00Z\" }, " + Good + "]", 1)]
+    [InlineData("[{ \"introSeconds\": null, \"replacedUtc\": \"2026-01-01T00:00:00Z\" }, " + Good + "]", 1)]
+    [InlineData("[{ \"introSeconds\": \"abc\", \"replacedUtc\": \"2026-01-01T00:00:00Z\" }, " + Good + "]", 1)]
+    [InlineData("[{ \"introSeconds\": -5, \"replacedUtc\": \"2026-01-01T00:00:00Z\" }, " + Good + "]", 1)]
+    [InlineData("[{ \"introSeconds\": 1e300, \"replacedUtc\": \"2026-01-01T00:00:00Z\" }, " + Good + "]", 1)]
+    [InlineData("[{ \"introSeconds\": 1, \"outroSeconds\": \"x\", \"replacedUtc\": \"2026-01-01T00:00:00Z\" }, " + Good + "]", 1)]
+    [InlineData("[{ \"introSeconds\": 1, \"outroSeconds\": -5, \"replacedUtc\": \"2026-01-01T00:00:00Z\" }, " + Good + "]", 1)]
+    [InlineData("[{ \"introSeconds\": 1 }, " + Good + "]", 1)]
+    [InlineData("[{ \"introSeconds\": 1, \"replacedUtc\": null }, " + Good + "]", 1)]
+    [InlineData("[{ \"introSeconds\": 1, \"replacedUtc\": 5 }, " + Good + "]", 1)]
+    [InlineData("[{ \"introSeconds\": 1, \"replacedUtc\": {} }, " + Good + "]", 1)]
+    [InlineData("[{ \"introSeconds\": 1, \"replacedUtc\": \"yesterday\" }, " + Good + "]", 1)]
+    [InlineData("[{ \"introSeconds\": 1, \"replacedUtc\": \"\\ud800\" }, " + Good + "]", 1)]
+    public void ADamagedHistory_CostsOnlyWhatIsDamaged_AndTheNextSaveStillWrites(string history, int survivors)
+    {
+        WriteWithHistory(history);
+
+        var settings = new AppSettings(_file);
+
+        AssertEverythingElseSurvived(settings, survivors);
+
+        settings.SaveProfile(Series(3, name: "Added"));
+
+        settings.LastWriteSucceeded.Should().BeTrue("a damaged history must never stop a later save");
+        var reloaded = new AppSettings(_file);
+        reloaded.CutProfiles.Select(p => p.Name).Should().Equal("First", "Series", "Last", "Added");
+        AssertEverythingElseSurvived(reloaded, survivors);
+    }
+
+    private static void AssertEverythingElseSurvived(AppSettings settings, int survivors)
+    {
+        settings.LastInputDir.Should().Be(@"D:\in");
+        settings.CutProfiles.Select(p => p.Name).Take(3).Should().Equal("First", "Series", "Last");
+        settings.CutProfiles.Single(p => p.Name == "Series").Should().Be(Series(32, 90));
+        settings.ProfileHistory("Series").Should().HaveCount(survivors);
+        if (survivors == 1)
+        {
+            settings.ProfileHistory("Series").Single().IntroFromStart.Should().Be(TimeSpan.FromSeconds(20));
+        }
+
+        settings.ProfileHistory("Last").Should().ContainSingle("a sibling profile's history is untouched");
+    }
+
+    private static string Version(int intro) =>
+        $"{{ \"introSeconds\": {intro}, \"replacedUtc\": \"2026-01-01T00:00:00Z\" }}";
+
+    private void WriteWithHistory(string history)
+    {
+        Directory.CreateDirectory(_dir);
+        File.WriteAllText(_file,
+            "{ \"lastInputDir\": \"D:\\\\in\", \"cutProfiles\": [" +
+            "{ \"name\": \"First\", \"introSeconds\": 1 }," +
+            "{ \"name\": \"Series\", \"introSeconds\": 32, \"outroSeconds\": 90, \"history\": " + history + " }," +
+            "{ \"name\": \"Last\", \"introSeconds\": 3, \"history\": [ " + Version(9) + " ] }" +
+            "] }");
     }
 }

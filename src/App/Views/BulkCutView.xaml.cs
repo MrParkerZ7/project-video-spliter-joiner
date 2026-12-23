@@ -815,6 +815,18 @@ public partial class BulkCutView : UserControl
         }
     }
 
+    /// <summary>
+    /// T-333 — a Restore re-projects the list, so the clicked button is gone: keyboard focus goes to the History toggle
+    /// first (it can take it, since the cut just replaced is always listed), or Escape would no longer reach the panel.
+    /// </summary>
+    private void OnRestoreProfileVersionClicked(object sender, RoutedEventArgs e) => EditProfileHistoryToggle.Focus();
+
+    /// <summary>
+    /// T-333 — a Restore rebuilds the list under the pointer, so the second press of a double-click would restore whatever
+    /// row moved there, a cut the user did not pick. Only the first press of a click run reaches the list.
+    /// </summary>
+    private void OnProfileHistoryPreviewMouseDown(object sender, MouseButtonEventArgs e) => e.Handled = e.ClickCount > 1;
+
     /// <summary>T-313 — Escape in the popup ends the edit, as Done does. Every move was already saved.</summary>
     private void OnEditProfileKeyDown(object sender, KeyEventArgs e)
     {

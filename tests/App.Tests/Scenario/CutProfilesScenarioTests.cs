@@ -1542,4 +1542,273 @@ public sealed class CutProfilesScenarioTests : IDisposable
 
         Names(settings).Should().Equal("Last", "First", "Series", "New");
     }
+
+    // ---- T-333: the earlier cuts of a profile (SPEC-007 I139-I145) ------------------------------------
+
+    private static double[] Intros(string path, string name = "Series") =>
+        new AppSettings(path).ProfileHistory(name).Select(v => v.IntroFromStart.TotalSeconds).ToArray();
+
+    private static void Restore(BulkCutViewModel vm, double intro) =>
+        vm.RestoreProfileVersionCommand.Execute(vm.EditedProfileVersions.Single(v => v.IntroFromStart == Sec(intro)));
+
+    [Fact]
+    [Trait("case", "SC-cut-profiles-R139-S1")]
+    [Trait("serves-spec", "SPEC-007")]
+    public void SC_cut_profiles_R139_S1_ARestore_BringsBackTheCutAlone()
+    {
+        var (_, vm, path) = EditScenario("Series", new CutProfile("First", Sec(1), null), new CutProfile("Series", Sec(32), Sec(90), @"C:\pics\s.png"));
+        vm.NudgeIntroCommand.Execute("5");
+
+        Restore(vm, 32);
+
+        Saved(path, "Series").Should().Be(new CutProfile("Series", Sec(32), Sec(90), @"C:\pics\s.png"));
+        Names(path).Should().Equal("First", "Series");
+    }
+
+    [Fact]
+    [Trait("case", "SC-cut-profiles-R139-F1")]
+    [Trait("serves-spec", "SPEC-007")]
+    public void SC_cut_profiles_R139_F1_AnOldNameIsNeverBroughtBack()
+    {
+        var (_, vm, path) = EditScenario("Series", new CutProfile("Series", Sec(32), null));
+        vm.NudgeIntroCommand.Execute("5");
+        RenameTo(vm, "Movies");
+
+        Restore(vm, 32);
+
+        Names(path).Should().Equal("Movies");
+        Saved(path, "Movies").IntroFromStart.Should().Be(Sec(32));
+    }
+
+    [Fact]
+    [Trait("case", "SC-cut-profiles-R140-S1")]
+    [Trait("serves-spec", "SPEC-007")]
+    public void SC_cut_profiles_R140_S1_ARunOfMoves_KeepsOneVersion_TheCutItStartedFrom()
+    {
+        var (_, vm, path) = EditScenario("Series", new CutProfile("Series", Sec(32), Sec(90)));
+
+        vm.NudgeIntroCommand.Execute("5");
+        vm.NudgeIntroCommand.Execute("5");
+        vm.NudgeIntroCommand.Execute("1");
+
+        Saved(path, "Series").IntroFromStart.Should().Be(Sec(43));
+        Intros(path).Should().Equal(32);
+    }
+
+    [Fact]
+    [Trait("case", "SC-cut-profiles-R140-F1")]
+    [Trait("serves-spec", "SPEC-007")]
+    public void SC_cut_profiles_R140_F1_TwoEdits_AreTwoRuns()
+    {
+        var (_, vm, path) = EditScenario("Series", new CutProfile("Series", Sec(32), null));
+        vm.NudgeIntroCommand.Execute("5");
+        vm.EndProfileEditCommand.Execute(null);
+        vm.EditProfileCommand.Execute(null);
+
+        vm.NudgeIntroCommand.Execute("5");
+
+        Intros(path).Should().Equal(37, 32);
+    }
+
+    [Fact]
+    [Trait("case", "SC-cut-profiles-R141-S1")]
+    [Trait("serves-spec", "SPEC-007")]
+    public void SC_cut_profiles_R141_S1_ASaveOverTheName_AndARenameWithAnotherCut_KeepTheOldCut()
+    {
+        var path = SettingsFile();
+        var settings = new AppSettings(path);
+        settings.SaveProfile(new CutProfile("Series", Sec(32), null));
+
+        settings.SaveProfile(new CutProfile("series", Sec(37), null));
+        settings.RenameProfile("series", new CutProfile("Movies", Sec(40), null));
+
+        Intros(path, "Movies").Should().Equal(37, 32);
+    }
+
+    [Fact]
+    [Trait("case", "SC-cut-profiles-R141-F1")]
+    [Trait("serves-spec", "SPEC-007")]
+    public void SC_cut_profiles_R141_F1_ASaveThatLeavesTheCut_KeepsNothing()
+    {
+        var path = SettingsFile();
+        var settings = new AppSettings(path);
+        settings.SaveProfile(new CutProfile("Series", Sec(32), Sec(90)));
+
+        settings.SaveProfile(new CutProfile("Series", Sec(32), Sec(90), @"C:\pics\new.png"));
+        settings.RenameProfile("Series", new CutProfile("Movies", Sec(32), Sec(90)));
+        settings.MoveProfile("Movies", 0);
+
+        Intros(path, "Movies").Should().BeEmpty();
+    }
+
+    [Fact]
+    [Trait("case", "SC-cut-profiles-R142-S1")]
+    [Trait("serves-spec", "SPEC-007")]
+    public void SC_cut_profiles_R142_S1_ACutReplacedAgain_IsHeldOnce_AtTheFront()
+    {
+        var path = SettingsFile();
+        var settings = new AppSettings(path);
+        foreach (var intro in new[] { 32, 40, 32, 40 })
+        {
+            settings.SaveProfile(new CutProfile("Series", Sec(intro), null));
+        }
+
+        Intros(path).Should().Equal(32, 40);
+    }
+
+    [Fact]
+    [Trait("case", "SC-cut-profiles-R142-F1")]
+    [Trait("serves-spec", "SPEC-007")]
+    public void SC_cut_profiles_R142_F1_ADeletedProfilesHistory_IsGone()
+    {
+        var path = SettingsFile();
+        var settings = new AppSettings(path);
+        settings.SaveProfile(new CutProfile("Series", Sec(32), null));
+        settings.SaveProfile(new CutProfile("Series", Sec(37), null));
+
+        settings.DeleteProfile("Series");
+        settings.SaveProfile(new CutProfile("Series", Sec(50), null));
+
+        Intros(path).Should().BeEmpty();
+    }
+
+    [Fact]
+    [Trait("case", "SC-cut-profiles-R142-B1")]
+    [Trait("serves-spec", "SPEC-007")]
+    public void SC_cut_profiles_R142_B1_TheTwentyFirstDifferentCut_DropsTheOldest()
+    {
+        var path = SettingsFile();
+        var settings = new AppSettings(path);
+        for (var intro = 1; intro <= 22; intro++)
+        {
+            settings.SaveProfile(new CutProfile("Series", Sec(intro), null));
+        }
+
+        Intros(path).Should().Equal(Enumerable.Range(2, 20).Reverse().Select(i => (double)i), "1 was the oldest and 22 is the cut now");
+    }
+
+    [Fact]
+    [Trait("case", "SC-cut-profiles-R143-S1")]
+    [Trait("serves-spec", "SPEC-007")]
+    public void SC_cut_profiles_R143_S1_TheHistoryGoesWithItsProfile_ThroughARenameAndAReorder()
+    {
+        var path = SettingsFile();
+        var settings = new AppSettings(path);
+        settings.SaveProfile(new CutProfile("First", Sec(1), null));
+        settings.SaveProfile(new CutProfile("Series", Sec(32), null));
+        settings.SaveProfile(new CutProfile("Series", Sec(37), null));
+
+        settings.RenameProfile("Series", new CutProfile("Movies", Sec(37), null));
+        settings.MoveProfile("Movies", 0);
+
+        Intros(path, "Movies").Should().Equal(32);
+        Intros(path, "First").Should().BeEmpty();
+    }
+
+    [Fact]
+    [Trait("case", "SC-cut-profiles-R143-F1")]
+    [Trait("serves-spec", "SPEC-007")]
+    public void SC_cut_profiles_R143_F1_ABackupCarriesNoHistory()
+    {
+        var settings = new AppSettings(SettingsFile());
+        settings.SaveProfile(new CutProfile("Series", Sec(32), null));
+        settings.SaveProfile(new CutProfile("Series", Sec(37), null));
+        var dest = Path.Combine(_dir, "backup.json");
+
+        ProfileBackup.Export(settings.CutProfiles, dest);
+        var into = new AppSettings(SettingsFile("into.json"));
+        ProfileBackup.Apply(
+            ProfileBackup.Plan(dest, into.CutProfiles), into, new ProfileThumbnailStore(Path.Combine(_dir, "into-store")), includeColliding: true);
+
+        into.CutProfiles.Should().ContainSingle("precondition: the profile arrived");
+        into.ProfileHistory("Series").Should().BeEmpty();
+    }
+
+    [Fact]
+    [Trait("case", "SC-cut-profiles-R144-S1")]
+    [Trait("serves-spec", "SPEC-007")]
+    public void SC_cut_profiles_R144_S1_TheListLeavesOutTheCutTheProfileHasNow()
+    {
+        var (settings, vm, _) = EditScenario("Series", new CutProfile("Series", Sec(32), null));
+
+        vm.NudgeIntroCommand.Execute("5");
+        vm.NudgeIntroCommand.Execute("-5");
+
+        settings.ProfileHistory("Series").Should().ContainSingle("the start is kept");
+        vm.EditedProfileVersions.Should().BeEmpty();
+        vm.ProfileHistoryLabel.Should().Be("History");
+        vm.HasProfileVersions.Should().BeFalse();
+    }
+
+    [Fact]
+    [Trait("case", "SC-cut-profiles-R144-F1")]
+    [Trait("serves-spec", "SPEC-007")]
+    public void SC_cut_profiles_R144_F1_ACutTheProfileHas_CannotBeRestored()
+    {
+        var (settings, vm, path) = EditScenario("Series", new CutProfile("Series", Sec(32), null));
+        vm.NudgeIntroCommand.Execute("5");
+        vm.NudgeIntroCommand.Execute("-5");
+        var same = settings.ProfileHistory("Series").Single();
+        NothingMayBeWritten(path);
+
+        vm.RestoreProfileVersionCommand.CanExecute(same).Should().BeFalse();
+        vm.RestoreProfileVersionCommand.Execute(same);
+
+        File.Exists(path).Should().BeFalse();
+    }
+
+    [Fact]
+    [Trait("case", "SC-cut-profiles-R144-B1")]
+    [Trait("serves-spec", "SPEC-007")]
+    public void SC_cut_profiles_R144_B1_AFullHistoryThatHoldsTheCurrentCut_ListsNineteen()
+    {
+        var path = SettingsFile();
+        var seed = new AppSettings(path);
+        for (var intro = 1; intro <= 21; intro++)
+        {
+            seed.SaveProfile(new CutProfile("Series", Sec(intro), null));
+        }
+
+        var vm = NewVm(new AppSettings(path));
+        vm.SelectedProfile = vm.Profiles.Single();
+        vm.EditProfileCommand.Execute(null);
+
+        vm.NudgeIntroCommand.Execute("5");
+        vm.NudgeIntroCommand.Execute("-5");
+
+        Intros(path).Should().HaveCount(20, "the cut the edit started from is held");
+        vm.EditedProfileVersions.Should().HaveCount(19, "and left out of the list, being the cut the profile has");
+    }
+
+    [Fact]
+    [Trait("case", "SC-cut-profiles-R145-S1")]
+    [Trait("serves-spec", "SPEC-007")]
+    public void SC_cut_profiles_R145_S1_ARestore_CanBeUndoneByRestoringTheCutItReplaced()
+    {
+        var (_, vm, path) = EditScenario("Series", new CutProfile("Series", Sec(32), null));
+        vm.NudgeIntroCommand.Execute("5");
+
+        Restore(vm, 32);
+        Restore(vm, 37);
+
+        Saved(path, "Series").IntroFromStart.Should().Be(Sec(37));
+        Intros(path).Should().Equal(32, 37);
+    }
+
+    [Fact]
+    [Trait("case", "SC-cut-profiles-R145-F1")]
+    [Trait("serves-spec", "SPEC-007")]
+    public void SC_cut_profiles_R145_F1_WithNoEditOpen_ARestoreIsDisabled_AndAnExecuteWritesNothing()
+    {
+        var (settings, vm, path) = EditScenario("Series", new CutProfile("Series", Sec(32), null));
+        vm.NudgeIntroCommand.Execute("5");
+        var version = settings.ProfileHistory("Series").Single();
+        vm.EndProfileEditCommand.Execute(null);
+        NothingMayBeWritten(path);
+
+        vm.RestoreProfileVersionCommand.CanExecute(version).Should().BeFalse();
+        vm.RestoreProfileVersionCommand.Execute(version);
+
+        File.Exists(path).Should().BeFalse();
+    }
 }

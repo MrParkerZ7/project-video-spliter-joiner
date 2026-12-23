@@ -165,15 +165,6 @@
         <Setter Property="Template">
             <Setter.Value>
                 <ControlTemplate TargetType="ToolTip">
-                    <ControlTemplate.Resources>
-                        <!-- String tooltips render into an auto-generated TextBlock;
-                             base it on the global TextBlock style (keeps the light
-                             TextPrimary foreground) and add wrapping so long text
-                             wraps at MaxWidth instead of clipping. -->
-                        <Style TargetType="TextBlock" BasedOn="{StaticResource {x:Type TextBlock}}">
-                            <Setter Property="TextWrapping" Value="Wrap" />
-                        </Style>
-                    </ControlTemplate.Resources>
                     <Border Background="{TemplateBinding Background}"
                             BorderBrush="{DynamicResource BorderStrongBrush}"
                             BorderThickness="1"
@@ -181,7 +172,17 @@
                             Padding="10,6"
                             TextElement.Foreground="{DynamicResource TextPrimaryBrush}"
                             SnapsToDevicePixels="True">
-                        <ContentPresenter />
+                        <ContentPresenter>
+                            <!-- String tooltips render into a TextBlock the presenter creates. The wrap style
+                                 sits HERE, on the presenter: in ControlTemplate.Resources it never reached that
+                                 TextBlock, so a long tooltip was cut off at MaxWidth instead of wrapping (T-333).
+                                 Based on the global TextBlock style, which keeps the light foreground. -->
+                            <ContentPresenter.Resources>
+                                <Style TargetType="TextBlock" BasedOn="{StaticResource {x:Type TextBlock}}">
+                                    <Setter Property="TextWrapping" Value="Wrap" />
+                                </Style>
+                            </ContentPresenter.Resources>
+                        </ContentPresenter>
                     </Border>
                 </ControlTemplate>
             </Setter.Value>

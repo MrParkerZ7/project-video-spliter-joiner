@@ -307,6 +307,10 @@ public sealed class LastTabRestoreTests : IDisposable
 
         public void SaveProfile(VideoSplitJoiner.Core.Profiles.CutProfile profile) => _inner.SaveProfile(profile);
 
+        public void SaveProfile(VideoSplitJoiner.Core.Profiles.CutProfile profile, bool sameEdit) => _inner.SaveProfile(profile, sameEdit);
+
+        public System.Collections.Generic.IReadOnlyList<VideoSplitJoiner.Core.Profiles.CutProfileVersion> ProfileHistory(string name) => _inner.ProfileHistory(name);
+
         public void DeleteProfile(string name) => _inner.DeleteProfile(name);
 
         public bool RenameProfile(string currentName, VideoSplitJoiner.Core.Profiles.CutProfile renamed) => _inner.RenameProfile(currentName, renamed);

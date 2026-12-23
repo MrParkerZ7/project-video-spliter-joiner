@@ -5,6 +5,7 @@ using System.Windows.Data;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using VideoSplitJoiner.App.ViewModels;
+using VideoSplitJoiner.Core.Profiles;
 
 namespace VideoSplitJoiner.App.Views;
 
@@ -135,6 +136,55 @@ public static class ProfileCutReadout
     private static bool ShowsAsACut(TimeSpan time) =>
         time > TimeSpan.Zero
         && CutMarkerViewModel.FormatClock(time) != CutMarkerViewModel.FormatClock(TimeSpan.Zero);
+}
+
+/// <summary>
+/// T-333 — one earlier cut of a profile, in words: where it cut, and until when. An end is worded <c>none</c> exactly
+/// where the hover card's words say there is none (<see cref="ProfileCutReadout"/>).
+/// </summary>
+public static class ProfileVersionReadout
+{
+    /// <summary><c>Intro 00:32.0 · Outro 01:30.0</c>.</summary>
+    public static string Cuts(CutProfileVersion version)
+    {
+        ArgumentNullException.ThrowIfNull(version);
+        return $"Intro {ProfileCutReadout.Intro(version.IntroFromStart).Time ?? "none"}"
+            + $" · Outro {ProfileCutReadout.Outro(version.OutroFromEnd).Time ?? "none"}";
+    }
+
+    /// <summary><c>until 2026-12-23 17:40</c>, in <paramref name="zone"/>'s local time and the invariant format.</summary>
+    public static string Until(DateTimeOffset replacedAt, TimeZoneInfo zone)
+    {
+        ArgumentNullException.ThrowIfNull(zone);
+        return "until " + TimeZoneInfo.ConvertTime(replacedAt, zone).ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture);
+    }
+}
+
+/// <summary>
+/// Binds a <see cref="CutProfileVersion"/> to one text of its row: <c>ConverterParameter</c> <c>cuts</c>, <c>until</c> or
+/// <c>restore-name</c> (the button's automation name).
+/// </summary>
+public sealed class ProfileVersionReadoutConverter : IValueConverter
+{
+    public object Convert(object? value, Type targetType, object? parameter, CultureInfo culture)
+    {
+        if (value is not CutProfileVersion version)
+        {
+            return string.Empty;
+        }
+
+        return (parameter as string) switch
+        {
+            "cuts" => ProfileVersionReadout.Cuts(version),
+            "until" => ProfileVersionReadout.Until(version.ReplacedAt, TimeZoneInfo.Local),
+            "restore-name" => "Restore the cuts used "
+                + ProfileVersionReadout.Until(version.ReplacedAt, TimeZoneInfo.Local),
+            _ => string.Empty,
+        };
+    }
+
+    public object ConvertBack(object? value, Type targetType, object? parameter, CultureInfo culture)
+        => throw new NotSupportedException();
 }
 
 /// <summary>

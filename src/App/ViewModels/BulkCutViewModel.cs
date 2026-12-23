@@ -290,6 +290,13 @@ public sealed class BulkCutViewModel : ObservableObject
     private TimeSpan _editOpenedIntro;
     private TimeSpan? _editOpenedOutro;
 
+    // T-333: the offsets the last nudge of this edit wrote, or null when none has (a new edit, a Revert, a Restore). A
+    // move that finds the profile still at them continues the same run and adds no version (D2); a cut that another
+    // gesture wrote meanwhile is not this run's own, so the next move keeps it.
+    private (TimeSpan Intro, TimeSpan? Outro)? _lastMove;
+    private IReadOnlyList<CutProfileVersion> _editedProfileVersions = Array.Empty<CutProfileVersion>();
+    private bool _showProfileHistory;
+
     // T-314: what the Edit popup's name box holds, and the rename failure this VM reported (retracted by the next
     // successful rename, and only it).
     private string _editedProfileName = string.Empty;
@@ -409,6 +416,7 @@ public sealed class BulkCutViewModel : ObservableObject
         NudgeIntroCommand = new RelayCommand(p => NudgeIntro(p), p => CanNudgeIntro(p));
         NudgeOutroCommand = new RelayCommand(p => NudgeOutro(p), p => CanNudgeOutro(p));
         RevertProfileEditCommand = new RelayCommand(_ => RevertProfileEdit(), _ => CanRevertProfileEdit);
+        RestoreProfileVersionCommand = new RelayCommand(p => RestoreProfileVersion(p), p => CanRestoreProfileVersion(p));
         RenameProfileCommand = new RelayCommand(_ => RenameEditedProfile(), _ => CanRenameProfile);
 
         RefreshProfiles(); // project the persisted CutProfiles into the observable list on construct
@@ -542,13 +550,82 @@ public sealed class BulkCutViewModel : ObservableObject
         get => _editedProfile;
         private set
         {
-            if (SetProperty(ref _editedProfile, value))
+            var changed = SetProperty(ref _editedProfile, value);
+            if (changed)
             {
                 OnPropertyChanged(nameof(IsEditingProfile));
+            }
+
+            // T-333: the list is re-read on every set, an equal record too: it is derived from the settings, not from
+            // the record, so it can never be left stale.
+            var listed = RefreshProfileVersions();
+            if (changed || listed)
+            {
                 RaiseProfileEditCommandStates();
             }
         }
     }
+
+    // ---- The earlier cuts of the edited profile (T-333) -------------------------------------------
+
+    /// <summary>
+    /// T-333 — the edited profile's earlier cuts, newest first, without any that cuts as the profile does now (its
+    /// Restore would do nothing). Empty when not editing. When a re-read equals the list held, the same instance stays
+    /// and nothing is raised, so a picture landing in the background does not rebuild the rows.
+    /// </summary>
+    public IReadOnlyList<CutProfileVersion> EditedProfileVersions => _editedProfileVersions;
+
+    /// <summary>T-333 — the toggle's words: the number of lines listed, or none.</summary>
+    public string ProfileHistoryLabel =>
+        _editedProfileVersions.Count == 0 ? "History" : $"History ({_editedProfileVersions.Count})";
+
+    /// <summary>T-333 — whether there is any earlier cut to show; the toggle is disabled without one.</summary>
+    public bool HasProfileVersions => _editedProfileVersions.Count > 0;
+
+    /// <summary>T-333 — why the toggle is unavailable (its tooltip), or null when it is not.</summary>
+    public string? ProfileHistoryUnavailableReason =>
+        HasProfileVersions ? null : "No earlier cuts yet. One is kept here when you change the intro or the outro.";
+
+    /// <summary>T-333 — whether the toggle is on; off whenever an edit begins.</summary>
+    public bool ShowProfileHistory
+    {
+        get => _showProfileHistory;
+        set
+        {
+            if (SetProperty(ref _showProfileHistory, value))
+            {
+                OnPropertyChanged(nameof(IsProfileHistoryShown));
+            }
+        }
+    }
+
+    /// <summary>T-333 — whether the list is drawn: the toggle is on and there is something to list.</summary>
+    public bool IsProfileHistoryShown => _showProfileHistory && HasProfileVersions;
+
+    /// <summary>Re-read the list of the edited profile. True when it changed (a different instance was taken).</summary>
+    private bool RefreshProfileVersions()
+    {
+        IReadOnlyList<CutProfileVersion> listed = _editedProfile is { } edited
+            ? _settings.ProfileHistory(edited.Name).Where(v => !CutsAs(v, edited)).ToList()
+            : Array.Empty<CutProfileVersion>();
+        if (listed.SequenceEqual(_editedProfileVersions))
+        {
+            return false;
+        }
+
+        _editedProfileVersions = listed;
+        OnPropertyChanged(nameof(EditedProfileVersions));
+        OnPropertyChanged(nameof(ProfileHistoryLabel));
+        OnPropertyChanged(nameof(HasProfileVersions));
+        OnPropertyChanged(nameof(ProfileHistoryUnavailableReason));
+        OnPropertyChanged(nameof(IsProfileHistoryShown));
+        return true;
+    }
+
+    /// <summary>An outro of 0 trims nothing (the hover card words it "none"), so it cuts as no outro does.</summary>
+    private static bool CutsAs(CutProfileVersion version, CutProfile profile) =>
+        version.IntroFromStart == profile.IntroFromStart
+        && (version.OutroFromEnd ?? TimeSpan.Zero) == (profile.OutroFromEnd ?? TimeSpan.Zero);
 
     /// <summary>True while the Edit popup is open (<see cref="EditedProfile"/> is set); its <c>IsOpen</c> binds to this, one way.</summary>
     public bool IsEditingProfile => _editedProfile is not null;
@@ -1813,6 +1890,9 @@ public sealed class BulkCutViewModel : ObservableObject
 
     /// <summary>T-313 (D7) — put back the intro and the outro the popup opened with, keeping the name and the picture as they are now.</summary>
     public RelayCommand RevertProfileEditCommand { get; }
+
+    /// <summary>T-333 — put back the earlier cut the parameter holds, one of <see cref="EditedProfileVersions"/>.</summary>
+    public RelayCommand RestoreProfileVersionCommand { get; }
 
     /// <summary>T-314 — rename the edited profile to <see cref="EditedProfileName"/>, keeping its place, values and picture.</summary>
     public RelayCommand RenameProfileCommand { get; }
@@ -3188,6 +3268,8 @@ public sealed class BulkCutViewModel : ObservableObject
 
         _editOpenedIntro = persisted.IntroFromStart;
         _editOpenedOutro = persisted.OutroFromEnd;
+        _lastMove = null;                   // T-333: a new edit starts a new run of moves,
+        ShowProfileHistory = false;         // with the history closed
         EditedProfileName = persisted.Name; // T-314: before the popup opens, and over anything typed in an earlier edit
         EditedProfile = persisted;
     }
@@ -3214,7 +3296,7 @@ public sealed class BulkCutViewModel : ObservableObject
         }
 
         var amount = TimeSpan.FromSeconds(NudgeAmount(parameter)!.Value);
-        CommitEditedOffsets(current =>
+        CommitEditedOffsets(EditMove.Nudge, current =>
         {
             var intro = SaturatingAdd(current.IntroFromStart, amount);
             return (intro < TimeSpan.Zero ? TimeSpan.Zero : intro, current.OutroFromEnd);
@@ -3233,7 +3315,7 @@ public sealed class BulkCutViewModel : ObservableObject
         }
 
         var amount = TimeSpan.FromSeconds(NudgeAmount(parameter)!.Value);
-        CommitEditedOffsets(current =>
+        CommitEditedOffsets(EditMove.Nudge, current =>
         {
             TimeSpan? outro = current.OutroFromEnd is { } existing ? SaturatingAdd(existing, amount) : amount;
             return (current.IntroFromStart, outro > TimeSpan.Zero ? outro : null);
@@ -3260,6 +3342,14 @@ public sealed class BulkCutViewModel : ObservableObject
         return value + amount;
     }
 
+    /// <summary>Which gesture moved the offsets: it decides whether the move continues the run (T-333, D2).</summary>
+    private enum EditMove
+    {
+        Nudge,
+        Revert,
+        Restore,
+    }
+
     private bool CanRevertProfileEdit =>
         _editedProfile is { } edited
         && (edited.IntroFromStart != _editOpenedIntro || edited.OutroFromEnd != _editOpenedOutro);
@@ -3274,7 +3364,25 @@ public sealed class BulkCutViewModel : ObservableObject
 
         var intro = _editOpenedIntro;
         var outro = _editOpenedOutro;
-        CommitEditedOffsets(_ => (intro, outro));
+        CommitEditedOffsets(EditMove.Revert, _ => (intro, outro));
+    }
+
+    private bool CanRestoreProfileVersion(object? parameter) =>
+        _editedProfile is not null && parameter is CutProfileVersion version && _editedProfileVersions.Contains(version);
+
+    /// <summary>
+    /// T-333 — put an earlier cut back: a move like any other (D9), so it saves at once, bumps the picture generation,
+    /// re-selects, and keeps the cut it replaces, which is then the first line of the list.
+    /// </summary>
+    private void RestoreProfileVersion(object? parameter)
+    {
+        if (!CanRestoreProfileVersion(parameter))
+        {
+            return;
+        }
+
+        var version = (CutProfileVersion)parameter!;
+        CommitEditedOffsets(EditMove.Restore, _ => (version.IntroFromStart, version.OutroFromEnd));
     }
 
     /// <summary>
@@ -3283,8 +3391,10 @@ public sealed class BulkCutViewModel : ObservableObject
     /// I9), bumps the profile's picture generation so a re-take in flight is discarded (D9), re-projects the bar
     /// (which re-points <see cref="EditedProfile"/>) and selects the profile again, as every profile mutation does:
     /// without that the refresh leaves the bar on null and Apply goes dead after one click.
+    /// <para>T-333 (D2, D9) — a nudge or a Revert that finds the profile at the offsets the last nudge wrote continues
+    /// that run and adds no version; anything else keeps the cut it replaces. A Restore always does.</para>
     /// </summary>
-    private void CommitEditedOffsets(Func<CutProfile, (TimeSpan Intro, TimeSpan? Outro)> move)
+    private void CommitEditedOffsets(EditMove kind, Func<CutProfile, (TimeSpan Intro, TimeSpan? Outro)> move)
     {
         if (_editedProfile is not { } edited || FindPersistedProfile(edited.Name) is not { } current)
         {
@@ -3292,7 +3402,17 @@ public sealed class BulkCutViewModel : ObservableObject
         }
 
         var (intro, outro) = move(current);
-        _settings.SaveProfile(new CutProfile(current.Name, intro, outro, current.ThumbnailPath));
+        var sameEdit = kind != EditMove.Restore && _lastMove == (current.IntroFromStart, current.OutroFromEnd);
+        if (kind != EditMove.Nudge)
+        {
+            _lastMove = null;
+        }
+        else if (intro != current.IntroFromStart || outro != current.OutroFromEnd)
+        {
+            _lastMove = (intro, outro); // a nudge that changed nothing (an intro held at the top) leaves it as it was
+        }
+
+        _settings.SaveProfile(new CutProfile(current.Name, intro, outro, current.ThumbnailPath), sameEdit);
         BumpPictureGeneration(current.Name);
         RefreshProfiles();
         if (_editedProfile is { } stillEditing)
@@ -3712,6 +3832,7 @@ public sealed class BulkCutViewModel : ObservableObject
         NudgeIntroCommand.RaiseCanExecuteChanged();
         NudgeOutroCommand.RaiseCanExecuteChanged();
         RevertProfileEditCommand.RaiseCanExecuteChanged();
+        RestoreProfileVersionCommand.RaiseCanExecuteChanged();
         RaiseRenameStates();
     }
 

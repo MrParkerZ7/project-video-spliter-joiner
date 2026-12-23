@@ -355,6 +355,44 @@ public sealed class ProfileBackupTests : IDisposable
         settings.CutProfiles.Single().IntroFromStart.Should().Be(TimeSpan.FromSeconds(99));
     }
 
+    // ---- T-333: a restore keeps the cut it replaces; a backup holds no history ----------------------
+
+    [Trait("serves-spec", "SPEC-007")]
+    [Fact]
+    public void AnAcceptedOverwrite_KeepsTheReplacedCut_AndADeclinedOneKeepsNothing()
+    {
+        var dest = Path_("history-backup.json");
+        ProfileBackup.Export(new[] { Profile("Anime OP", 99, 12) }, dest);
+        var settings = new AppSettings(Path_("history.json"));
+        settings.SaveProfile(Profile("anime op", 5));
+
+        ProfileBackup.Apply(ProfileBackup.Plan(dest, settings.CutProfiles), settings, NewStore(), includeColliding: false);
+        settings.ProfileHistory("Anime OP").Should().BeEmpty("a declined overwrite replaces nothing");
+
+        ProfileBackup.Apply(ProfileBackup.Plan(dest, settings.CutProfiles), settings, NewStore(), includeColliding: true);
+
+        var reloaded = new AppSettings(Path_("history.json"));
+        reloaded.CutProfiles.Single().Name.Should().Be("Anime OP", "the restore re-cased it");
+        var version = reloaded.ProfileHistory("Anime OP").Single();
+        version.IntroFromStart.Should().Be(TimeSpan.FromSeconds(5));
+        version.OutroFromEnd.Should().BeNull();
+    }
+
+    [Trait("serves-spec", "SPEC-007")]
+    [Fact]
+    public void AnExport_HoldsNoHistory()
+    {
+        var settings = new AppSettings(Path_("source.json"));
+        settings.SaveProfile(Profile("Series", 5));
+        settings.SaveProfile(Profile("Series", 9));
+        settings.ProfileHistory("Series").Should().ContainSingle("precondition: there is a history to leave out");
+        var dest = Path_("no-history.json");
+
+        ProfileBackup.Export(settings.CutProfiles, dest);
+
+        File.ReadAllText(dest).Should().NotContain("history").And.Contain("\"version\": 1");
+    }
+
     [Trait("serves-spec", "SPEC-007")]
     [Fact]
     public void ANamelessOrInvalidRow_IsSkipped_NotForcedIn()
