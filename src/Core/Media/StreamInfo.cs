@@ -24,6 +24,14 @@ namespace VideoSplitJoiner.Core.Media;
 /// stream's: on a TS the video typically starts after the audio. The segment muxer counts its split times from the
 /// first video packet, so the split engine converts keyframe times by the video stream's start (T-219).
 /// </param>
+/// <param name="VideoDelay">
+/// ffprobe <c>has_b_frames</c>: how many frames the decoder holds back to put them in order (0 with no reordering), or null when
+/// absent, as for audio. It says what the codec's header allows, not whether the file has B-frames: MPEG-2 without any still says 1.
+/// ffmpeg's input seek reads the same number, so the split engine does too (T-245).
+/// </param>
+/// <param name="IsCoverPicture">
+/// True for a video stream that is a cover picture (ffprobe <c>disposition.attached_pic</c>), not the video (T-224, T-245).
+/// </param>
 public sealed record StreamInfo(
     int Index,
     string CodecName,
@@ -36,7 +44,9 @@ public sealed record StreamInfo(
     string? TimeBase,
     double? AvgFrameRate = null,
     double? RFrameRate = null,
-    TimeSpan? StartTime = null)
+    TimeSpan? StartTime = null,
+    int? VideoDelay = null,
+    bool IsCoverPicture = false)
 {
     /// <summary>
     /// The stream's frame rate in frames per second: <see cref="AvgFrameRate"/>, else <see cref="RFrameRate"/>; null

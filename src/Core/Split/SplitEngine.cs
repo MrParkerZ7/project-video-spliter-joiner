@@ -213,8 +213,7 @@ public sealed class SplitEngine : ISplitEngine
             var produced = isFullSet
                 ? await ExtractAllViaSegmentMuxer(req, plan, ok.Info, duration, tempDir, progress, partProgress, ct).ConfigureAwait(false)
                 : await ExtractSelectedPerSegment(
-                    req, selected, plan.Segments.Count, fileDuration, ok.Info.StartTime,
-                    ok.Info.Container, keyframes, warnings,
+                    req, selected, plan.Segments.Count, fileDuration, ok.Info, keyframes, warnings,
                     tempDir, progress, partProgress, ct).ConfigureAwait(false);
 
             // T-044: ffmpeg finished — entering the finalize phase (temp→move + verify each segment).
@@ -426,19 +425,19 @@ public sealed class SplitEngine : ISplitEngine
     /// move onto the planned destination. The plan's LAST part omits <c>-to</c> and runs to end of
     /// file; interior parts pass an explicit <c>-to == SnappedEnd</c>. Progress is reported coarsely
     /// across the selected parts. The copy invariant is asserted on every command. T-219: each seek is converted from
-    /// the plan's source timestamps by <paramref name="sourceStartTime"/> (the probe's format <c>start_time</c>), the
-    /// time base of ffmpeg's input <c>-ss</c>. T-234, T-237: <paramref name="keyframes"/> is the source's keyframe list, from which a
-    /// Matroska source (by <paramref name="container"/>) gets each part's seek aimed inside its first GOP instead of at the keyframe
-    /// (<see cref="SplitArgsBuilder.MatroskaSeekAnchor"/>) and an MP4 or QuickTime source gets the aim its demuxer lands on the keyframe with
-    /// (<c>AnchorAsync</c>); <paramref name="warnings"/> collects the notes for the result.
+    /// the plan's source timestamps by the probed format <c>start_time</c> (<paramref name="info"/>), the
+    /// time base of ffmpeg's input <c>-ss</c>. <paramref name="keyframes"/> is the source's keyframe list: with it an MP4 or QuickTime
+    /// source gets the aim its demuxer lands on the keyframe with (<c>AnchorAsync</c>, T-237). A Matroska source with a video delay gets
+    /// ffmpeg's own seek offset made up for (<see cref="SplitArgsBuilder.SeekLead"/>, T-245). A part that comes out with no
+    /// picture is never handed on: an aimed one is cut once more with the plain seek to its keyframe, and one that is still empty
+    /// fails the run (T-245). <paramref name="warnings"/> collects the notes for the result.
     /// </summary>
     private async Task<IReadOnlyList<(PlannedSegment Planned, string TempFile)>> ExtractSelectedPerSegment(
         SplitRequest req,
         IReadOnlyList<SelectedSegment> selected,
         int planPartCount,
         TimeSpan fileDuration,
-        TimeSpan sourceStartTime,
-        string? container,
+        MediaInfo info,
         IReadOnlyList<TimeSpan> keyframes,
         List<string> warnings,
         string tempDir,
@@ -447,6 +446,8 @@ public sealed class SplitEngine : ISplitEngine
         CancellationToken ct)
     {
         var ext = GetOutputExtension(req);
+        var sourceStartTime = info.StartTime;
+        var firstVideoIsCover = info.VideoStreams.Count > 0 && info.VideoStreams[0].IsCoverPicture;
         var produced = new List<(PlannedSegment, string)>(selected.Count);
 
         for (var i = 0; i < selected.Count; i++)
@@ -470,9 +471,12 @@ public sealed class SplitEngine : ISplitEngine
             var reportedDuration = (end ?? sourceStartTime + fileDuration) - seekPoint;
 
             var anchor = await AnchorAsync(
-                req.InputPath, container, planned.SnappedStart, sel.OneBasedIndex, keyframes, sourceStartTime + fileDuration, warnings, ct)
+                req.InputPath, info.Container, planned.SnappedStart, sel.OneBasedIndex, keyframes, sourceStartTime + fileDuration, warnings, ct)
                 .ConfigureAwait(false);
-            var args = SplitArgsBuilder.PerSegment(FfmpegInputPath(req), planned.SnappedStart, end, sourceStartTime, tempFile, anchor);
+
+            // The part that starts at or before the first keyframe is the file's start: a lead would skip the sound before that keyframe.
+            var lead = keyframes.Count > 0 && planned.SnappedStart > keyframes[0] ? SplitArgsBuilder.SeekLead(info) : TimeSpan.Zero;
+            var args = SplitArgsBuilder.PerSegment(FfmpegInputPath(req), planned.SnappedStart, end, sourceStartTime, tempFile, anchor, lead);
             AssertCopyInvariant(args);
 
             // T-069: per-part progress is NATURAL here — one ffmpeg run == one part. Wrap this run's
@@ -482,16 +486,40 @@ public sealed class SplitEngine : ISplitEngine
             var completedSlots = i;
             var totalSlots = selected.Count;
             var oneBasedIndex = sel.OneBasedIndex;
+            var furthest = 0.0;
             IProgress<double>? runProgress = progress is null && partProgress is null
                 ? null
                 : new SyncProgress<double>(local =>
                 {
+                    // T-245: a part cut a second time starts its own count again; the bars wait for it to catch up.
+                    if (local < furthest)
+                    {
+                        return;
+                    }
+
+                    furthest = local;
                     progress?.Report((completedSlots + local) / totalSlots);
                     partProgress?.Report(new PartProgress(oneBasedIndex, planPartCount, local));
                 });
 
             var result = await _runner.RunAsync(args, reportedDuration, runProgress, ct).ConfigureAwait(false);
             ThrowIfFailed(result, args);
+
+            if (result.WroteNoVideo(firstVideoIsCover) && (anchor is not null || lead > SplitArgsBuilder.SeekRounding))
+            {
+                args = SplitArgsBuilder.PerSegment(FfmpegInputPath(req), planned.SnappedStart, end, sourceStartTime, tempFile);
+                AssertCopyInvariant(args);
+                result = await _runner.RunAsync(args, reportedDuration, runProgress, ct).ConfigureAwait(false);
+                ThrowIfFailed(result, args);
+                warnings.Add(string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"Part {oneBasedIndex} may not start on its keyframe at {planned.SnappedStart.TotalSeconds:0.###} s: the first cut of it held no picture, so it was cut again with a plain seek."));
+            }
+
+            if (result.WroteNoVideo(firstVideoIsCover))
+            {
+                throw NoPicture(result, args, oneBasedIndex);
+            }
 
             // This part is fully written → mark it Done, and advance the overall bar to the slot mark.
             partProgress?.Report(new PartProgress(oneBasedIndex, planPartCount, 1.0));
@@ -504,7 +532,7 @@ public sealed class SplitEngine : ISplitEngine
 
     /// <summary>
     /// The seek anchor of one selected part (<see cref="SplitArgsBuilder.PerSegment"/>'s <c>seekAnchor</c>), or null for a seek at the
-    /// keyframe itself. Matroska: T-234's, by a rule on times. MP4 and QuickTime (T-237): the keyframe's own time when a seek aimed there lands
+    /// keyframe itself. MP4 and QuickTime (T-237): the keyframe's own time when a seek aimed there lands
     /// on it, else the first later aim that does, asked of the demuxer (<see cref="SeekAim"/>); when none does, the part is written from
     /// the keyframe's own aim and says so in the result's warnings. Every other container, a probe that cannot be asked, a part that
     /// starts at or before the first keyframe (the seek clamps to the file's start) and a start that is no keyframe at all: null.
@@ -519,11 +547,6 @@ public sealed class SplitEngine : ISplitEngine
         List<string> warnings,
         CancellationToken ct)
     {
-        if (SplitArgsBuilder.IsMatroskaContainer(container))
-        {
-            return SplitArgsBuilder.MatroskaSeekAnchor(start, keyframes, fileEnd);
-        }
-
         if (!SplitArgsBuilder.IsMovContainer(container) || _landing is null || keyframes.Count == 0 || start <= keyframes[0])
         {
             return null;
@@ -592,6 +615,19 @@ public sealed class SplitEngine : ISplitEngine
             $"{mapped.Message} (ffmpeg exit {result.ExitCode}).{Environment.NewLine}{fullStdErr}",
             logPath,
             fullStdErr);
+    }
+
+    /// <summary>
+    /// T-245: the failure of a selected part ffmpeg wrote without any picture. Every planned part starts on a keyframe, so it holds at
+    /// least one; ffmpeg exits 0 all the same and leaves a file of about 1 kB, which used to be handed on as a written part (and, when the
+    /// original is replaced, in its place).
+    /// </summary>
+    private SplitException NoPicture(FfmpegResult result, FfmpegArgs args, int oneBasedIndex)
+    {
+        // No stderr on the exception: ffmpeg reported no error, and the screens would read it for one and lose this sentence. The log has it.
+        var logPath = _logWriter.TryWrite("split", "ffmpeg " + string.Join(" ", args.ToList()), result.ExitCode, result.StdErrText);
+        return new SplitException(
+            $"Part {oneBasedIndex} came out with no picture, so nothing was saved: ffmpeg could not find where it starts.", logPath, fullStdErr: null);
     }
 
     private static void ValidateRequestShape(SplitRequest req)

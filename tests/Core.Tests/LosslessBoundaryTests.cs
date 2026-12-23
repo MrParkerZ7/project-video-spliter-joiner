@@ -57,11 +57,11 @@ public sealed class LosslessBoundaryTests
     // (the file's start), and -to is measured from that seek point, so the part does not run start_time past its end.
     [Trait("serves-spec", "SPEC-001")]
     [Fact]
-    public void PerSegment_StartBeforeTheStartTime_ClampsTheSeekToZero_AndMeasuresToFromTheFileStart()
+    public void PerSegment_StartBeforeTheStartTime_HasNoSeek_AndMeasuresToFromTheFileStart()
     {
         var tokens = SplitArgsBuilder.PerSegment(In, TimeSpan.Zero, S(3.466667), S(1.443444), Out).ToList();
 
-        ValueAfter(tokens, "-ss").Should().Be("0");
+        tokens.Should().NotContain("-ss", "ffmpeg reads the file from its start (T-245)");
         ValueAfter(tokens, "-to").Should().Be("2.023223", "the seek point is the file's start, 1.443444 s");
     }
 
@@ -72,7 +72,7 @@ public sealed class LosslessBoundaryTests
     {
         var tokens = SplitArgsBuilder.PerSegment(In, TimeSpan.Zero, S(1.0), S(1.443444), Out).ToList();
 
-        ValueAfter(tokens, "-ss").Should().Be("0");
+        tokens.Should().NotContain("-ss");
         ValueAfter(tokens, "-to").Should().Be("0");
     }
 
@@ -343,9 +343,9 @@ public sealed class LosslessBoundaryTests
     [Theory]
     [InlineData(3, "4.023223", null, 1.443444 + 10.023223 - 5.466667)] // the final part: to the file's last timestamp
     [InlineData(2, "2.023223", "2", 2.0)]                                // an interior part: end − start
-    [InlineData(1, "0", "2.023223", 3.466667 - 1.443444)]               // planned from 0: clamped to the file's start
+    [InlineData(1, null, "2.023223", 3.466667 - 1.443444)]              // planned from 0: read from the file's start, no seek
     public async Task Subset_OnTs_SeeksFromTheFormatStart_AndReportsTheRunLengthFromTheSeekPoint(
-        int part, string expectedSs, string? expectedTo, double expectedRunSeconds)
+        int part, string? expectedSs, string? expectedTo, double expectedRunSeconds)
     {
         using var ws = new Workspace();
         var info = Info(S(10.023223), S(1.443444), Video(avg: 30, start: S(1.466667)), Audio(S(1.443444)));
@@ -355,7 +355,15 @@ public sealed class LosslessBoundaryTests
             new SplitRequest(ws.Input, new[] { S(3.5), S(5.5) }, ws.OutDir, SelectedSegmentIndices: new[] { part }));
 
         var run = runner.Runs.Single();
-        ValueAfter(run.Tokens, "-ss").Should().Be(expectedSs);
+        if (expectedSs is null)
+        {
+            run.Tokens.Should().NotContain("-ss");
+        }
+        else
+        {
+            ValueAfter(run.Tokens, "-ss").Should().Be(expectedSs);
+        }
+
         if (expectedTo is null)
         {
             run.Tokens.Should().NotContain("-to");
@@ -513,6 +521,35 @@ public sealed class LosslessBoundaryTests
         {
             fps.Should().BeApproximately(expected.Value, 1e-5);
         }
+    }
+
+    // serves-spec: SPEC-004#I58 — T-245: has_b_frames maps to StreamInfo.VideoDelay; absent (as for audio) is null, and 0 stays 0.
+    [Trait("serves-spec", "SPEC-004")]
+    [Theory]
+    [InlineData(",\"has_b_frames\":2", 2)]
+    [InlineData(",\"has_b_frames\":0", 0)]
+    [InlineData("", null)]
+    public async Task Probe_HasBFrames_MapsToVideoDelay(string videoExtra, int? expected)
+    {
+        var info = await ProbeJsonAsync(Json("", videoExtra));
+
+        info.VideoStreams.Single().VideoDelay.Should().Be(expected);
+        info.AudioStreams.Single().VideoDelay.Should().BeNull();
+    }
+
+    // serves-spec: SPEC-004#I6 — T-245: a cover picture is marked on its stream; a video with no disposition block, or 0, is not one.
+    [Trait("serves-spec", "SPEC-004")]
+    [Theory]
+    [InlineData(",\"disposition\":{\"default\":0,\"attached_pic\":1}", true)]
+    [InlineData(",\"disposition\":{\"default\":1,\"attached_pic\":0}", false)]
+    [InlineData("", false)]
+    public async Task Probe_AttachedPic_MarksTheStreamAsACoverPicture(string videoExtra, bool expected)
+    {
+        var info = await ProbeJsonAsync(Json("", videoExtra));
+
+        info.VideoStreams.Single().IsCoverPicture.Should().Be(expected);
+        info.ExtraStreams.Should().Be(expected ? 1 : 0);
+        info.AudioStreams.Single().IsCoverPicture.Should().BeFalse();
     }
 
     // serves-spec: SPEC-004#I39 — each stream's start_time maps to StreamInfo.StartTime; absent or N/A is null.

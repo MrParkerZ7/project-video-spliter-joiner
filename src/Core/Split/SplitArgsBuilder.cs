@@ -113,8 +113,8 @@ public static class SplitArgsBuilder
     /// <para><b>The seek's time base (T-219).</b> <paramref name="start"/> and <paramref name="end"/> are source
     /// timestamps (keyframe times), but ffmpeg's input <c>-ss</c> is an offset from the format's
     /// <paramref name="sourceStartTime"/> (<see cref="Media.MediaInfo.StartTime"/>, about 1.4 s on an MPEG-TS). The
-    /// builder emits <c>-ss max(0, start − sourceStartTime)</c>; passing the raw keyframe time on such a source seeked
-    /// one GOP late. A start before the file's own start clamps to <c>-ss 0</c>, the file's start.</para>
+    /// builder emits <c>-ss (start − sourceStartTime)</c>; passing the raw keyframe time on such a source seeked
+    /// one GOP late. A start at or before the file's own start emits no <c>-ss</c>: the file is read from its start (T-245).</para>
     ///
     /// <para>IMPORTANT ffmpeg semantics: because <c>-ss</c> is placed BEFORE <c>-i</c> (an INPUT
     /// seek), the input timeline is reset to zero at the seek point, so <c>-to</c> is measured from
@@ -126,14 +126,16 @@ public static class SplitArgsBuilder
     /// coded after it (T-220).</para>
     /// </summary>
     /// <param name="seekAnchor">
-    /// <b>Matroska (T-234), MP4 and QuickTime (T-237).</b> A source timestamp inside the part's first GOP, after
-    /// <paramref name="start"/> and before the next keyframe (<see cref="MatroskaSeekAnchor"/> for Matroska; for MP4 and QuickTime the
-    /// engine's <c>SeekAim</c>, which asks the demuxer where a seek lands), that the input seek is aimed at instead of the
-    /// keyframe itself: measured with ffmpeg n7.1, an input <c>-ss</c> on a Matroska file whose video has B-frames lands on
-    /// the keyframe BEFORE the one it is aimed at, and needs a target about 0.131 s after the keyframe to land on it (none
-    /// with no B-frames). The cause inside ffmpeg is not pinned down; the file's cues hold the keyframe's exact pts. Every
-    /// other container passes null and seeks to the keyframe. <c>-to</c> is measured from the anchor, the same way it is
-    /// from the keyframe.
+    /// <b>MP4 and QuickTime (T-237).</b> A source timestamp inside the part's first GOP, after <paramref name="start"/> and before
+    /// the next keyframe (the engine's <c>SeekAim</c>, which asks the demuxer where a seek lands), that the input seek is aimed at
+    /// instead of the keyframe itself. Every other container passes null and seeks to the keyframe. <c>-to</c> is measured from
+    /// the anchor, the same way it is from the keyframe.
+    /// </param>
+    /// <param name="seekLead">
+    /// <b>Matroska (T-234, T-245).</b> How much later than the keyframe this source's seek has to aim (<see cref="SeekLead"/>), or zero. It is
+    /// added to <c>-ss</c>, and <c>-itsoffset</c> adds it to the input's timestamps, so they still count from the keyframe: <c>-to</c>,
+    /// the chapters and the progress are those of a seek to the keyframe itself. Moving <c>-ss</c> alone is not enough: a part shorter than
+    /// the lead would end before its own time zero, and ffmpeg refuses a <c>-to</c> of 0. Not used for a part read from the file's start.
     /// </param>
     public static FfmpegArgs PerSegment(
         string inputPath,
@@ -141,23 +143,36 @@ public static class SplitArgsBuilder
         TimeSpan? end,
         TimeSpan sourceStartTime,
         string outputPath,
-        TimeSpan? seekAnchor = null)
+        TimeSpan? seekAnchor = null,
+        TimeSpan seekLead = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(inputPath);
         ArgumentException.ThrowIfNullOrWhiteSpace(outputPath);
 
-        // The seek offset from the format's start, clamped to the file's start.
+        // The seek offset from the format's start; none at (or before) the file's start.
         var seekTarget = seekAnchor is { } anchor && anchor > start ? anchor : start;
         var seekOffset = seekTarget - sourceStartTime;
-        if (seekOffset < TimeSpan.Zero)
+        if (seekOffset <= TimeSpan.Zero)
         {
             seekOffset = TimeSpan.Zero;
+            seekLead = TimeSpan.Zero;
         }
 
         var args = FfmpegArgs.ForFfmpeg()
-            .Raw("-y")
-            .Raw("-ss", SplitPlanner.ToFfmpegSeconds(seekOffset))
-            .Input(inputPath);
+            .Raw("-y");
+        if (seekLead > TimeSpan.Zero)
+        {
+            args.Raw("-itsoffset", SplitPlanner.ToFfmpegSeconds(seekLead));
+        }
+
+        if (seekOffset > TimeSpan.Zero)
+        {
+            // Never "-ss 0" (T-245): on an FLV or AVI with a video delay ffmpeg turns it into a time before the file, cannot seek
+            // there, and goes on from where its stream probe stopped, one or two seconds in. Without it the file is read from its start.
+            args.Raw("-ss", SplitPlanner.ToFfmpegSeconds(seekOffset + seekLead));
+        }
+
+        args.Input(inputPath);
 
         if (end is { } e)
         {
@@ -179,55 +194,43 @@ public static class SplitArgsBuilder
             .Output(outputPath);
     }
 
-    /// <summary>How far before the next keyframe the Matroska seek anchor sits (<see cref="MatroskaSeekAnchor"/>); Matroska counts in milliseconds.</summary>
-    internal static readonly TimeSpan MatroskaSeekMargin = TimeSpan.FromMilliseconds(1);
+    /// <summary>
+    /// What ffmpeg takes off an input seek's target by itself: <c>3 * 1000000 / 23</c> microseconds (<c>ffmpeg_demux.c</c>), when the
+    /// container's demuxer does not say it seeks by presentation time and any stream has a video delay (ffprobe <c>has_b_frames</c> above
+    /// 0). Measured on n7.1.5 at 24, 25, 29.97 and 60 fps, with and without sound, H.264 and HEVC: the first aim that lands on a Matroska
+    /// keyframe is 0.1299 s after it (this, less the half millisecond Matroska's usual time unit rounds away), and none is needed without
+    /// a delay.
+    /// </summary>
+    internal static readonly TimeSpan FfmpegSeekOffset = TimeSpan.FromMicroseconds(130_434);
+
+    /// <summary>
+    /// The probe's times are rounded to a microsecond, so a keyframe of a file with a finer time unit can be a hair later than its time
+    /// here; a seek must not aim before it. More would be too much: half a millisecond already rounds up to the next one.
+    /// </summary>
+    internal static readonly TimeSpan SeekRounding = TimeSpan.FromMicroseconds(1);
+
+    /// <summary>
+    /// The <c>seekLead</c> of <see cref="PerSegment"/> for <paramref name="info"/> (T-245): for a Matroska source
+    /// <see cref="SeekRounding"/>, plus <see cref="FfmpegSeekOffset"/> when any video stream has a delay, the condition ffmpeg itself goes
+    /// by; zero for every other container. The seek then aims at the keyframe itself, so it lands on it however close the next one is, on a
+    /// last GOP of a single frame, and in a file whose cues are earlier than its keyframes (by less than a GOP). T-234 aimed just before
+    /// the next keyframe instead, which failed in all three.
+    /// </summary>
+    internal static TimeSpan SeekLead(MediaInfo info)
+    {
+        ArgumentNullException.ThrowIfNull(info);
+
+        if (!IsMatroskaContainer(info.Container))
+        {
+            return TimeSpan.Zero;
+        }
+
+        return info.VideoStreams.Any(v => v.VideoDelay > 0) ? FfmpegSeekOffset + SeekRounding : SeekRounding;
+    }
 
     /// <summary>True for ffprobe's <c>format_name</c> of a Matroska or WebM file (<c>matroska,webm</c>); null or blank is false.</summary>
     internal static bool IsMatroskaContainer(string? container) =>
         !string.IsNullOrWhiteSpace(container) && container.Contains("matroska", StringComparison.OrdinalIgnoreCase);
-
-    /// <summary>
-    /// The <c>seekAnchor</c> of <see cref="PerSegment"/> for a Matroska source (T-234): a point inside the GOP that starts
-    /// at <paramref name="start"/>, <see cref="MatroskaSeekMargin"/> before the next keyframe (before
-    /// <paramref name="fileEnd"/> when <paramref name="start"/> is the last keyframe). With B-frames an input seek lands
-    /// on <paramref name="start"/> for a target from about 0.131 s after it to about 0.131 s after the next keyframe, and
-    /// with none for a target from <paramref name="start"/> to the next keyframe; a target just under the next keyframe is
-    /// in both windows when the keyframes are at least about 0.131 s apart. <b>Known limits:</b> on a B-frame stream a
-    /// keyframe gap under about 0.131 s, and a last GOP of one to three frames, still land one GOP early; a file whose
-    /// cues are earlier than its keyframes' pts could land on the next keyframe (T-245). Null when no anchor is needed or
-    /// possible: <paramref name="start"/> is at or before the first keyframe (the seek clamps to the first cue, which is
-    /// the part's start), or the next keyframe is within the margin. <paramref name="keyframes"/> are source timestamps,
-    /// ascending.
-    /// </summary>
-    internal static TimeSpan? MatroskaSeekAnchor(TimeSpan start, IReadOnlyList<TimeSpan> keyframes, TimeSpan fileEnd)
-    {
-        ArgumentNullException.ThrowIfNull(keyframes);
-
-        if (keyframes.Count == 0 || start <= keyframes[0])
-        {
-            return null;
-        }
-
-        // The first keyframe after the start.
-        var lo = 0;
-        var hi = keyframes.Count;
-        while (lo < hi)
-        {
-            var mid = lo + ((hi - lo) / 2);
-            if (keyframes[mid] > start)
-            {
-                hi = mid;
-            }
-            else
-            {
-                lo = mid + 1;
-            }
-        }
-
-        var limit = lo < keyframes.Count ? keyframes[lo] : fileEnd;
-        var anchor = limit - MatroskaSeekMargin;
-        return anchor > start ? anchor : null;
-    }
 
     /// <summary>True for ffprobe's <c>format_name</c> of an MP4 or QuickTime file (<c>mov,mp4,m4a,3gp,3g2,mj2</c>); null or blank is false.</summary>
     internal static bool IsMovContainer(string? container) =>

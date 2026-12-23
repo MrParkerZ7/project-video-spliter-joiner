@@ -79,12 +79,71 @@ public sealed class LosslessBoundaryFixtures : IDisposable
             case "mkvlate":
                 return await RemuxAsync(await GetAsync("bframes"), "late.mkv", "-output_ts_offset", "1.5");
 
-            // The same without B-frames: a seek aimed AT the next keyframe lands on it (with B-frames ffmpeg's seek lands about
-            // 0.13 s earlier than its target, so the same target still lands before it). The control that pins the margin
-            // before the next keyframe.
+            // The same without B-frames: no video delay, so ffmpeg takes nothing off the seek target (T-245). The control for the
+            // seek lead, which would overshoot here.
             case "mkvbf0":
                 return await SmartCutJointIntegrityTests.MakeFixtureAsync(
                     Dir, "nativebf0.mkv", 10, 30, "-c:v", "libx264", "-bf", "0", "-g", "30", "-keyint_min", "30", "-sc_threshold", "0");
+
+            // T-245: keyframes closer together than ffmpeg's 0.1304 s seek offset. A 1 s GOP with one extra keyframe at 3.1 s (a
+            // scene cut), and a file with a keyframe every 3 frames. MPEG-2 without B-frames is the control for "video delay,
+            // not B-frames": ffprobe says has_b_frames 1 for it all the same, and ffmpeg offsets its seek.
+            case "mkvshortgap":
+                return await ForcedKeyframesMkvAsync("shortgap.mkv", 6 * 30, "0,1,2,3,3.1,4,5", "-c:v", "libx264");
+            case "mkvgop3":
+                return await ForcedKeyframesMkvAsync("gop3.mkv", 4 * 30, "expr:gte(n,n_forced*3)", "-c:v", "libx264");
+            case "mkvgop3mpeg2":
+                return await ForcedKeyframesMkvAsync("gop3mpeg2.mkv", 4 * 30, "expr:gte(n,n_forced*3)", "-c:v", "mpeg2video", "-bf", "0");
+            case "mkvgop3bf0":
+                return await ForcedKeyframesMkvAsync("gop3bf0.mkv", 4 * 30, "expr:gte(n,n_forced*3)", "-c:v", "libx264", "-bf", "0");
+
+            // T-245: a last GOP of one, two and three frames (the file ends right after the keyframe at 4 s).
+            case "mkvlast1":
+            case "mkvlast2":
+            case "mkvlast3":
+                return await ForcedKeyframesMkvAsync(shape + ".mkv", (4 * 30) + (shape[^1] - '0'), "expr:gte(t,n_forced)", "-c:v", "libx264");
+
+            // T-245: a Matroska file whose cues are earlier than its keyframes (seen in no real muxer; patched), by 50 and 200 ms with
+            // B-frames and by 50 ms without.
+            case "mkvearly50":
+                return await ShiftedCuesAsync("mkvnative", "early50.mkv", -50);
+            case "mkvearly200":
+                return await ShiftedCuesAsync("mkvnative", "early200.mkv", -200);
+            case "mkvearly50bf0":
+                return await ShiftedCuesAsync("mkvbf0", "early50bf0.mkv", -50);
+
+            // T-245: 6 s with a 2 s GOP and two chapters, the second from 3.5 s.
+            case "mkvchapters":
+                return await WithChaptersAsync("chapters.mkv");
+            case "mkvchaptersbf0":
+                return await WithChaptersAsync("chaptersbf0.mkv", "-bf", "0");
+
+            // T-245 (review): cues one millisecond later than their keyframes.
+            case "mkvlate1":
+                return await ShiftedCuesAsync("mkvnative", "late1.mkv", +1);
+
+            // T-245 (review): 25 fps with one extra keyframe at 2.001 s, a millisecond (Matroska's usual time unit) after the one at 2 s.
+            case "mkvtwins":
+                return await TwinKeyframesMkvAsync("twins.mkv");
+
+            // T-245 (review): the same without B-frames, and with a cover picture, whose size ffmpeg counts as video.
+            case "mkvlate1bf0":
+                return await ShiftedCuesAsync("mkvbf0", "late1bf0.mkv", +1);
+            case "mkvlate1bf0cover":
+                return await ShiftedCuesAsync("mkvbf0cover", "late1bf0cover.mkv", +1);
+            case "mkvbf0cover":
+                return await WithCoverAsync(await GetAsync("mkvbf0"), "bf0cover.mkv");
+
+            // T-245 (review): FLV and AVI with a video delay, 1 s GOP. ffmpeg takes its 0.1304 s off their seeks too.
+            case "flv":
+                return await SmartCutJointIntegrityTests.MakeFixtureAsync(
+                    Dir, "bframes.flv", 8, 30, "-c:v", "libx264", "-g", "30", "-keyint_min", "30", "-sc_threshold", "0", "-ar", "44100");
+            case "avimpeg4":
+                return await SmartCutJointIntegrityTests.MakeFixtureAsync(
+                    Dir, "xvid.avi", 8, 30, "-c:v", "mpeg4", "-bf", "2", "-g", "30", "-b:v", "1M");
+            case "avih264":
+                return await SmartCutJointIntegrityTests.MakeFixtureAsync(
+                    Dir, "h264.avi", 8, 30, "-c:v", "libx264", "-bf", "2", "-g", "30", "-keyint_min", "30", "-sc_threshold", "0");
 
             // HEVC with B-frames (libx265 defaults), closed 2 s GOP.
             case "hevc":
@@ -330,6 +389,79 @@ public sealed class LosslessBoundaryFixtures : IDisposable
         var run = await Runner().RunAsync(FfmpegArgs.ForFfmpeg()
             .Raw("-y", "-loglevel", "error").Input(source).Raw("-map", "0", "-c", "copy").Raw(outputOptions).Output(path));
         run.ExitCode.Should().Be(0, run.StdErrText);
+        return path;
+    }
+
+    /// <summary>
+    /// T-245: a testsrc 320x240 clip of exactly <paramref name="frames"/> frames at 30 fps with a 440 Hz AAC sine, encoded straight to
+    /// Matroska with its keyframes where <paramref name="forced"/> (<c>-force_key_frames</c>) puts them.
+    /// </summary>
+    private async Task<string> ForcedKeyframesMkvAsync(string name, int frames, string forced, params string[] videoArgs)
+    {
+        var path = Path.Combine(Dir, name);
+        var length = (frames / 30.0).ToString("0.######", CultureInfo.InvariantCulture);
+        var run = await Runner().RunAsync(FfmpegArgs.ForFfmpeg()
+            .Raw("-y", "-loglevel", "error")
+            .Raw("-f", "lavfi", "-i", "testsrc=size=320x240:rate=30")
+            .Raw("-f", "lavfi", "-i", "sine=frequency=440:duration=" + length)
+            .Raw(videoArgs)
+            .Raw("-frames:v", frames.ToString(CultureInfo.InvariantCulture), "-force_key_frames", forced, "-sc_threshold", "0")
+            .Raw("-pix_fmt", "yuv420p", "-c:a", "aac")
+            .Output(path));
+        run.ExitCode.Should().Be(0, run.StdErrText);
+        return path;
+    }
+
+    /// <summary>T-245: 6 s of testsrc, x264 with a 2 s GOP, and chapters from 0 and 3.5 s, encoded straight to Matroska.</summary>
+    private async Task<string> WithChaptersAsync(string name, params string[] videoArgs)
+    {
+        var meta = Path.Combine(Dir, name + ".txt");
+        await File.WriteAllTextAsync(meta,
+            ";FFMETADATA1\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=3500\ntitle=one\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=3500\nEND=6000\ntitle=two\n");
+        var path = Path.Combine(Dir, name);
+        var run = await Runner().RunAsync(FfmpegArgs.ForFfmpeg()
+            .Raw("-y", "-loglevel", "error")
+            .Raw("-f", "lavfi", "-i", "testsrc=size=320x240:rate=30:duration=6")
+            .Input(meta)
+            .Raw("-map", "0:v", "-map_chapters", "1", "-c:v", "libx264")
+            .Raw(videoArgs)
+            .Raw("-g", "60", "-keyint_min", "60", "-sc_threshold", "0", "-pix_fmt", "yuv420p")
+            .Output(path));
+        run.ExitCode.Should().Be(0, run.StdErrText);
+        return path;
+    }
+
+    /// <summary>T-245: 4 s at 25 fps, x264, a keyframe a second and one more, on a frame of its own, at 2.001 s.</summary>
+    private async Task<string> TwinKeyframesMkvAsync(string name)
+    {
+        var path = Path.Combine(Dir, name);
+        var run = await Runner().RunAsync(FfmpegArgs.ForFfmpeg()
+            .Raw("-y", "-loglevel", "error")
+            .Raw("-f", "lavfi", "-i", "testsrc=size=320x240:rate=1000:duration=4,select='not(mod(n,40))+eq(n,2001)'")
+            .Raw("-fps_mode", "passthrough", "-enc_time_base", "1/1000", "-c:v", "libx264")
+            .Raw("-force_key_frames", "0,1,2,2.001,3", "-g", "1000", "-sc_threshold", "0", "-pix_fmt", "yuv420p")
+            .Output(path));
+        run.ExitCode.Should().Be(0, run.StdErrText);
+        return path;
+    }
+
+    /// <summary>T-245: <paramref name="source"/> copied with a JPEG cover attached, as a tagging tool leaves it.</summary>
+    private async Task<string> WithCoverAsync(string source, string name)
+    {
+        var cover = Path.Combine(Dir, name + ".cover.jpg");
+        var made = await Runner().RunAsync(FfmpegArgs.ForFfmpeg()
+            .Raw("-y", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc=size=320x240:rate=1:duration=1", "-frames:v", "1").Output(cover));
+        made.ExitCode.Should().Be(0, made.StdErrText);
+        return await RemuxAsync(source, name, "-attach", cover, "-metadata:s:t", "mimetype=image/jpeg", "-metadata:s:t", "filename=cover.jpg");
+    }
+
+    /// <summary>T-245: a copy of <paramref name="shape"/> with every cue time after the first moved by <paramref name="ms"/>.</summary>
+    private async Task<string> ShiftedCuesAsync(string shape, string name, int ms)
+    {
+        var bytes = await File.ReadAllBytesAsync(await GetAsync(shape));
+        MatroskaCues.Shift(bytes, ms).Should().BeGreaterThan(5, "precondition: the file has a cue per keyframe");
+        var path = Path.Combine(Dir, name);
+        await File.WriteAllBytesAsync(path, bytes);
         return path;
     }
 
@@ -750,7 +882,7 @@ public sealed class LosslessBoundaryIntegrationTests : IClassFixture<LosslessBou
 
     // serves-spec: SPEC-001#I74 - T-234: a Matroska file whose timestamps start after 0 (video 1.5 s, format start 1.477 s, keyframes at
     // 1.5 + k s): the first, an interior and the final part of a selection start on their keyframe, and the final part holds every frame
-    // to the end. The seek is converted by the positive format start (I16) and the anchor aims inside the GOP.
+    // to the end. The seek is converted by the positive format start (I16) before the lead is added.
     [Trait("serves-spec", "SPEC-001")]
     [SkippableTheory]
     [InlineData(1)]
@@ -773,8 +905,8 @@ public sealed class LosslessBoundaryIntegrationTests : IClassFixture<LosslessBou
         }
     }
 
-    // serves-spec: SPEC-001#I74 - T-234 (boundary): a final part that starts on the LAST keyframe has no next keyframe to
-    // aim before, so it aims before the end of the file: it holds the last GOP, 30 frames, and not the one before it.
+    // serves-spec: SPEC-001#I74 - T-234 (boundary): a final part that starts on the LAST keyframe holds the last GOP, 30 frames,
+    // and not the one before it.
     [Trait("serves-spec", "SPEC-001")]
     [SkippableTheory]
     [InlineData("mkv")]
@@ -789,6 +921,139 @@ public sealed class LosslessBoundaryIntegrationTests : IClassFixture<LosslessBou
         check.PlannedFrames.Should().Be(30, "precondition: the cut at 8.8 s snaps to the last keyframe, 1 s before the end");
         check.StartsRight.Should().BeTrue(check.Describe());
         check.CountRight.Should().BeTrue(check.Describe());
+    }
+
+    // serves-spec: SPEC-001#I74 - T-245 repro: a part between two keyframes 0.1 s apart. Shipped code aimed 1 ms before the next
+    // keyframe, ffmpeg took 0.1304 s off that, and the part started one GOP early (35 frames for 3 at the scene cut). The part's
+    // end keeps stream copy's overrun (T-220): the same two frames the MP4 remux of the file keeps.
+    [Trait("serves-spec", "SPEC-001")]
+    [SkippableTheory]
+    [InlineData("mkvshortgap", 2, 3.0, 3.1)]
+    [InlineData("mkvgop3", 2, 1.0, 1.1)]
+    [InlineData("mkvgop3", 2, 1.0, 1.3)]
+    [InlineData("mkvgop3mpeg2", 2, 1.0, 1.1)]
+    [InlineData("mkvgop3bf0", 2, 1.0, 1.1)]
+    public async Task SubsetPart_OnMatroska_BetweenKeyframesCloserThanTheSeekOffset_StartsOnItsKeyframe(string shape, int part, double cut1, double cut2)
+    {
+        RequireBinaries();
+
+        var (check, _) = await SubsetAsync(shape, part, cut1, cut2);
+
+        check.PlannedFrames.Should().Be((int)Math.Round((cut2 - cut1) * 30), "precondition: both cuts are on keyframes");
+        check.StartsRight.Should().BeTrue(check.Describe());
+        (check.Frames - check.PlannedFrames).Should().BeInRange(0, 2, "an end overrun of stream copy (T-220) at most: " + check.Describe());
+    }
+
+    // serves-spec: SPEC-001#I74 - T-245: the part after two close keyframes runs to the end of the file and is exact.
+    [Trait("serves-spec", "SPEC-001")]
+    [SkippableTheory]
+    [InlineData("mkvshortgap", 3.0, 3.1)]
+    [InlineData("mkvgop3", 1.0, 1.1)]
+    [InlineData("mkvgop3mpeg2", 1.0, 1.1)]
+    [InlineData("mkvgop3bf0", 1.0, 1.1)]
+    public async Task SubsetFinalPart_OnMatroska_AfterCloseKeyframes_HoldsEveryFrame(string shape, double cut1, double cut2)
+    {
+        RequireBinaries();
+
+        var (check, _) = await SubsetAsync(shape, 3, cut1, cut2);
+
+        check.StartsRight.Should().BeTrue(check.Describe());
+        check.CountRight.Should().BeTrue(check.Describe());
+    }
+
+    // serves-spec: SPEC-001#I74 - T-245 repro: a last GOP of one to three frames. Shipped code aimed 1 ms before the end of the file,
+    // less than ffmpeg's 0.1304 s after the keyframe, and wrote the whole GOP before it too (31, 32 and 33 frames).
+    [Trait("serves-spec", "SPEC-001")]
+    [SkippableTheory]
+    [InlineData("mkvlast1", 1)]
+    [InlineData("mkvlast2", 2)]
+    [InlineData("mkvlast3", 3)]
+    public async Task SubsetFinalPart_OnMatroska_WithALastGopOfAFewFrames_HoldsOnlyThoseFrames(string shape, int frames)
+    {
+        RequireBinaries();
+
+        var (check, _) = await SubsetAsync(shape, 2, 4.0);
+
+        check.PlannedFrames.Should().Be(frames, "precondition: the file ends that many frames after its last keyframe");
+        check.StartsRight.Should().BeTrue(check.Describe());
+        check.CountRight.Should().BeTrue(check.Describe());
+    }
+
+    // serves-spec: SPEC-001#I74 - T-245 repro: cues earlier than their keyframes. Shipped code landed on the NEXT keyframe (a part of
+    // one GOP came out empty and was reported as written), since its aim sat right before it. Cues a millisecond late did the same.
+    [Trait("serves-spec", "SPEC-001")]
+    [SkippableTheory]
+    [InlineData("mkvearly50", 2)]
+    [InlineData("mkvearly50", 3)]
+    [InlineData("mkvearly200", 2)]
+    [InlineData("mkvearly200", 3)]
+    [InlineData("mkvearly50bf0", 2)]
+    [InlineData("mkvearly50bf0", 3)]
+    [InlineData("mkvlate1", 2)]
+    [InlineData("mkvlate1", 3)]
+    public async Task SubsetPart_OnMatroska_WithCuesOffTheKeyframes_StartsOnItsKeyframe(string shape, int part)
+    {
+        RequireBinaries();
+
+        var (check, _) = await SubsetAsync(shape, part, 3.0, 4.0);
+
+        check.StartsRight.Should().BeTrue(check.Describe());
+        (check.Frames - check.PlannedFrames).Should().BeInRange(0, part == 3 ? 0 : 2, check.Describe());
+    }
+
+    // serves-spec: SPEC-001#I74 (boundary) - T-245 (review): keyframes a millisecond apart, the least Matroska's usual time unit can say.
+    // The lead must not pass the keyframe by half of that: 131 ms did, and the part lost its first picture.
+    [Trait("serves-spec", "SPEC-001")]
+    [SkippableFact]
+    public async Task SubsetFinalPart_OnMatroska_FromTheFirstOfTwoKeyframesAMillisecondApart_KeepsBoth()
+    {
+        RequireBinaries();
+        var src = await _fx.GetAsync("mkvtwins");
+        (await Probe().GetKeyframesAsync(src)).Select(k => k.TotalSeconds).Should().Equal(new[] { 0, 1, 2, 2.001, 3 }, "precondition");
+
+        var (check, _) = await SubsetAsync("mkvtwins", 2, 2.0);
+
+        check.StartsRight.Should().BeTrue(check.Describe());
+        check.CountRight.Should().BeTrue(check.Describe());
+    }
+
+    // serves-spec: SPEC-001#I16 - T-245 (review) repro: the first part of an FLV or AVI with a video delay. Its -ss 0 became a target before
+    // the file, ffmpeg said "could not seek" and went on from where its stream probe had stopped, so the part lost its start and was
+    // reported as written.
+    [Trait("serves-spec", "SPEC-001")]
+    [SkippableTheory]
+    [InlineData("flv", 1.0)]
+    [InlineData("flv", 6.0)]
+    [InlineData("avimpeg4", 1.0)]
+    [InlineData("avimpeg4", 6.0)]
+    [InlineData("avih264", 1.0)]
+    [InlineData("avih264", 6.0)]
+    public async Task SubsetFirstPart_OnFlvAndAvi_StartsWithTheFilesFirstPicture(string shape, double cut)
+    {
+        RequireBinaries();
+
+        var (check, _) = await SubsetAsync(shape, 1, cut);
+
+        check.PlannedFrames.Should().BeGreaterThan((int)(cut * 30) - 5, "precondition: the cut snaps to its own second");
+        check.StartsRight.Should().BeTrue(check.Describe());
+        (check.Frames - check.PlannedFrames).Should().BeInRange(0, 3, "an end overrun of stream copy (T-220) at most: " + check.Describe());
+    }
+
+    // serves-spec: SPEC-001#I74 - T-245: the chapters of a selected part keep their place. Shipped code counted the part from its aim,
+    // up to a GOP after its keyframe, so ffmpeg moved the chapters that much early (here the one at 3.5 s was dropped from a part of
+    // a 2 s GOP file that starts at 2 s).
+    [Trait("serves-spec", "SPEC-001")]
+    [SkippableTheory]
+    [InlineData("mkvchapters")]
+    [InlineData("mkvchaptersbf0")]
+    public async Task SubsetFinalPart_OnMatroska_KeepsItsChaptersWhereTheyWere(string shape)
+    {
+        RequireBinaries();
+
+        var (check, path) = await SubsetAsync(shape, 2, 2.0);
+
+        check.StartsRight.Should().BeTrue(check.Describe());
+        (await LosslessBoundary.ChapterStartsAsync(path)).Should().Equal(new[] { 0.0, 1.5 }, "the chapter at 3.5 s is 1.5 s into a part that starts at 2 s");
     }
 
     // ---- The probe fields the engine converts by (SPEC-004 I37-I39), on the real files -------------------------
@@ -825,6 +1090,69 @@ public sealed class LosslessBoundaryIntegrationTests : IClassFixture<LosslessBou
         info.AudioStreams[0].FrameRate.Should().BeNull("ffprobe prints 0/0 for an audio stream");
         _output.WriteLine(string.Create(CultureInfo.InvariantCulture,
             $"{shape}: format start {info.StartTime.TotalSeconds:0.######} s, video start {video.StartTime.Value.TotalSeconds:0.######} s, {video.FrameRate:0.######} fps"));
+    }
+
+    // serves-spec: SPEC-004#I58 — T-245: the video delay on real files: 2 for x264 with B-frames, 0 without, and 1 for MPEG-2 without any.
+    [Trait("serves-spec", "SPEC-004")]
+    [SkippableTheory]
+    [InlineData("mkv", 2)]
+    [InlineData("bframes", 2)]
+    [InlineData("mkvbf0", 0)]
+    [InlineData("mkvgop3mpeg2", 1)]
+    public async Task Probe_MapsTheVideoDelay(string shape, int expected)
+    {
+        RequireBinaries();
+
+        var info = (await Probe().ProbeAsync(await _fx.GetAsync(shape))).Should().BeOfType<ProbeResult.ProbeSucceeded>().Which.Info;
+
+        info.VideoStreams[0].VideoDelay.Should().Be(expected);
+        info.AudioStreams[0].VideoDelay.Should().BeNull();
+    }
+
+    /// <summary>The real probe, saying every video stream has a delay (T-245: a lead ffmpeg does not take off).</summary>
+    private sealed class ClaimsADelayProbe : IMediaProbe
+    {
+        private readonly MediaProbe _real;
+
+        public ClaimsADelayProbe(MediaProbe real) => _real = real;
+
+        public async Task<ProbeResult> ProbeAsync(string path, CancellationToken ct = default) =>
+            await _real.ProbeAsync(path, ct) is ProbeResult.ProbeSucceeded ok
+                ? ProbeResult.Success(ok.Info with { VideoStreams = ok.Info.VideoStreams.Select(v => v with { VideoDelay = 2 }).ToList() })
+                : ProbeResult.Failure("the fixture must probe");
+
+        public Task<IReadOnlyList<TimeSpan>> GetKeyframesAsync(string path, CancellationToken ct = default) => _real.GetKeyframesAsync(path, ct);
+
+        public KeyframeSnap SnapToNearestKeyframe(IReadOnlyList<TimeSpan> keyframes, TimeSpan requested) => _real.SnapToNearestKeyframe(keyframes, requested);
+
+        public TimeSpan AverageGop(IReadOnlyList<TimeSpan> keyframes) => _real.AverageGop(keyframes);
+    }
+
+    // serves-spec: SPEC-001#I77 - T-245: real ffmpeg's own words for a part with no picture, and the second cut that follows them. The
+    // probe claims a delay the file does not have, so the lead overshoots: the first cut of a 0.1 s part, and of a last part whose cue is 1 ms
+    // late, holds nothing.
+    // With a cover picture ffmpeg's "video:" size is the cover's, so the picture count alone has to say it (review).
+    [Trait("serves-spec", "SPEC-001")]
+    [SkippableTheory]
+    [InlineData("mkvgop3bf0", 1.0, 1.1)]
+    [InlineData("mkvlate1bf0", 9.0, null)]
+    [InlineData("mkvlate1bf0cover", 9.0, null)]
+    public async Task SubsetPart_OnMatroska_WhoseFirstCutHoldsNoPicture_IsCutAgain_AndIsRight(string shape, double cut1, double? cut2)
+    {
+        RequireBinaries();
+        var src = await _fx.GetAsync(shape);
+        var probe = Probe();
+        var cuts = cut2 is { } c ? new[] { S(cut1), S(c) } : new[] { S(cut1) };
+        var plan = await PlanAsync(probe, src, cuts);
+        var engine = new SplitEngine(new FfmpegRunner(Locator()), new ClaimsADelayProbe(probe), new ErrorLogWriter(Path.Combine(_dir, "logs")));
+
+        var result = await engine.SplitAsync(new SplitRequest(src, cuts, Path.Combine(_dir, "again"), SelectedSegmentIndices: new[] { 2 }));
+
+        result.Warnings.Should().ContainSingle(w => w.Contains("the first cut of it held no picture", StringComparison.Ordinal), "precondition: the guard ran");
+        var sourceFrames = await LosslessBoundary.FramesAsync(src, _dir);
+        var check = (await CheckPartsAsync(src, sourceFrames, new[] { (2, plan[1].Start, plan[1].End, result.Segments.Single().Path) }))[0];
+        check.StartsRight.Should().BeTrue(check.Describe());
+        check.CountRight.Should().BeTrue(check.Describe());
     }
 
     // ---- Bulk Cut: a lossless row on a TS ----------------------------------------------------------------------

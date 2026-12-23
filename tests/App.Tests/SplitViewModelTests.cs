@@ -434,6 +434,28 @@ public sealed class SplitViewModelTests
             .And.Contain(logPath);
     }
 
+    // T-245 - a part with no picture: ffmpeg called it no error, so the exception has a log but no error text. The sentence is the headline and
+    // the hint points at the log, not at details that only repeat it.
+    [Trait("serves-spec", "SPEC-001")]
+    [Fact]
+    public async Task RunSplit_AFailureFfmpegDidNotCallOne_KeepsItsSentence_AndPointsAtTheLog()
+    {
+        var (vm, probe, engine) = Build();
+        probe.KeyframesToReturn = new[] { TimeSpan.Zero, TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(10) };
+        await vm.LoadAsync(FakePath);
+        vm.OutputDir = @"C:\out";
+        vm.AddMarker(TimeSpan.FromSeconds(5));
+        const string sentence = "Part 2 came out with no picture, so nothing was saved: ffmpeg could not find where it starts.";
+        engine.Handler = _ => throw new SplitException(sentence, @"C:\logs\split-1.log", fullStdErr: null);
+
+        await vm.RunSplitAsync();
+
+        var err = vm.Operation.Error!;
+        err.Message.Should().Be(sentence);
+        err.LogFilePath.Should().Be(@"C:\logs\split-1.log");
+        err.Hint.Should().Be("The log file has the full output from ffmpeg.");
+    }
+
     // ---- Selectable segments (T-049) --------------------------------------------------------
 
     /// <summary>Build a VM loaded with a 15m clip and a 1s-GOP keyframe grid (0,1,…,900s).</summary>

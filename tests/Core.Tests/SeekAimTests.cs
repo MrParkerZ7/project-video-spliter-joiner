@@ -398,7 +398,7 @@ public sealed class SeekAimTests : IDisposable
         result.Warnings.Should().ContainSingle().Which.Should().Contain("Part 2").And.Contain("3 s");
     }
 
-    // serves-spec: SPEC-001#I75 (boundary) - the part planned from 0 seeks to the file's start and asks nothing.
+    // serves-spec: SPEC-001#I75 (boundary) - the part planned from 0 is read from the file's start (no seek, I16) and asks nothing.
     [Trait("serves-spec", "SPEC-001")]
     [Fact]
     public async Task Subset_OnMp4_TheFirstPart_AsksNothing()
@@ -407,7 +407,7 @@ public sealed class SeekAimTests : IDisposable
 
         var (runner, _) = await SubsetAsync(probe, ".mp4", new[] { 1 }, 3, 6);
 
-        ValueAfter(runner.Runs.Single().Tokens, "-ss").Should().Be("0");
+        runner.Runs.Single().Tokens.Should().NotContain("-ss");
         probe.Asked.Should().BeEmpty();
     }
 
@@ -446,15 +446,18 @@ public sealed class SeekAimTests : IDisposable
         ValueAfter(runner2.Runs.Single().Tokens, "-ss").Should().Be("3");
     }
 
-    // serves-spec: SPEC-001#I75 / I74 - Matroska keeps T-234's anchor and is never asked; MPEG-TS and AVI keep the keyframe and are never asked.
+    // serves-spec: SPEC-001#I75 / I74 - Matroska goes by its video delay (T-245) and is never asked; MPEG-TS and AVI keep the keyframe and are never asked.
     [Trait("serves-spec", "SPEC-001")]
     [Theory]
-    [InlineData("matroska,webm", ".mkv", "3.999")]
-    [InlineData("mpegts", ".ts", "3")]
-    [InlineData("avi", ".avi", "3")]
-    public async Task Subset_OnOtherContainers_IsNeverAskedWhereASeekLands(string container, string extension, string expectedSs)
+    [InlineData("matroska,webm", ".mkv", 2, "3.130435")]
+    [InlineData("matroska,webm", ".mkv", 0, "3.000001")]
+    [InlineData("mpegts", ".ts", 2, "3")]
+    [InlineData("avi", ".avi", 2, "3")]
+    public async Task Subset_OnOtherContainers_IsNeverAskedWhereASeekLands(string container, string extension, int delay, string expectedSs)
     {
-        var probe = new LandingInfoProbe(Info(container), Keyframes, _ => S(0));
+        var info = Info(container);
+        info = info with { VideoStreams = info.VideoStreams.Select(v => v with { VideoDelay = delay }).ToList() };
+        var probe = new LandingInfoProbe(info, Keyframes, _ => S(0));
 
         var (runner, _) = await SubsetAsync(probe, extension, new[] { 2 }, 3, 6);
 

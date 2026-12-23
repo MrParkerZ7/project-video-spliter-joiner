@@ -94,6 +94,16 @@ internal static class LosslessBoundary
             doc.RootElement.GetProperty("format").GetProperty("start_time").GetString()!, CultureInfo.InvariantCulture);
     }
 
+    /// <summary>The start of each chapter of <paramref name="mediaPath"/> in seconds, read with ffprobe directly (T-245).</summary>
+    public static async Task<IReadOnlyList<double>> ChapterStartsAsync(string mediaPath)
+    {
+        var json = await new FfprobeRunner(Locator()).RunJsonAsync(
+            FfmpegArgs.ForFfprobe().Raw("-v", "error", "-show_chapters", "-print_format", "json").Input(mediaPath));
+        using var doc = JsonDocument.Parse(json);
+        return doc.RootElement.GetProperty("chapters").EnumerateArray()
+            .Select(c => double.Parse(c.GetProperty("start_time").GetString()!, CultureInfo.InvariantCulture)).ToList();
+    }
+
     /// <summary>Half the typical frame interval of <paramref name="frames"/>: the tolerance for "the frame at a time".</summary>
     public static double HalfFrame(IReadOnlyList<Frame> frames)
     {

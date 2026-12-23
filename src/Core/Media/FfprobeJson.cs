@@ -48,6 +48,10 @@ internal sealed class FfprobeStream
     [JsonPropertyName("pix_fmt")]
     public string? PixFmt { get; set; }
 
+    // T-245: libavformat's video_delay, the number ffmpeg's own input seek decides by.
+    [JsonPropertyName("has_b_frames")]
+    public int? HasBFrames { get; set; }
+
     // ffprobe emits sample_rate / channels as strings inside JSON.
     [JsonPropertyName("sample_rate")]
     public string? SampleRate { get; set; }

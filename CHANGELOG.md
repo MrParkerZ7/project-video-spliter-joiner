@@ -28,6 +28,12 @@ goal; `0.1.0` is the first end-to-end, shippable cut.
   left its sound objects to be cleaned up later, sometimes in an order that crashed the whole app. The
   preview now plays its sound through another part of Windows (WinMM), which is closed with the video. Sound may come up to
   about 0.05 s later than before; the picture and your cuts are unchanged.
+- **One part of an MKV, or a Bulk Cut of one, no longer starts with footage from before the cut.** It happened where two
+  keyframes are very close together (a quick scene change), or when the last part is only a few frames long: the part began up
+  to a whole keyframe group early and was still reported as done. Chapters inside such a part now stay in their place too.
+- **The first part of an FLV or AVI no longer loses its first second or two.** Exporting only that part, or a Bulk Cut that
+  removes only the outro, skipped the start of many of these videos and was reported as done.
+- **A part that comes out with no picture is reported as a failure.** It used to be saved, about 1 kB of nothing, and shown as done.
 
 ## [1.3.0] - 2026-12-23
 

@@ -617,7 +617,9 @@ public sealed class OperationViewModel : ObservableObject
                     ErrorCategory.Unknown,
                     HeadlineOf(sx.Message),
                     sx.FullStdErr ?? sx.Message,
-                    "See the details for the raw output from ffmpeg.",
+                    sx.FullStdErr is null && sx.LogFilePath is not null
+                        ? "The log file has the full output from ffmpeg." // T-245: a failure ffmpeg did not call one
+                        : "See the details for the raw output from ffmpeg.",
                     LogFilePath: sx.LogFilePath,
                     FullText: sx.FullStdErr);
 

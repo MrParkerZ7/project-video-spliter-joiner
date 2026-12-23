@@ -200,7 +200,7 @@ public sealed class MediaProbe : IMediaProbe, IVideoFrameProbe, ISeekLandingProb
             if (info.IsVideo)
             {
                 video.Add(info);
-                if (s.Disposition is { AttachedPic: 1 })
+                if (info.IsCoverPicture)
                 {
                     extraStreams++; // a cover picture is a video stream that is not the picture
                 }
@@ -1279,7 +1279,9 @@ public sealed class MediaProbe : IMediaProbe, IVideoFrameProbe, ISeekLandingProb
             TimeBase: s.TimeBase,
             AvgFrameRate: ParseFrameRate(s.AvgFrameRate),
             RFrameRate: ParseFrameRate(s.RFrameRate),
-            StartTime: startTime);
+            StartTime: startTime,
+            VideoDelay: s.HasBFrames,
+            IsCoverPicture: s.Disposition is { AttachedPic: 1 });
     }
 
     /// <summary>
