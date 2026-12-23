@@ -27,7 +27,7 @@ public interface IHeadKeyframeProbe
     /// <summary>
     /// Every keyframe of the picture in presentation order, from the one whole-file scan of
     /// <see cref="IMediaProbe.GetKeyframesAsync"/> (joined or already done, never a second one). Null when it cannot be
-    /// said: no file, ffprobe failed, or the scan did not read the packets; never an error.
+    /// said: no file, ffprobe failed, or the scan did not read the packets; never an error but the caller's own cancellation.
     /// </summary>
     Task<IReadOnlyList<KeyframeSeekPoint>?> GetKeyframeSeekPointsAsync(string path, CancellationToken ct = default);
 }

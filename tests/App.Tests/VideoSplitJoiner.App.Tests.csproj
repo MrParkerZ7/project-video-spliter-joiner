@@ -27,6 +27,11 @@
   </ItemGroup>
 
   <ItemGroup>
+    <!-- T-198: the ffprobe stand-in both test projects hold open. -->
+    <Compile Include="..\Core.Tests\ParkedFfprobeRunner.cs" Link="ParkedFfprobeRunner.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
     <ProjectReference Include="..\..\src\App\VideoSplitJoiner.App.csproj" />
   </ItemGroup>
 

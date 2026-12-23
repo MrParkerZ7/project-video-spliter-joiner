@@ -1040,10 +1040,7 @@ public sealed class SplitViewModel : ObservableObject
     /// </summary>
     private void StartKeyframeIndex(string path)
     {
-        // Cancel + dispose the previous file's index (stale-result guard).
-        _keyframeIndexCts?.Cancel();
-        _keyframeIndexCts?.Dispose();
-
+        var previous = _keyframeIndexCts;
         var cts = new CancellationTokenSource();
         _keyframeIndexCts = cts;
 
@@ -1053,6 +1050,11 @@ public sealed class SplitViewModel : ObservableObject
         // so the same in-flight scan is reused (never a second ffprobe pass).
         var indexTask = _probe.GetKeyframesAsync(path, cts.Token);
         _keyframeIndexTask = indexTask;
+
+        // Cancel + dispose the previous file's index (stale-result guard). After the call above, never before it: a scan stops when its
+        // last waiter leaves (T-198), and the same file loaded again must join its running scan, not start it over.
+        previous?.Cancel();
+        previous?.Dispose();
 
         // Fast path: a probe whose keyframe scan already completed synchronously (cached result, or
         // a fake that returns Task.FromResult) commits inline — no posted continuation, no thread

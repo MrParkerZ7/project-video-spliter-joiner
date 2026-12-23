@@ -37,6 +37,16 @@ public interface IMediaProbe
         (await GetKeyframesAsync(path, ct).ConfigureAwait(false), null);
 
     /// <summary>
+    /// <see cref="GetKeyframesAsync"/> for a caller that must also know when the file is no longer being read (T-198): a cancel ends
+    /// the caller's own wait at once, while the scan behind it takes a moment to stop, or goes on for another caller.
+    /// </summary>
+    KeyframeScanCall StartKeyframeScan(string path, CancellationToken ct = default)
+    {
+        var keyframes = GetKeyframesAsync(path, ct);
+        return new KeyframeScanCall(keyframes, keyframes);
+    }
+
+    /// <summary>
     /// Snap <paramref name="requested"/> to the nearest entry in <paramref name="keyframes"/>.
     /// Ties resolve to the EARLIER keyframe. A request past the last keyframe clamps to the
     /// last; before the first clamps to the first.
@@ -50,6 +60,12 @@ public interface IMediaProbe
     /// </summary>
     TimeSpan AverageGop(IReadOnlyList<TimeSpan> keyframes);
 }
+
+/// <summary>
+/// A keyframe scan a caller asked for (T-198): its <paramref name="Keyframes"/>, and <paramref name="Ended"/>, which completes once
+/// nothing reads the file for it any more. How <paramref name="Ended"/> completes says nothing: it can be cancelled or failed.
+/// </summary>
+public sealed record KeyframeScanCall(Task<IReadOnlyList<TimeSpan>> Keyframes, Task Ended);
 
 /// <inheritdoc cref="IMediaProbe" />
 public sealed class MediaProbe : IMediaProbe, IVideoFrameProbe, ISeekLandingProbe, IHeadKeyframeProbe
@@ -86,15 +102,58 @@ public sealed class MediaProbe : IMediaProbe, IVideoFrameProbe, ISeekLandingProb
     private readonly LruCache<ProbeResult.ProbeSucceeded> _probeCache;
 
     // T-093: in-flight dedup. A keyframe scan for a given file (keyed exactly like _keyframeCache)
-    // registers its running Task here so a SECOND concurrent caller for the same key awaits the
-    // SAME scan instead of launching a duplicate ffprobe pass. The shared scan runs on an
-    // INDEPENDENT token (not any one caller's CT), so a caller that cancels its own await can never
-    // cancel the shared scan for the other awaiters (cancellation-safety). T-239: the entry is stored
-    // BEFORE the scan starts (GetOrStartSharedScan: TryAdd) and removed by INSTANCE before the shared task
-    // settles (RunSharedScanAsync), whether the scan succeeded or failed; only SUCCESSFUL results are promoted
-    // to _keyframeCache. So a settled scan is never left registered, a failed/cancelled shared scan is never
-    // served to a later call, and a later retry re-scans cleanly.
-    private readonly ConcurrentDictionary<string, Task<KeyframeScan>> _inFlightScans = new();
+    // registers itself here so a SECOND concurrent caller for the same key awaits the
+    // SAME scan instead of launching a duplicate ffprobe pass. The shared scan runs on its OWN
+    // token (not any one caller's CT), so a caller that cancels its own await can never
+    // cancel the shared scan for the other awaiters (cancellation-safety); T-198: the LAST one to cancel
+    // does (SharedScan). T-239: the entry is stored BEFORE the scan starts (JoinOrStartSharedScan: TryAdd) and
+    // removed by INSTANCE before the shared task settles (RunSharedScanAsync) or before it is stopped (LeaveSharedScan);
+    // only SUCCESSFUL results are promoted to _keyframeCache. So a settled scan is never left registered, a
+    // failed/cancelled shared scan is never served to a later call, and a later retry re-scans cleanly.
+    private readonly ConcurrentDictionary<string, SharedScan> _inFlightScans = new();
+
+    /// <summary>
+    /// The one scan of a file its callers share, and how many of them still wait for it (T-198). Once the last one has cancelled it is
+    /// abandoned for good: nobody can join it any more, and its token stops whatever step it is in.
+    /// </summary>
+    private sealed class SharedScan
+    {
+        // Never disposed: a caller's cancel can meet the scan's own end, and a source with no timer holds nothing to release.
+        private readonly CancellationTokenSource _abandon = new();
+        private readonly object _lock = new();
+        private int _waiting = 1; // the caller that starts it
+
+        public TaskCompletionSource<KeyframeScan> Completion { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public CancellationToken Abandoned => _abandon.Token;
+
+        /// <summary>Count one more caller in; false when the scan has been abandoned.</summary>
+        public bool TryJoin()
+        {
+            lock (_lock)
+            {
+                if (_waiting == 0)
+                {
+                    return false;
+                }
+
+                _waiting++;
+                return true;
+            }
+        }
+
+        /// <summary>Count a caller that cancelled out; true when it was the last, and the scan is now abandoned.</summary>
+        public bool Leave()
+        {
+            lock (_lock)
+            {
+                return --_waiting == 0;
+            }
+        }
+
+        /// <summary>Stop the scan, off the caller's thread: that is the UI thread, and a process tree may be killed.</summary>
+        public void Stop() => _ = _abandon.CancelAsync();
+    }
 
     /// <summary>
     /// Test-only seam (T-239): called with the shared scan's Task right after the scan has been started and before
@@ -251,6 +310,27 @@ public sealed class MediaProbe : IMediaProbe, IVideoFrameProbe, ISeekLandingProb
     /// <inheritdoc />
     public async Task<(IReadOnlyList<TimeSpan> Keyframes, TimeSpan? CopyStart)> GetKeyframesAndCopyStartAsync(string path, CancellationToken ct = default)
     {
+        var scan = await ScanAsync(path, ct).ConfigureAwait(false);
+        return (scan.Keyframes, scan.CopyStart);
+    }
+
+    /// <inheritdoc />
+    public KeyframeScanCall StartKeyframeScan(string path, CancellationToken ct = default)
+    {
+        var ended = Task.CompletedTask; // a cached list, or a call that fails before it reads anything
+        var keyframes = KeyframesAsync(); // joins its scan before its first wait, so `ended` is that scan by the next line
+        return new KeyframeScanCall(keyframes, ended);
+
+        async Task<IReadOnlyList<TimeSpan>> KeyframesAsync() =>
+            (await ScanAsync(path, ct, scan => ended = scan).ConfigureAwait(false)).Keyframes;
+    }
+
+    /// <summary>
+    /// This file version's scan: the one in memory, else the one shared scan in flight or started now, which
+    /// <paramref name="joined"/> is given before the first wait.
+    /// </summary>
+    private async Task<KeyframeScan> ScanAsync(string path, CancellationToken ct, Action<Task>? joined = null)
+    {
         if (string.IsNullOrWhiteSpace(path))
         {
             throw new ArgumentException("Path is empty.", nameof(path));
@@ -261,71 +341,94 @@ public sealed class MediaProbe : IMediaProbe, IVideoFrameProbe, ISeekLandingProb
             throw new FileNotFoundException("Cannot read keyframes; file does not exist.", path);
         }
 
-        var scan = await ScanAsync(path, ct).ConfigureAwait(false);
-        return (scan.Keyframes, scan.CopyStart);
-    }
-
-    /// <summary>This file version's scan: the one in memory, else the one shared scan in flight or started now.</summary>
-    private async Task<KeyframeScan> ScanAsync(string path, CancellationToken ct)
-    {
         var cacheKey = BuildCacheKey(path);
         if (_keyframeCache.TryGetValue(cacheKey, out var cached))
         {
             return cached;
         }
 
-        // T-093: in-flight dedup. Get (or start) the ONE shared scan for this key. GetOrStartSharedScan
-        // starts the scan on an INDEPENDENT token so no single caller's CT can tear it down for the
-        // others; this caller then awaits it through its OWN CT via WaitAsync, so cancelling here
-        // throws for THIS caller only and leaves the shared scan running for the rest.
-        var scan = GetOrStartSharedScan(path, cacheKey);
+        ct.ThrowIfCancellationRequested(); // a caller that has already cancelled starts no scan
 
-        // WaitAsync observes the shared task through this caller's CT: a cancellation here throws an
-        // OperationCanceledException for THIS awaiter without cancelling `scan` itself. When the CT is
-        // already default/None this is effectively a straight await.
-        return await scan.WaitAsync(ct).ConfigureAwait(false);
+        // T-093: in-flight dedup. Join (or start) the ONE shared scan for this key. It runs on its OWN
+        // token so no single caller's CT can tear it down for the others; this caller then awaits it through
+        // its OWN CT via WaitAsync, so cancelling here throws for THIS caller only, at once.
+        var scan = JoinOrStartSharedScan(path, cacheKey);
+        joined?.Invoke(scan.Completion.Task);
+
+        try
+        {
+            return await scan.Completion.Task.WaitAsync(ct).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            LeaveSharedScan(cacheKey, scan);
+            throw;
+        }
     }
 
     /// <summary>
-    /// Returns the ONE shared scan for this key, starting it when none is registered (T-093, T-239). The entry is
-    /// stored BEFORE the scan starts, so the scan's own removal can never run ahead of the registration: whoever
-    /// wins <c>TryAdd</c> owns the scan, and the removal below only ever removes that very entry.
+    /// Returns the ONE shared scan for this key with this caller counted in, starting it when none is registered (T-093, T-239).
+    /// The entry is stored BEFORE the scan starts, so the scan's own removal can never run ahead of the registration: whoever
+    /// wins <c>TryAdd</c> owns the scan, and a removal only ever removes that very entry.
     /// </summary>
-    private Task<KeyframeScan> GetOrStartSharedScan(string path, string cacheKey)
+    private SharedScan JoinOrStartSharedScan(string path, string cacheKey)
     {
         while (true)
         {
             if (_inFlightScans.TryGetValue(cacheKey, out var existing))
             {
-                return existing;
+                if (existing.TryJoin())
+                {
+                    return existing;
+                }
+
+                Unregister(cacheKey, existing); // T-198: abandoned a moment ago, and never joined again
+                continue;
             }
 
-            var completion = new TaskCompletionSource<KeyframeScan>(TaskCreationOptions.RunContinuationsAsynchronously);
-            if (!_inFlightScans.TryAdd(cacheKey, completion.Task))
+            var scan = new SharedScan();
+            if (!_inFlightScans.TryAdd(cacheKey, scan))
             {
                 continue; // another caller registered first (or the entry just settled): look again
             }
 
-            _ = RunSharedScanAsync(path, cacheKey, completion);
-            AfterScanStartedForTest?.Invoke(completion.Task);
-            return completion.Task;
+            _ = RunSharedScanAsync(path, cacheKey, scan);
+            AfterScanStartedForTest?.Invoke(scan.Completion.Task);
+            return scan;
         }
     }
 
     /// <summary>
+    /// A caller stopped waiting (T-198). While another still waits nothing happens to the scan; the last one to leave stops it, since
+    /// ffprobe would otherwise read a file nobody asks about to its end.
+    /// </summary>
+    private void LeaveSharedScan(string cacheKey, SharedScan scan)
+    {
+        if (scan.Leave())
+        {
+            Unregister(cacheKey, scan);
+            scan.Stop();
+        }
+    }
+
+    /// <summary>Takes out <paramref name="scan"/>'s own entry (compared by instance, T-239), never a newer scan's.</summary>
+    private void Unregister(string cacheKey, SharedScan scan) =>
+        _inFlightScans.TryRemove(new KeyValuePair<string, SharedScan>(cacheKey, scan));
+
+    /// <summary>
     /// The single shared keyframe scan for one cache key (T-093). Runs on its OWN token
-    /// (<see cref="CancellationToken.None"/>) so it is not tied to any individual caller's
+    /// (<see cref="SharedScan.Abandoned"/>) so it is not tied to any individual caller's
     /// cancellation, promotes a SUCCESSFUL result into <see cref="_keyframeCache"/>, and removes ITS OWN
     /// <see cref="_inFlightScans"/> entry (compared by instance, T-239) BEFORE it completes the shared task — so a
     /// failed/cancelled scan caches nothing, is never served to a later call, and a later call re-scans from scratch.
     /// </summary>
-    private async Task RunSharedScanAsync(string path, string cacheKey, TaskCompletionSource<KeyframeScan> completion)
+    private async Task RunSharedScanAsync(string path, string cacheKey, SharedScan scan)
     {
         KeyframeScan? scanned = null;
         Exception? failure = null;
         try
         {
-            scanned = await ScanSharedAsync(path, cacheKey).ConfigureAwait(false);
+            scanned = await ScanSharedAsync(path, cacheKey, scan.Abandoned).ConfigureAwait(false);
         }
         catch (Exception ex)
         {
@@ -334,18 +437,23 @@ public sealed class MediaProbe : IMediaProbe, IVideoFrameProbe, ISeekLandingProb
 
         // Drop the entry first (only if it is still this scan's task), then settle: a caller that sees the result
         // can never find the settled entry still registered. On success the result already lives in _keyframeCache.
-        _inFlightScans.TryRemove(new KeyValuePair<string, Task<KeyframeScan>>(cacheKey, completion.Task));
+        Unregister(cacheKey, scan);
         if (failure is null)
         {
-            completion.SetResult(scanned!);
+            scan.Completion.SetResult(scanned!);
+        }
+        else if (scan.Abandoned.IsCancellationRequested)
+        {
+            // T-198: whatever ended it, nobody waits for it: as a failure it would reach the app's unobserved-error log.
+            scan.Completion.SetCanceled(scan.Abandoned);
         }
         else
         {
-            completion.SetException(failure);
+            scan.Completion.SetException(failure);
         }
     }
 
-    private async Task<KeyframeScan> ScanSharedAsync(string path, string cacheKey)
+    private async Task<KeyframeScan> ScanSharedAsync(string path, string cacheKey, CancellationToken abandoned)
     {
         // Run the scan body off the caller's synchronous stretch.
         await Task.Yield();
@@ -363,7 +471,7 @@ public sealed class MediaProbe : IMediaProbe, IVideoFrameProbe, ISeekLandingProb
         // milliseconds without touching the media data; two short ffprobe packet windows at the ends of the file then
         // check the list against the demuxer. Anything the reader cannot prove, and any disagreement, leaves this null
         // and the whole-file scan below runs exactly as it always did.
-        IReadOnlyList<TimeSpan>? result = await TryKeyframesFromSampleTableAsync(path).ConfigureAwait(false);
+        IReadOnlyList<TimeSpan>? result = await TryKeyframesFromSampleTableAsync(path, abandoned).ConfigureAwait(false);
         var fromSampleTable = result is not null;
         if (fromSampleTable)
         {
@@ -377,12 +485,12 @@ public sealed class MediaProbe : IMediaProbe, IVideoFrameProbe, ISeekLandingProb
         // Then (T-031): read keyframe PACKETS at the demux level — no frame decoding, so the
         // scan is fast even on 4K clips. Fall back to the frame-decode scan if the packet query
         // fails or yields zero keyframes, so correctness never regresses. The shared scan is not
-        // bound to a caller CT (CancellationToken.None) — see the dedup note on _inFlightScans.
+        // bound to a caller CT, only to its own — see the dedup note on _inFlightScans.
         if (result is null)
         {
             try
             {
-                var packets = await ScanKeyframesFromPacketsAsync(path, CancellationToken.None).ConfigureAwait(false);
+                var packets = await ScanKeyframesFromPacketsAsync(path, abandoned).ConfigureAwait(false);
                 if (packets.Keyframes.Count > 0)
                 {
                     LastScanPath = KeyframeScanPath.Packets;
@@ -400,9 +508,11 @@ public sealed class MediaProbe : IMediaProbe, IVideoFrameProbe, ISeekLandingProb
 
         if (result is null)
         {
-            result = await ScanKeyframesFromFramesAsync(path, CancellationToken.None).ConfigureAwait(false);
+            result = await ScanKeyframesFromFramesAsync(path, abandoned).ConfigureAwait(false);
             LastScanPath = KeyframeScanPath.Frames;
         }
+
+        abandoned.ThrowIfCancellationRequested(); // T-198: an abandoned scan leaves nothing behind, in memory or on disk
 
         // Success only: promote to the durable cache so repeat calls are cheap.
         var scan = new KeyframeScan(result, seekPoints, copyStart);
@@ -620,11 +730,11 @@ public sealed class MediaProbe : IMediaProbe, IVideoFrameProbe, ISeekLandingProb
     /// A failing window (a non-zero exit, output that is not JSON) is a disagreement; a cancellation or a missing ffprobe is
     /// not, and escapes as it does from the packet scan.
     /// </summary>
-    private async Task<IReadOnlyList<TimeSpan>?> TryKeyframesFromSampleTableAsync(string path)
+    private async Task<IReadOnlyList<TimeSpan>?> TryKeyframesFromSampleTableAsync(string path, CancellationToken ct)
     {
         // On the thread pool: the shared scan's continuation after `Task.Yield` returns to the caller's context, which is the
         // UI thread for Split and Bulk Cut, and the reader is blocking file I/O (a network share, a cold disk).
-        var read = await Task.Run(() => KeyframeIndexReader(() => OpenKeyframeSource(path), CancellationToken.None)).ConfigureAwait(false);
+        var read = await Task.Run(() => KeyframeIndexReader(() => OpenKeyframeSource(path), ct), ct).ConfigureAwait(false);
         if (read is null || read.Keyframes.Count < 2)
         {
             return null;
@@ -639,8 +749,8 @@ public sealed class MediaProbe : IMediaProbe, IVideoFrameProbe, ISeekLandingProb
         }
 
         // Both windows run at once: each is mostly the start of an ffprobe process.
-        var head = ReadPacketWindowAsync(path, "%" + FormatInterval(headEnd));
-        var tail = ReadPacketWindowAsync(path, FormatInterval(tailStart) + "%" + TailWindowEnd);
+        var head = ReadPacketWindowAsync(path, "%" + FormatInterval(headEnd), ct);
+        var tail = ReadPacketWindowAsync(path, FormatInterval(tailStart) + "%" + TailWindowEnd, ct);
         try
         {
             await Task.WhenAll(head, tail).ConfigureAwait(false);
@@ -663,9 +773,9 @@ public sealed class MediaProbe : IMediaProbe, IVideoFrameProbe, ISeekLandingProb
     /// <summary>What an anchor window listed: the time of its first packet, and the keyframes among its packets.</summary>
     internal sealed record PacketWindow(TimeSpan? FirstTime, IReadOnlyList<TimeSpan> Keyframes);
 
-    private async Task<PacketWindow> ReadPacketWindowAsync(string path, string interval)
+    private async Task<PacketWindow> ReadPacketWindowAsync(string path, string interval, CancellationToken ct)
     {
-        var json = await _ffprobe.RunJsonAsync(PacketScanArgs(path, interval), CancellationToken.None).ConfigureAwait(false);
+        var json = await _ffprobe.RunJsonAsync(PacketScanArgs(path, interval), ct).ConfigureAwait(false);
         var root = JsonDeserialize<FfprobePacketsRoot>(json);
         TimeSpan? first = null;
         if (root?.Packets is { Count: > 0 } packets && TryParseSeconds(packets[0].PtsTime ?? packets[0].DtsTime, out var firstTime))

@@ -71,6 +71,9 @@ public sealed class FfmeMediaPlayer : IMediaPlayer, IReopenTarget
     private readonly IHeadKeyframeProbe? _keyframes;
     private string? _path;
 
+    // T-198: cancelled when the file is replaced or unloaded, so that the wait for its keyframes does not keep their scan running.
+    private CancellationTokenSource _sourceGone = new();
+
     // T-132: the stream backing a Uri-less open. Once replaced or unloaded it goes to the close sender, which releases it.
     private FileMediaInputStream? _inputStream;
 
@@ -469,6 +472,9 @@ public sealed class FfmeMediaPlayer : IMediaPlayer, IReopenTarget
         _head.Reset();
         _order.Forget();
         _source++;
+        _sourceGone.Cancel();
+        _sourceGone.Dispose();
+        _sourceGone = new CancellationTokenSource();
     }
 
     public void Stop()
@@ -913,7 +919,7 @@ public sealed class FfmeMediaPlayer : IMediaPlayer, IReopenTarget
         try
         {
             if (_keyframes is null || _path is not { } path
-                || await _keyframes.GetKeyframeSeekPointsAsync(path).ConfigureAwait(true) is not { } points
+                || await _keyframes.GetKeyframeSeekPointsAsync(path, _sourceGone.Token).ConfigureAwait(true) is not { } points
                 || source != _source)
             {
                 return;
@@ -933,6 +939,10 @@ public sealed class FfmeMediaPlayer : IMediaPlayer, IReopenTarget
 
                 return true;
             }).ConfigureAwait(true);
+        }
+        catch (OperationCanceledException)
+        {
+            // T-198: the file is gone from the preview.
         }
         catch (Exception ex)
         {

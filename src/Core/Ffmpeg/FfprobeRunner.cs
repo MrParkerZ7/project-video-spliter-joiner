@@ -87,7 +87,7 @@ public sealed class FfprobeRunner : IFfprobeRunner
         }
         catch (OperationCanceledException)
         {
-            KillTree(process);
+            await KilledProcess.KillAndWaitAsync(process).ConfigureAwait(false);
             throw;
         }
 
@@ -100,20 +100,5 @@ public sealed class FfprobeRunner : IFfprobeRunner
         }
 
         return stdout;
-    }
-
-    private static void KillTree(Process process)
-    {
-        try
-        {
-            if (!process.HasExited)
-            {
-                process.Kill(entireProcessTree: true);
-            }
-        }
-        catch
-        {
-            // Process already gone / access race; nothing to do.
-        }
     }
 }

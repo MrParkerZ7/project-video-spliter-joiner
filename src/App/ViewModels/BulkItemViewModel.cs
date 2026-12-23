@@ -1137,13 +1137,16 @@ public sealed class BulkItemViewModel : ObservableObject
         try
         {
             await _scanGate.WaitAsync(cts.Token).ConfigureAwait(true);
+            var ended = Task.CompletedTask;
             try
             {
-                scanned = await _probe.GetKeyframesAsync(Path, cts.Token).ConfigureAwait(true);
+                var scan = _probe.StartKeyframeScan(Path, cts.Token);
+                ended = scan.Ended;
+                scanned = await scan.Keyframes.ConfigureAwait(true);
             }
             finally
             {
-                _scanGate.Release();
+                LeaveScanGate(ended);
             }
         }
         catch (OperationCanceledException)
@@ -1193,6 +1196,22 @@ public sealed class BulkItemViewModel : ObservableObject
         RequestAllThumbnails();
 
         RefreshKeyframeKind(); // T-223: the keyframes are known, so is the keyframe the head would end on
+    }
+
+    /// <summary>
+    /// Give this row's place at the gate back once its file is no longer read (T-198): a cancelled row is done at once, but its ffprobe
+    /// takes a moment to stop, and the next row's scan beside it would be one more reader than the gate allows.
+    /// </summary>
+    private void LeaveScanGate(Task ended)
+    {
+        if (ended.IsCompleted)
+        {
+            _scanGate.Release();
+            return;
+        }
+
+        _ = ended.ContinueWith(
+            _ => _scanGate.Release(), CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
     }
 
     /// <summary>

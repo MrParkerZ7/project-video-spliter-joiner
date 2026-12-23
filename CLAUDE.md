@@ -159,6 +159,9 @@ A .NET 8 WPF app that splits and joins video **without re-encoding**. See [READM
   producing the same sorted-distinct output; don't drop the fallbacks. The reader declines anything it was not
   checked against (a new shape needs its real-file row in `IsoBmffKeyframeIndexParityTests` first, ADR 0025), and a
   `-read_intervals` with a start always carries an end (ffprobe's open-ended `start%` is not deterministic).
+- **The keyframe scan is shared, and stops when its last caller cancels (T-198).** Every wait for it (`GetKeyframesAsync`,
+  `GetKeyframeSeekPointsAsync`, `StartKeyframeScan`) passes a token that is cancelled when its file leaves the screen: one wait
+  without a token keeps ffprobe reading a large MKV or TS to its end.
 - **Compatibility is refused, not fixed.** An incompatible join reports named mismatches and writes
   no output. Do not silently re-encode to reconcile mismatched clips.
 - **The preview player is behind `IMediaPlayer` (FFME impl).** The Split-screen preview transport
