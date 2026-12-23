@@ -197,6 +197,57 @@ public static class SplitArgsBuilder
     }
 
     /// <summary>
+    /// Build the command of one part of an ASF file (<c>.wmv</c>), which no aim of a seek starts on its keyframe reliably (T-337): the
+    /// input is read from <paramref name="seekFrom"/>, a time well before <paramref name="start"/> (null: from the file's start), and every
+    /// packet before the keyframe is dropped on the output's side. All times are source timestamps.
+    ///
+    /// <para><c>-itsoffset</c> moves the input's timestamps so that the keyframe is at zero (<see cref="DropRounding"/> after it), and an
+    /// OUTPUT <c>-ss 0</c> drops what is below zero. The part then counts from its keyframe like any other: <c>-to</c> is
+    /// <c>end − start</c>, and its chapters and its progress are those of a seek to the keyframe.</para>
+    /// </summary>
+    public static FfmpegArgs PerSegmentFromBefore(
+        string inputPath,
+        TimeSpan start,
+        TimeSpan? end,
+        TimeSpan sourceStartTime,
+        string outputPath,
+        TimeSpan? seekFrom)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(inputPath);
+        ArgumentException.ThrowIfNullOrWhiteSpace(outputPath);
+
+        // ffmpeg counts the input from where it is read, so the keyframe is this much after zero until the offset takes it off.
+        var readFrom = seekFrom ?? sourceStartTime;
+        var args = FfmpegArgs.ForFfmpeg()
+            .Raw("-y", "-itsoffset", SplitPlanner.ToFfmpegSeconds(readFrom + DropRounding - start));
+        if (seekFrom is not null)
+        {
+            args.Raw("-ss", SplitPlanner.ToFfmpegSeconds(readFrom - sourceStartTime));
+        }
+
+        args.Input(inputPath).Raw("-ss", "0");
+        if (end is { } e)
+        {
+            args.Raw("-to", SplitPlanner.ToFfmpegSeconds(e - start));
+        }
+
+        return args
+            .Raw("-map", "0")
+            .Raw("-c", "copy")
+            .Raw("-avoid_negative_ts", "make_zero")
+            .Output(outputPath);
+    }
+
+    /// <summary>
+    /// The reading of an ASF part starts this much before its keyframe, on top of the file's preroll (<see cref="AsfHeader"/>): the
+    /// preroll is what the sound can be ahead of the picture by, and this is for a writer that keeps to it only roughly.
+    /// </summary>
+    internal static readonly TimeSpan AsfRewindMargin = TimeSpan.FromSeconds(2);
+
+    /// <summary>The keyframe is put half of ASF's millisecond after zero, so rounding cannot drop the keyframe itself.</summary>
+    internal static readonly TimeSpan DropRounding = TimeSpan.FromMicroseconds(500);
+
+    /// <summary>
     /// What ffmpeg takes off an input seek's target by itself: <c>3 * 1000000 / 23</c> microseconds (<c>ffmpeg_demux.c</c>), when the
     /// container's demuxer does not say it seeks by presentation time and any stream has a video delay (ffprobe <c>has_b_frames</c> above
     /// 0). Measured on n7.1.5 at 24, 25, 29.97 and 60 fps, with and without sound, H.264 and HEVC: the first aim that lands on a Matroska
@@ -238,6 +289,10 @@ public static class SplitArgsBuilder
     internal static bool IsMovContainer(string? container) =>
         !string.IsNullOrWhiteSpace(container)
         && (container.Contains("mp4", StringComparison.OrdinalIgnoreCase) || container.Contains("mov", StringComparison.OrdinalIgnoreCase));
+
+    /// <summary>True for ffprobe's <c>format_name</c> of an ASF file (<c>asf</c>: <c>.wmv</c>, <c>.asf</c>); null or blank is false.</summary>
+    internal static bool IsAsfContainer(string? container) =>
+        !string.IsNullOrWhiteSpace(container) && container.Contains("asf", StringComparison.OrdinalIgnoreCase);
 
     /// <summary>
     /// True if the token list satisfies the split invariant: it contains a bare <c>copy</c>

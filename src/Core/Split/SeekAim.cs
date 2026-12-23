@@ -176,7 +176,7 @@ internal static class SeekAim
     private static bool IsLate(TimeSpan landed, TimeSpan keyframe) => landed - keyframe > LandingTolerance;
 
     /// <summary>A probe that throws (anything but a cancellation) cannot say, which is the same as null.</summary>
-    private static async Task<TimeSpan?> LandingAsync(ISeekLandingProbe probe, string path, TimeSpan aim, CancellationToken ct)
+    internal static async Task<TimeSpan?> LandingAsync(ISeekLandingProbe probe, string path, TimeSpan aim, CancellationToken ct)
     {
         try
         {

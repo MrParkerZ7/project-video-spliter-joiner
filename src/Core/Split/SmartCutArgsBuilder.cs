@@ -104,6 +104,13 @@ public static class SmartCutArgsBuilder
     internal const string AviUnsupportedReason = "frame-exact cutting is not supported yet for .avi files";
 
     /// <summary>
+    /// Why Exact refuses an ASF source or output (T-337), by container and by file name like AVI. A seek to a keyframe of a
+    /// <c>.wmv</c> lands on an earlier one (SPEC-001 I78) and the concat's <c>inpoint</c> is such a seek: on an H.264 file with no
+    /// sound, a cut that only trims the end began 30 pictures early and was reported done.
+    /// </summary>
+    internal const string WmvUnsupportedReason = "frame-exact cutting is not supported yet for .wmv files";
+
+    /// <summary>
     /// The x264 preset of an H.264 head (T-192, SPEC-001 I72): <c>veryfast</c>, which keeps CABAC, B-frames and 8x8 transforms
     /// (so the head stays High profile over a High source, which the concat output's <c>avcC</c> needs) and encodes faster than the
     /// default <c>medium</c>. <c>ultrafast</c> is rejected: it declares
@@ -174,6 +181,9 @@ public static class SmartCutArgsBuilder
     /// <summary>The AVI extension (<see cref="AviUnsupportedReason"/>).</summary>
     private const string AviExtension = ".avi";
 
+    /// <summary>The ASF extensions (<see cref="WmvUnsupportedReason"/>).</summary>
+    private static readonly string[] AsfExtensions = { ".wmv", ".asf" };
+
     /// <summary>
     /// Why Exact refuses a file by its NAME alone, or null when the name is fine (T-190, third pass). The engine writes its
     /// head and its final into the container the OUTPUT extension picks, so a source that ffprobe calls <c>mov,mp4</c> but
@@ -182,7 +192,8 @@ public static class SmartCutArgsBuilder
     /// the final was 622.4 s long, its audio packets 1.024 s apart, and the cut was reported Done. The same MP4 content cut
     /// into a <c>.ts</c> or <c>.m2ts</c> output came out three frames early with 547 ms of audio overlap. So the names the
     /// Exact note lists count as well as the container: Matroska/WebM names get <see cref="MatroskaUnsupportedReason"/>,
-    /// <c>.avi</c> gets <see cref="AviUnsupportedReason"/> (T-202), and transport-stream names get
+    /// <c>.avi</c> gets <see cref="AviUnsupportedReason"/> (T-202), <c>.wmv</c> and <c>.asf</c> get
+    /// <see cref="WmvUnsupportedReason"/> (T-337), and transport-stream names get
     /// <see cref="NonZeroStartTimeReason"/> (the sentence that names them). Case-insensitive; a null or extension-less path
     /// is fine.
     /// </summary>
@@ -202,6 +213,11 @@ public static class SmartCutArgsBuilder
         if (string.Equals(ext, AviExtension, StringComparison.OrdinalIgnoreCase))
         {
             return AviUnsupportedReason;
+        }
+
+        if (AsfExtensions.Contains(ext, StringComparer.OrdinalIgnoreCase))
+        {
+            return WmvUnsupportedReason;
         }
 
         return TransportStreamExtensions.Contains(ext, StringComparer.OrdinalIgnoreCase) ? NonZeroStartTimeReason : null;
@@ -308,12 +324,13 @@ public static class SmartCutArgsBuilder
             return false;
         }
 
-        // The container (T-190, second pass; AVI, T-202) and the file names (third pass). See MatroskaUnsupportedReason,
-        // AviUnsupportedReason and UnsupportedFileNameReason.
+        // The container (T-190, second pass; AVI, T-202; ASF, T-337) and the file names (third pass). See MatroskaUnsupportedReason,
+        // AviUnsupportedReason, WmvUnsupportedReason and UnsupportedFileNameReason.
         var containerReason = matroska
             ? MatroskaUnsupportedReason
             : string.Equals(info.Container, "avi", StringComparison.OrdinalIgnoreCase)
                 ? AviUnsupportedReason
+                : SplitArgsBuilder.IsAsfContainer(info.Container) ? WmvUnsupportedReason
                 : UnsupportedFileNameReason(sourcePath) ?? UnsupportedFileNameReason(outputPath);
         if (containerReason is not null)
         {

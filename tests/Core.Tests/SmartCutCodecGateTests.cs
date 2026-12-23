@@ -35,6 +35,7 @@ public sealed class SmartCutCodecGateTests : IDisposable
     private const string Mpeg2Reason = "frame-exact cutting is not supported for MPEG-2 video yet";
     private const string Av1ColorReason = "frame-exact cutting is not supported yet for this AV1 video's color format";
     private const string AviReason = "frame-exact cutting is not supported yet for .avi files";
+    private const string WmvReason = "frame-exact cutting is not supported yet for .wmv files";
 
     private readonly ITestOutputHelper _output;
     private readonly string _dir;
@@ -99,6 +100,16 @@ public sealed class SmartCutCodecGateTests : IDisposable
     [InlineData(@"C:\v\clip.mp4", @"C:\v\clip_trimmed.avi")]
     public void TryResolveEncoders_RefusesAnAviName_OfTheSourceOrTheOutput(string source, string? output) =>
         ShouldRefuse(Info("h264"), AviReason, source, output);
+
+    // serves-spec: SPEC-001#I46 — T-337: an ASF is refused like an AVI, by its container and by either name.
+    [Trait("serves-spec", "SPEC-001")]
+    [Theory]
+    [InlineData("asf", null, null)]
+    [InlineData("mov,mp4,m4a,3gp,3g2,mj2", @"C:\v\clip.wmv", null)]
+    [InlineData("mov,mp4,m4a,3gp,3g2,mj2", @"C:\v\CLIP.ASF", null)]
+    [InlineData("mov,mp4,m4a,3gp,3g2,mj2", @"C:\v\clip.mp4", @"C:\v\clip_trimmed.wmv")]
+    public void TryResolveEncoders_RefusesAnAsf_ByItsContainerOrItsName(string container, string? source, string? output) =>
+        ShouldRefuse(Info("h264", container: container), WmvReason, source, output);
 
     // serves-spec: SPEC-001#I45 — the AV1 head encoder writes 8 and 10 bit 4:2:0 only; anything else falls back.
     [Trait("serves-spec", "SPEC-001")]

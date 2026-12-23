@@ -23,6 +23,10 @@ goal; `0.1.0` is the first end-to-end, shippable cut.
   restore.
 
 ### Fixed
+- **A WMV is cut where you asked, and can be split into all its parts.** Every part after the first began one or two keyframes
+  early, up to a few seconds of footage from before the cut, in Split and in Bulk Cut, and was reported as done. Splitting a WMV
+  made by Windows into all its parts failed. Parts now start on their keyframe, with their sound. A Bulk Cut row set to Exact
+  is cut on the nearest keyframe for a `.wmv`, and says so before you press Run.
 - **The first part of a split keeps its opening when a file starts before zero.** Exporting only some parts (a Bulk Cut that
   trims only the end included) could drop the start of part 1: the sound of a file whose sound begins ahead of its picture,
   or the first seconds of a TS recording whose clock wraps round.

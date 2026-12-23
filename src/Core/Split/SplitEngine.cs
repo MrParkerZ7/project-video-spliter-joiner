@@ -16,7 +16,7 @@ public interface ISplitEngine
     /// <summary>
     /// Split <paramref name="req"/>'s input at its cut points. Probes the file, validates and
     /// snaps the cuts to keyframes, and extracts N segments via the segment muxer (single copy
-    /// pass), preserving ALL streams. Reports progress 0..1. Cancellation removes any partially
+    /// pass; one run a part for a <c>.wmv</c>, T-337), preserving ALL streams. Reports progress 0..1. Cancellation removes any partially
     /// written final output. Throws <see cref="SplitException"/> for a genuinely invalid request
     /// (missing input, unwritable dir, no valid cuts, refused overwrite).
     /// <paramref name="status"/> (optional, T-044) receives a stage transition as the engine enters
@@ -209,8 +209,11 @@ public sealed class SplitEngine : ISplitEngine
             // part, so ONLY the chosen ranges are written.
             // T-219: both paths convert the plan's source timestamps to ffmpeg's time base from the probe made above
             // (the muxer by the video stream's start, the per-segment seek by the format's start_time).
+            // T-337: not the muxer for an ASF file. The muxer cuts on no packet without a presentation time, and a .wmv with a video
+            // delay (Windows' own encoder writes one) has none, so it came out as one file. Without a keyframe list (sound only, a cover
+            // stored before the video) a part cannot be cut at one, and the muxer is still the better of the two.
             var warnings = new List<string>(plan.Warnings);
-            var produced = isFullSet
+            var produced = isFullSet && (keyframes.Count == 0 || !SplitArgsBuilder.IsAsfContainer(ok.Info.Container))
                 ? await ExtractAllViaSegmentMuxer(req, plan, ok.Info, duration, tempDir, progress, partProgress, ct).ConfigureAwait(false)
                 : await ExtractSelectedPerSegment(
                     req, selected, plan.Segments.Count, fileDuration, ok.Info, keyframes, warnings,
@@ -263,7 +266,7 @@ public sealed class SplitEngine : ISplitEngine
     /// Resolve the caller's <see cref="SplitRequest.SelectedSegmentIndices"/> against the computed
     /// plan (T-049). Returns the ordered list of selected parts (each keeping its ORIGINAL 1-based
     /// index / output path) and a flag telling whether that set is the full contiguous plan (which
-    /// stays on the fast segment-muxer path). A null selection = all segments. A non-null selection is
+    /// stays on the fast segment-muxer path, but for an ASF file). A null selection = all segments. A non-null selection is
     /// deduped and clamped to the planned range; an empty (non-null) selection — or one that clamps to
     /// nothing — is rejected.
     /// </summary>
@@ -428,7 +431,8 @@ public sealed class SplitEngine : ISplitEngine
     /// the plan's source timestamps by the probed format <c>start_time</c> (<paramref name="info"/>), the
     /// time base of ffmpeg's input <c>-ss</c>. <paramref name="keyframes"/> is the source's keyframe list: with it an MP4 or QuickTime
     /// source gets the aim its demuxer lands on the keyframe with (<c>AnchorAsync</c>, T-237). A Matroska source with a video delay gets
-    /// ffmpeg's own seek offset made up for (<see cref="SplitArgsBuilder.SeekLead"/>, T-245). A part that comes out with no
+    /// ffmpeg's own seek offset made up for (<see cref="SplitArgsBuilder.SeekLead"/>, T-245). A part of an ASF source is read from before its
+    /// keyframe, up to which everything is dropped (<see cref="SplitArgsBuilder.PerSegmentFromBefore"/>, T-337). A part that comes out with no
     /// picture is never handed on: an aimed one is cut once more with the plain seek to its keyframe, and one that is still empty
     /// fails the run (T-245). <paramref name="warnings"/> collects the notes for the result.
     /// </summary>
@@ -480,6 +484,12 @@ public sealed class SplitEngine : ISplitEngine
             // The part that starts at or before the first keyframe is the file's start: a lead would skip the sound before that keyframe.
             var lead = !fromFileStart && keyframes.Count > 0 && planned.SnappedStart > keyframes[0] ? SplitArgsBuilder.SeekLead(info) : TimeSpan.Zero;
             var args = SplitArgsBuilder.PerSegment(FfmpegInputPath(req), planned.SnappedStart, end, sourceStartTime, tempFile, anchor, lead);
+            if (SplitArgsBuilder.IsAsfContainer(info.Container) && keyframes.Count > 0 && sel.OneBasedIndex > 1)
+            {
+                var seekFrom = await AsfSeekFromAsync(req.InputPath, info, planned.SnappedStart, ct).ConfigureAwait(false);
+                args = SplitArgsBuilder.PerSegmentFromBefore(FfmpegInputPath(req), planned.SnappedStart, end, sourceStartTime, tempFile, seekFrom);
+            }
+
             AssertCopyInvariant(args);
 
             // T-069: per-part progress is NATURAL here — one ffmpeg run == one part. Wrap this run's
@@ -573,6 +583,31 @@ public sealed class SplitEngine : ISplitEngine
         }
 
         return choice.Outcome == SeekAim.Outcome.Anchored ? choice.Aim : null;
+    }
+
+    /// <summary>
+    /// Where the reading of an ASF part starts (T-337), or null for the file's start, which is always right and only slower. The sound
+    /// may be stored ahead of the picture by the file's preroll, so the seek goes that much before the keyframe, and a margin: from the
+    /// keyframe before the part, the sound of the part's first seconds would already have gone by. (A writer whose sound is further
+    /// ahead than its own preroll and the margin would still lose some; none was found.)
+    /// <para>From the file's start: a file whose preroll cannot be read; one with a cover picture, which ffmpeg drops after a seek; a part so
+    /// near the start that the seek would fail once ffmpeg has taken its own offset off (<see cref="SplitArgsBuilder.FfmpegSeekOffset"/>);
+    /// and a seek the demuxer lands after its aim, or cannot say where, since a file's index can point later than it says.</para>
+    /// </summary>
+    private async Task<TimeSpan?> AsfSeekFromAsync(string inputPath, MediaInfo info, TimeSpan start, CancellationToken ct)
+    {
+        if (_landing is null || info.VideoStreams.Any(v => v.IsCoverPicture) || AsfHeader.Preroll(inputPath) is not { } preroll)
+        {
+            return null;
+        }
+
+        var aim = start - preroll - SplitArgsBuilder.AsfRewindMargin;
+        if (aim - info.StartTime <= SplitArgsBuilder.FfmpegSeekOffset)
+        {
+            return null;
+        }
+
+        return await SeekAim.LandingAsync(_landing, inputPath, aim, ct).ConfigureAwait(false) <= aim ? aim : null;
     }
 
     /// <summary>
