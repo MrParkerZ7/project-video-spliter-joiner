@@ -7,6 +7,10 @@ goal; `0.1.0` is the first end-to-end, shippable cut.
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-23
+
+The first release since 1.1.0. It also carries everything listed under 1.2.0 below, which was prepared on 2026-09-02 but never published.
+
 ### Added
 - **Bulk Cut: drag a saved cut profile's chip to reorder the profiles.** A gold bar shows where it lands, the bar scrolls at its
   edges, and the new order is kept after a restart. Until now the chips stayed in the order the profiles were first saved.
@@ -22,6 +26,60 @@ goal; `0.1.0` is the first end-to-end, shippable cut.
   saved profile's cut was to apply it to a row, fix the row by hand and save it again under the same name. A change moves the saved
   profile only: videos you already applied it to keep their cuts until you press **Apply** again, and the profile's picture is not
   re-taken at the new intro.
+- **Run in Bulk Cut can be pressed while videos are still scanning.** The run waits for the videos it will cut — the status
+  line says `Waiting for scans… (N left)` and Cancel stops it — then starts by itself. It cuts the ticked videos that had a cut
+  when you pressed Run; one given a cut while it waits, or added then, is left for the next Run, and the summary says so. A video
+  whose scan shows it cannot be cut is left out with its reason on the row. Exact cut, Replace originals and Overwrite cannot be
+  changed while a run waits or runs.
+- **The Bulk Cut Profiles card folds to its title line, and stays that way.** Click **Profiles** (the chevron beside it) and the
+  card shrinks to one line, *▸ Profiles · 3 saved*, so the preview and the list get the height back; click it again and everything
+  is as before. The app remembers the choice for next time, a first launch shows the card open, and nothing but your click ever
+  folds or opens it. A Save box that is open when you fold is closed without saving. The profiles, their pictures and the buttons
+  themselves are unchanged.
+- **Applying a profile re-takes its small picture at full size.** Most profiles saved by older versions have
+  64–96-pixel pictures. When you apply such a profile, the app now grabs a new 640-pixel picture from the video you
+  applied it to, at the profile's intro cut, and says so under the apply line — *Picture for "…" re-taken at full
+  size from episode01.mkv — the old one is kept*, with a **Show old picture** button. The old picture is never lost:
+  it is copied to `%LOCALAPPDATA%\VideoSplitJoiner\profile-thumbs\replaced` first. A picture that is already sharp
+  (320 pixels or wider), one that cannot be read, and a profile with no picture are never touched, and nothing but an
+  apply ever re-takes. On an existing library the hover cards grow as their pictures are re-taken.
+- **Bulk Cut can clear its own list after a clean batch.** A new **Auto-clear list** checkbox, just before
+  *Replace originals*, takes every video the batch trimmed out of the list once it completes with no failures, so
+  the list is ready for the next set — and unlike *Clear all*, it keeps the batch's report on screen: what was
+  trimmed, what went to the Recycle Bin, and a working **Open folder**. The report also says what the rows used to:
+  `Cleared 3 from the list — their originals are still on disk` when you keep originals, and which videos Exact cut
+  had to cut on a keyframe instead. Videos that were not in the run stay, and so does — with Auto-delete on — an
+  original another program was holding, unticked so the next Run leaves it alone; pressing ✕ Delete originals on it
+  adds the result to the report instead of replacing it. A batch with any failure clears nothing. Off by default;
+  remembered. (Its first version kept every row whose original was still on disk, which in the default mode meant it
+  cleared nothing — reported as T-183, fixed by T-185 before release.)
+- **Hover a profile to see its picture properly.** The profile chips show their picture at 28 pixels,
+  which is too small to tell two frames of the same show apart — so choosing by picture, which is why the
+  bar exists at all, only half worked. Hovering a profile now opens a card showing the picture at **320
+  pixels**, with the profile's full name (the chip trims it) and the intro/outro it would apply. It waits
+  a moment before appearing, so sweeping across the bar does not flash cards at you, and it stays up as
+  long as you keep the cursor there instead of vanishing after five seconds. A profile with no picture
+  still gets a card — just the name and its values, with no empty frame.
+- **Profile pictures are now all stored at the same size.** Pictures captured from a video were saved at
+  96 pixels wide while pictures you *uploaded* were stored at whatever size they happened to be — on this
+  machine, six of eleven were 64 pixels — so how sharp a profile looked depended on how its picture had
+  been made, with nothing explaining why. Every route now stores at 320. Pictures already smaller are left
+  exactly as they are rather than being blown up, and existing profiles keep what they have.
+- **Split can reclaim its source file.** A split *multiplies* disk usage — cutting a 4 GB recording into
+  six parts leaves 8 GB where 4 GB was, and the source is the one file you no longer want. Bulk Cut could
+  already clean up after itself; Split now can too. A **Delete original** button appears once the split
+  finishes, names the file and its size, and sends it to the Recycle Bin — never a permanent delete.
+  It is offered **only when every part the split produced is on disk and non-empty**: if any part is
+  missing or empty, the source is the only copy of that footage left, so nothing is deleted and the app
+  says so. It sits at the far opposite end of the row from Run, so it never appears under the cursor of
+  someone pressing Run.
+- **Split can do it automatically too**, with the same two checkboxes Bulk Cut has: *Auto-delete source*
+  and, behind it, *and empty bin*. Both are off by default and remembered separately from Bulk Cut's —
+  arming one screen never arms the other. A split that produced an incomplete set of parts still deletes
+  nothing, the second box cannot be armed on its own, arming it asks once and says that emptying the bin
+  removes files other programs deleted too, and turning auto-delete back off disarms it again. The
+  footer says in red what is armed *before* you press Run — and says "Recycle Bin" rather than
+  "permanent" while it is still recoverable.
 
 ### Changed
 - **Bulk Cut: the scope of "set at playhead" is the button, not a tick box.** The two buttons under the preview and the
@@ -35,6 +93,44 @@ goal; `0.1.0` is the first end-to-end, shippable cut.
 - **Bulk Cut: selecting a video opens it at its intro-end.** The preview shows the frame you chose with the playhead already on
   the time in the row's IN field (not the keyframe it snapped to), paused, so you can see and fine-tune the cut you set instead of
   starting from 0:00 each time. A video with no intro-end still opens at the start.
+- **Pictures of MP4 and MOV videos are drawn a little faster.** A hover picture, a Bulk Cut chip and a profile picture no longer wait for
+  ffmpeg to analyse the first frames of the file, when the file starts at time 0 (nearly every phone and camera clip): 0.23 s to 0.21 s
+  for a chip of a 4K H.264 video, a ten-picture sweep of the scrub bar 2.8 s to 2.5 s (one run on a test machine). A file that starts
+  later (the first part of a split, an offset MOV, a transport stream named .mp4) is grabbed as before, and a picture that does not come
+  out is asked for again the old way, so the pictures of ordinary MP4 and MOV files are the same ones as before.
+- **The piece an Exact cut re-encodes is made 1.5 to 1.9 times faster.** Exact re-encodes the few seconds between your cut and the
+  next keyframe and copies the rest. That piece is now encoded with x264's `veryfast` setting at a quality factor chosen so that
+  it scores no more than half a decibel below the old piece (it scored equal or better on every kind of test video measured: plain,
+  4:4:4, 10-bit, textured and screen-like; only a picture of two flat levels, which the old piece copies almost exactly, can score
+  lower, and it stays far above anything the eye can tell apart), and its profile is never lower than the video's own. On a 4K test video: 1.59 s to 0.90 s at 10.5 s, 5.23 s to 3.00 s for a 7.5-second
+  piece in a video with a 10-second keyframe gap. The piece is about half as large again, which does not matter at this length. The
+  batch bar and *~Ns left* weigh the piece accordingly.
+- **The profile hover card shows the picture at its own size and says where the profile cuts.** The card was a
+  fixed 320 pixels, so a 640-pixel picture showed at half its size. It now follows the picture — one picture pixel
+  per screen pixel, from 320 up to 640 pixels wide, a 4:3 or portrait picture whole with bars — and states the cut
+  in words at a readable size: *Intro  cuts at 00:32.0* / *none — keeps from the start*, *Outro  cuts 01:30.0 before
+  the end* / *none — keeps to the end*, with the times in gold.
+- **Cut profiles are a bar you click, not a dropdown you open.** Profiles can carry a picture, and the
+  old picker hid every one of them behind a closed list — so you chose by name and only saw the picture
+  afterwards. They now sit in a bar you can see at a glance; click one to select it, and the
+  *Apply to selected* / *Apply to all* buttons work exactly as before. Clicking a profile only selects
+  it — it never applies anything on its own, because applying rewrites cut points — *Apply to all* rewrites every ticked row.
+- **The profiles bar shows your profiles instead of hiding them.** The bar takes the **full width** of
+  its row and the profile chips **wrap onto new lines** instead of running off its edge — hiding them
+  would defeat the point of showing pictures at all. The buttons that act on a profile sit on their
+  **own row underneath**, where they get the full width too and wrap in turn instead of being squeezed by
+  whatever the bar left them.
+- **…and a long profile list still cannot push Run off the screen.** The bar lives in the header, and a
+  wrap with no limit grows the header by 154px on a small window and pushes **Run 74px off-screen**. So
+  the chip list is bounded at two rows and scrolls **downward** past that — "too many profiles" degrades
+  into scrolling, on the axis where it costs nothing. A single 300-character profile name can no longer
+  take a whole row to itself either.
+- **The Bulk Cut footer has room to breathe.** Eight controls and three status notes had ended up on one
+  line, added a feature at a time, so the row you use to arm the irreversible options was the most
+  crowded thing on the screen. The output options now get their own full-width row above the buttons,
+  and the three destructive ones — *Replace originals*, *Auto-delete originals*, *and empty bin* — sit
+  together at the end instead of being interleaved with the ordinary settings. Nothing moved that you
+  press: Run stays where it was, and *Delete originals* stays at the far opposite end from it.
 
 ### Fixed
 - **A batch bigger than the Recycle Bin no longer loses its first originals.** Windows makes room by deleting the oldest
@@ -132,108 +228,6 @@ goal; `0.1.0` is the first end-to-end, shippable cut.
   so a seek to the row's intro-end was sent too early and the playhead jumped back to 0:00. Separately, the preview could stay
   empty when a video was chosen in the few milliseconds after the previous one finished loading: it now asks again, and says so if
   it still cannot open the video.
-
-## [1.3.0] - 2026-12-04
-
-The first release since 1.1.0. It also carries everything listed under 1.2.0 below, which was prepared on 2026-09-02 but never published.
-
-### Added
-- **Run in Bulk Cut can be pressed while videos are still scanning.** The run waits for the videos it will cut — the status
-  line says `Waiting for scans… (N left)` and Cancel stops it — then starts by itself. It cuts the ticked videos that had a cut
-  when you pressed Run; one given a cut while it waits, or added then, is left for the next Run, and the summary says so. A video
-  whose scan shows it cannot be cut is left out with its reason on the row. Exact cut, Replace originals and Overwrite cannot be
-  changed while a run waits or runs.
-- **The Bulk Cut Profiles card folds to its title line, and stays that way.** Click **Profiles** (the chevron beside it) and the
-  card shrinks to one line, *▸ Profiles · 3 saved*, so the preview and the list get the height back; click it again and everything
-  is as before. The app remembers the choice for next time, a first launch shows the card open, and nothing but your click ever
-  folds or opens it. A Save box that is open when you fold is closed without saving. The profiles, their pictures and the buttons
-  themselves are unchanged.
-- **Applying a profile re-takes its small picture at full size.** Most profiles saved by older versions have
-  64–96-pixel pictures. When you apply such a profile, the app now grabs a new 640-pixel picture from the video you
-  applied it to, at the profile's intro cut, and says so under the apply line — *Picture for "…" re-taken at full
-  size from episode01.mkv — the old one is kept*, with a **Show old picture** button. The old picture is never lost:
-  it is copied to `%LOCALAPPDATA%\VideoSplitJoiner\profile-thumbs\replaced` first. A picture that is already sharp
-  (320 pixels or wider), one that cannot be read, and a profile with no picture are never touched, and nothing but an
-  apply ever re-takes. On an existing library the hover cards grow as their pictures are re-taken.
-- **Bulk Cut can clear its own list after a clean batch.** A new **Auto-clear list** checkbox, just before
-  *Replace originals*, takes every video the batch trimmed out of the list once it completes with no failures, so
-  the list is ready for the next set — and unlike *Clear all*, it keeps the batch's report on screen: what was
-  trimmed, what went to the Recycle Bin, and a working **Open folder**. The report also says what the rows used to:
-  `Cleared 3 from the list — their originals are still on disk` when you keep originals, and which videos Exact cut
-  had to cut on a keyframe instead. Videos that were not in the run stay, and so does — with Auto-delete on — an
-  original another program was holding, unticked so the next Run leaves it alone; pressing ✕ Delete originals on it
-  adds the result to the report instead of replacing it. A batch with any failure clears nothing. Off by default;
-  remembered. (Its first version kept every row whose original was still on disk, which in the default mode meant it
-  cleared nothing — reported as T-183, fixed by T-185 before release.)
-- **Hover a profile to see its picture properly.** The profile chips show their picture at 28 pixels,
-  which is too small to tell two frames of the same show apart — so choosing by picture, which is why the
-  bar exists at all, only half worked. Hovering a profile now opens a card showing the picture at **320
-  pixels**, with the profile's full name (the chip trims it) and the intro/outro it would apply. It waits
-  a moment before appearing, so sweeping across the bar does not flash cards at you, and it stays up as
-  long as you keep the cursor there instead of vanishing after five seconds. A profile with no picture
-  still gets a card — just the name and its values, with no empty frame.
-- **Profile pictures are now all stored at the same size.** Pictures captured from a video were saved at
-  96 pixels wide while pictures you *uploaded* were stored at whatever size they happened to be — on this
-  machine, six of eleven were 64 pixels — so how sharp a profile looked depended on how its picture had
-  been made, with nothing explaining why. Every route now stores at 320. Pictures already smaller are left
-  exactly as they are rather than being blown up, and existing profiles keep what they have.
-- **Split can reclaim its source file.** A split *multiplies* disk usage — cutting a 4 GB recording into
-  six parts leaves 8 GB where 4 GB was, and the source is the one file you no longer want. Bulk Cut could
-  already clean up after itself; Split now can too. A **Delete original** button appears once the split
-  finishes, names the file and its size, and sends it to the Recycle Bin — never a permanent delete.
-  It is offered **only when every part the split produced is on disk and non-empty**: if any part is
-  missing or empty, the source is the only copy of that footage left, so nothing is deleted and the app
-  says so. It sits at the far opposite end of the row from Run, so it never appears under the cursor of
-  someone pressing Run.
-- **Split can do it automatically too**, with the same two checkboxes Bulk Cut has: *Auto-delete source*
-  and, behind it, *and empty bin*. Both are off by default and remembered separately from Bulk Cut's —
-  arming one screen never arms the other. A split that produced an incomplete set of parts still deletes
-  nothing, the second box cannot be armed on its own, arming it asks once and says that emptying the bin
-  removes files other programs deleted too, and turning auto-delete back off disarms it again. The
-  footer says in red what is armed *before* you press Run — and says "Recycle Bin" rather than
-  "permanent" while it is still recoverable.
-
-### Changed
-- **Pictures of MP4 and MOV videos are drawn a little faster.** A hover picture, a Bulk Cut chip and a profile picture no longer wait for
-  ffmpeg to analyse the first frames of the file, when the file starts at time 0 (nearly every phone and camera clip): 0.23 s to 0.21 s
-  for a chip of a 4K H.264 video, a ten-picture sweep of the scrub bar 2.8 s to 2.5 s (one run on a test machine). A file that starts
-  later (the first part of a split, an offset MOV, a transport stream named .mp4) is grabbed as before, and a picture that does not come
-  out is asked for again the old way, so the pictures of ordinary MP4 and MOV files are the same ones as before.
-- **The piece an Exact cut re-encodes is made 1.5 to 1.9 times faster.** Exact re-encodes the few seconds between your cut and the
-  next keyframe and copies the rest. That piece is now encoded with x264's `veryfast` setting at a quality factor chosen so that
-  it scores no more than half a decibel below the old piece (it scored equal or better on every kind of test video measured: plain,
-  4:4:4, 10-bit, textured and screen-like; only a picture of two flat levels, which the old piece copies almost exactly, can score
-  lower, and it stays far above anything the eye can tell apart), and its profile is never lower than the video's own. On a 4K test video: 1.59 s to 0.90 s at 10.5 s, 5.23 s to 3.00 s for a 7.5-second
-  piece in a video with a 10-second keyframe gap. The piece is about half as large again, which does not matter at this length. The
-  batch bar and *~Ns left* weigh the piece accordingly.
-- **The profile hover card shows the picture at its own size and says where the profile cuts.** The card was a
-  fixed 320 pixels, so a 640-pixel picture showed at half its size. It now follows the picture — one picture pixel
-  per screen pixel, from 320 up to 640 pixels wide, a 4:3 or portrait picture whole with bars — and states the cut
-  in words at a readable size: *Intro  cuts at 00:32.0* / *none — keeps from the start*, *Outro  cuts 01:30.0 before
-  the end* / *none — keeps to the end*, with the times in gold.
-- **Cut profiles are a bar you click, not a dropdown you open.** Profiles can carry a picture, and the
-  old picker hid every one of them behind a closed list — so you chose by name and only saw the picture
-  afterwards. They now sit in a bar you can see at a glance; click one to select it, and the
-  *Apply to selected* / *Apply to all* buttons work exactly as before. Clicking a profile only selects
-  it — it never applies anything on its own, because applying rewrites cut points — *Apply to all* rewrites every ticked row.
-- **The profiles bar shows your profiles instead of hiding them.** The bar takes the **full width** of
-  its row and the profile chips **wrap onto new lines** instead of running off its edge — hiding them
-  would defeat the point of showing pictures at all. The buttons that act on a profile sit on their
-  **own row underneath**, where they get the full width too and wrap in turn instead of being squeezed by
-  whatever the bar left them.
-- **…and a long profile list still cannot push Run off the screen.** The bar lives in the header, and a
-  wrap with no limit grows the header by 154px on a small window and pushes **Run 74px off-screen**. So
-  the chip list is bounded at two rows and scrolls **downward** past that — "too many profiles" degrades
-  into scrolling, on the axis where it costs nothing. A single 300-character profile name can no longer
-  take a whole row to itself either.
-- **The Bulk Cut footer has room to breathe.** Eight controls and three status notes had ended up on one
-  line, added a feature at a time, so the row you use to arm the irreversible options was the most
-  crowded thing on the screen. The output options now get their own full-width row above the buttons,
-  and the three destructive ones — *Replace originals*, *Auto-delete originals*, *and empty bin* — sit
-  together at the end instead of being interleaved with the ordinary settings. Nothing moved that you
-  press: Run stays where it was, and *Delete originals* stays at the far opposite end from it.
-
-### Fixed
 - **The right end of the scrub bar shows a picture.** Hovering the very end of the bar asked for the picture at the end of the file,
   where a video has no frame, so the popup stayed empty and ffmpeg ran twice for nothing (a 12-second test video: no picture and two
   runs at the end; now the picture of its last second, in one run). The hover now asks for the last tenth of a second before the end,
