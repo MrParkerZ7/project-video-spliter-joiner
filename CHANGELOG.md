@@ -8,6 +8,9 @@ goal; `0.1.0` is the first end-to-end, shippable cut.
 ## [Unreleased]
 
 ### Fixed
+- **Splitting an open-GOP `.mp4`, `.mov` or `.mkv` into all its parts keeps every picture.** On such a video (many H.265 files, some
+  H.264), the last few pictures before a cut could be in no part, and the split was still reported done. The picture at such a cut is
+  now in both parts. A file with two video streams, or one encoded with intra refresh, is not yet covered.
 - **A lossless part of a `.ts` or `.m2ts` starts where you cut.** On many such files (open-GOP H.264 or H.265), every part after the
   first, and every Bulk Cut row, could begin a few seconds late, or come out with sound only, and was still reported done.
 - **A lossless part of an `.avi` or `.flv` starts where you cut.** On most such files with B-frames, every part after the first, and

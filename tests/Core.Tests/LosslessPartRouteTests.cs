@@ -26,7 +26,7 @@ public sealed class LosslessPartRouteTests : IDisposable
 
     private const string Mp4 = "mov,mp4,m4a,3gp,3g2,mj2";
     private const string Mkv = "matroska,webm";
-    private const string Unchecked = "Some sound beside a cut may be missing: the video could not be checked.";
+    private const string Unchecked = "Some pictures or sound beside a cut may be missing: the video could not be checked.";
 
     private static readonly IReadOnlyList<TimeSpan> Grid = Enumerable.Range(0, 10).Select(i => S(i)).ToList();
 
@@ -280,6 +280,49 @@ public sealed class LosslessPartRouteTests : IDisposable
 
         runner.Runs.Should().HaveCount(runs);
         result.Warnings.Should().BeEmpty();
+    }
+
+    // serves-spec: SPEC-001#I82 - T-372: a cut with leading pictures, however late in the file, takes the route: with or without sound, and
+    // on Matroska, whose lag the scan has.
+    [Trait("serves-spec", "SPEC-001")]
+    [Theory]
+    [InlineData(Mp4, ".mp4", true)]
+    [InlineData(Mp4, ".mp4", false)]
+    [InlineData(Mkv, ".mkv", true)]
+    public async Task AllParts_LeaveTheMuxer_WhenACutHasLeadingPictures(string container, string extension, bool sound)
+    {
+        var info = Info(container);
+        var probe = new Probe(sound ? info : info with { AudioStreams = Array.Empty<StreamInfo>() })
+        {
+            Edge = cut => new KeyframeEdge(TimeSpan.Zero, cut == S(6)),
+            Points = Grid.Select(k => new KeyframeSeekPoint(k, k)).ToList(),
+        };
+
+        var (runner, result) = await SplitAsync(probe, parts: null, extension);
+
+        runner.Runs.Should().HaveCount(3);
+        result.Warnings.Should().BeEmpty();
+    }
+
+    // serves-spec: SPEC-001#I82 - T-372: one cut that cannot be read is said, though the others could; and no sound means no lag matters.
+    [Trait("serves-spec", "SPEC-001")]
+    [Fact]
+    public async Task AllParts_SayACutThatCouldNotBeRead_AndAFileWithNoSoundIgnoresLag()
+    {
+        var half = new Probe(Info(Mp4)) { Edge = cut => cut == S(6) ? null : new KeyframeEdge(TimeSpan.Zero, false) };
+        var (runner, result) = await SplitAsync(half, parts: null);
+        runner.Runs.Should().ContainSingle();
+        result.Warnings.Should().ContainSingle().Which.Should().Be(Unchecked);
+
+        var unscanned = new Probe(Info(Mkv));
+        var (kept, said) = await SplitAsync(unscanned, parts: null, ".mkv");
+        kept.Runs.Should().ContainSingle();
+        said.Warnings.Should().ContainSingle().Which.Should().Be(Unchecked, "a Matroska cut's lag is only the scan's");
+
+        var silent = new Probe(Info(Mp4) with { AudioStreams = Array.Empty<StreamInfo>() }) { Edge = _ => new KeyframeEdge(S(9), false) };
+        var (one, quiet) = await SplitAsync(silent, parts: null);
+        one.Runs.Should().ContainSingle().Which.Tokens.Should().Contain("segment");
+        quiet.Warnings.Should().BeEmpty();
     }
 
     // serves-spec: SPEC-001#I82 - the scan's own decoding times answer where it has them (Matroska), and no delay asks nothing.

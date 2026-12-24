@@ -221,7 +221,8 @@ public sealed class SplitEngine : ISplitEngine
             // stored before the video) a part cannot be cut at one, and the muxer is still the better of the two.
             var warnings = new List<string>(plan.Warnings);
             // T-371: the muxer starts a part at its keyframe's place in the file, after sound shown up to one lag later, so a set with a
-            // cut that lags is written one run a part, when every part's seek can be settled first.
+            // cut that lags is written one run a part, when every part's seek can be settled first. T-372: so is a set with a cut whose
+            // keyframe has leading pictures, which the muxer puts in the next part, where they cannot be decoded.
             var settled = new Dictionary<TimeSpan, SettledAim>();
             var muxer = isFullSet && (keyframes.Count == 0 || !SplitArgsBuilder.IsAsfContainer(ok.Info.Container))
                 && !await ReroutesFullSetAsync(req, ok.Info, keyframes, plan, settled, warnings, ct).ConfigureAwait(false);
@@ -649,7 +650,7 @@ public sealed class SplitEngine : ISplitEngine
     /// <summary>The most earlier keyframes a part's seek is tried at before the file's start (T-371).</summary>
     private const int MaxAimsBack = 8;
 
-    private const string UncheckedSetWarning = "Some sound beside a cut may be missing: the video could not be checked.";
+    private const string UncheckedSetWarning = "Some pictures or sound beside a cut may be missing: the video could not be checked.";
 
     /// <summary>
     /// True when the source's parts take <see cref="SplitArgsBuilder.PerSegmentSeek"/> (T-371): an MP4, QuickTime or Matroska file whose
@@ -761,9 +762,10 @@ public sealed class SplitEngine : ISplitEngine
     }
 
     /// <summary>
-    /// T-371: whether an all-parts split is written one run a part instead of by the segment muxer: a cut lags more than
-    /// <see cref="MaxMuxerLag"/> and every part's aim is settled (into <paramref name="settled"/>). A set that stays on the muxer although a
-    /// cut lags, or because no cut could be checked, says so in <paramref name="warnings"/>.
+    /// T-371, T-372: whether an all-parts split is written one run a part instead of by the segment muxer: a cut lags more than
+    /// <see cref="MaxMuxerLag"/> (in a file with sound) or its keyframe has leading pictures (an open GOP), and every part's aim is settled
+    /// (into <paramref name="settled"/>). Every cut is asked until one says yes: a file can have leading pictures at a late cut only. A set
+    /// that stays on the muxer although it should not, or with a cut that could not be checked, says so in <paramref name="warnings"/>.
     /// </summary>
     private async Task<bool> ReroutesFullSetAsync(
         SplitRequest req,
@@ -774,17 +776,18 @@ public sealed class SplitEngine : ISplitEngine
         List<string> warnings,
         CancellationToken ct)
     {
-        if (!TakesSeekRoute(req, info, keyframes) || info.VideoStreams[0].VideoDelay is not > 0 || info.AudioStreams.Count == 0)
+        if (!TakesSeekRoute(req, info, keyframes) || info.VideoStreams[0].VideoDelay is not > 0)
         {
             return false;
         }
 
         var path = req.InputPath;
-        IReadOnlyList<KeyframeSeekPoint>? points = _keyframeTimes is null
+        var hasSound = info.AudioStreams.Count > 0;
+        IReadOnlyList<KeyframeSeekPoint>? points = !hasSound || _keyframeTimes is null
             ? null
             : await AskAsync(() => _keyframeTimes.GetKeyframeSeekPointsAsync(path, ct)).ConfigureAwait(false);
-        var checkedCuts = 0;
-        var lags = false;
+        var unread = false;
+        var reroute = false;
         foreach (var cut in plan.InteriorSnappedCuts)
         {
             TimeSpan? lag = null;
@@ -797,27 +800,34 @@ public sealed class SplitEngine : ISplitEngine
                 }
             }
 
-            if (lag is null && !SplitArgsBuilder.IsMatroskaContainer(info.Container))
+            // The scan's lag settles it without reading the cut.
+            if (hasSound && lag > MaxMuxerLag)
             {
-                lag = (await AskAsync(() => _landing!.GetKeyframeEdgeAsync(path, cut, ct)).ConfigureAwait(false))?.Lag;
+                reroute = true;
+                break;
             }
 
-            if (lag is null)
+            var edge = await AskAsync(() => _landing!.GetKeyframeEdgeAsync(path, cut, ct)).ConfigureAwait(false);
+            if (edge is null)
             {
+                unread = true;
                 continue;
             }
 
-            checkedCuts++;
-            if (lag.Value > MaxMuxerLag)
+            // A Matroska edge's lag is not to be used (ISeekLandingProbe): with no lag from the scan, that cut's lag is not known.
+            var matroska = SplitArgsBuilder.IsMatroskaContainer(info.Container);
+            if (edge.HasLeadingPictures || (hasSound && lag is null && !matroska && edge.Lag > MaxMuxerLag))
             {
-                lags = true;
+                reroute = true;
                 break;
             }
+
+            unread |= hasSound && lag is null && matroska;
         }
 
-        if (!lags)
+        if (!reroute)
         {
-            if (checkedCuts == 0 && plan.InteriorSnappedCuts.Count > 0)
+            if (unread)
             {
                 warnings.Add(UncheckedSetWarning);
             }

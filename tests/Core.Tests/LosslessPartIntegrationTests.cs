@@ -385,6 +385,40 @@ public sealed class LosslessPartIntegrationTests : IClassFixture<LosslessBoundar
         }
     }
 
+    // serves-spec: SPEC-001#I82 - T-372 repro: a split into all parts of an open-GOP video. The segment muxer put the pictures stored after
+    // a cut's keyframe and shown before it into the next part, which cannot decode them: 57 of 60, reported done with no warning.
+    [Trait("serves-spec", "SPEC-001")]
+    [SkippableTheory]
+    [InlineData("x264", ".mp4", true)]
+    [InlineData("x264", ".mkv", true)]
+    [InlineData("x265", ".mp4", true)]
+    [InlineData("x265", ".mkv", true)]
+    [InlineData("x264", ".mp4", false)]
+    [InlineData("x264", ".mkv", false)]
+    public async Task AllPartsOfAnOpenGopFile_HoldEveryPicture_AndEachSoundPacketOnce(string codec, string extension, bool sound)
+    {
+        RequireBinaries();
+        var video = codec == "x264"
+            ? new[] { "-c:v", "libx264", "-x264-params", "open-gop=1:keyint=60:min-keyint=60:scenecut=0", "-pix_fmt", "yuv420p" }
+            : new[] { "-c:v", "libx265", "-x265-params", "keyint=60:min-keyint=60:scenecut=0:log-level=error", "-pix_fmt", "yuv420p", "-tag:v", "hvc1" };
+        var source = await MakeAsync("allopen" + extension, sound
+            ? Join(Picture(12), Tone(12), video, new[] { "-c:a", "aac" })
+            : Join(Picture(12), video));
+        var probe = Probe();
+        var plan = await PlanAsync(probe, source, 2, 4, 6);
+        plan.OpenAtEnd.Should().Contain(true, "precondition: a cut has leading pictures");
+
+        var result = await Engine(probe).SplitAsync(new SplitRequest(source, plan.Cuts, Path.Combine(_dir, "allopen")));
+
+        var wrong = new List<string>(result.Warnings);
+        for (var part = 1; part <= plan.Cuts.Count + 1; part++)
+        {
+            wrong.AddRange(await CheckAsync(plan, part, result.Segments[part - 1].Path));
+        }
+
+        wrong.Should().BeEmpty();
+    }
+
     // serves-spec: SPEC-001#I82 - a row on the route that replaces its original leaves the part in its place.
     [Trait("serves-spec", "SPEC-001")]
     [SkippableFact]
