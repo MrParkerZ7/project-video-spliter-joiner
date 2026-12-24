@@ -51,13 +51,18 @@ public static class SplitArgsBuilder
     /// boundary keyframe has, counted from the first keyframe's, sent as <c>-segment_frames</c> in place of the times, which the muxer
     /// could compare with nothing. Null for every other source.
     /// </param>
+    /// <param name="until">
+    /// T-348: where the PICTURE stops, counted from the format start, for a source that hides its end (<see cref="DropFrom"/>). Null: the
+    /// whole file. The sound is not touched: the demuxer itself ends it where the edit does.
+    /// </param>
     public static FfmpegArgs SegmentMuxer(
         string inputPath,
         IReadOnlyList<TimeSpan> interiorSnappedCuts,
         string outputPattern,
         TimeSpan segmentTimeDelta,
         bool keepHiddenStart = false,
-        IReadOnlyList<int>? segmentFrames = null)
+        IReadOnlyList<int>? segmentFrames = null,
+        TimeSpan? until = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(inputPath);
         ArgumentNullException.ThrowIfNull(interiorSnappedCuts);
@@ -94,6 +99,11 @@ public static class SplitArgsBuilder
         if (keepHiddenStart)
         {
             args.Raw("-avoid_negative_ts", "disabled");
+        }
+
+        if (until is { } stop)
+        {
+            args.Raw("-bsf:v:0", "noise=drop=" + DropFrom(stop));
         }
 
         return args
@@ -177,7 +187,8 @@ public static class SplitArgsBuilder
         string outputPath,
         TimeSpan? seekAnchor = null,
         TimeSpan seekLead = default,
-        bool keepHiddenStart = false)
+        bool keepHiddenStart = false,
+        TimeSpan? until = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(inputPath);
         ArgumentException.ThrowIfNullOrWhiteSpace(outputPath);
@@ -220,6 +231,11 @@ public static class SplitArgsBuilder
             args.Raw("-to", SplitPlanner.ToFfmpegSeconds(duration));
         }
 
+        if (until is { } stop)
+        {
+            args.Raw("-bsf:v:0", "noise=drop=" + DropFrom(stop - sourceStartTime - seekOffset));
+        }
+
         return args
             .Raw("-map", "0")
             .Raw("-c", "copy")
@@ -241,6 +257,7 @@ public static class SplitArgsBuilder
     /// null to read from the file's start. Not used for the first part.
     /// </param>
     /// <param name="end">E, the keyframe the next part starts on; null for the last part, which runs to the end.</param>
+    /// <param name="until">For the last part (<paramref name="end"/> null) of a file that hides its end, the time it stops at (T-348).</param>
     /// <param name="keepEnd">True when E has leading pictures (an open GOP): they cannot be decoded without E, which is kept with them.</param>
     public static FfmpegArgs PerSegmentSeek(
         string inputPath,
@@ -250,7 +267,8 @@ public static class SplitArgsBuilder
         bool keepEnd,
         TimeSpan sourceStartTime,
         string outputPath,
-        string? videoTimeBase = null)
+        string? videoTimeBase = null,
+        TimeSpan? until = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(inputPath);
         ArgumentException.ThrowIfNullOrWhiteSpace(outputPath);
@@ -312,6 +330,12 @@ public static class SplitArgsBuilder
             terms.Add(string.Create(CultureInfo.InvariantCulture, $"gte(pts*tb\\,{from:0.000000})"));
         }
 
+        // T-348: the last part of a file that hides its end.
+        if (end is null && until is { } stop)
+        {
+            terms.Add(DropFrom(Floored(stop - sourceStartTime) - zero));
+        }
+
         args.Raw("-map", "0")
             .Raw("-c", "copy");
         if (start is not null)
@@ -329,6 +353,13 @@ public static class SplitArgsBuilder
 
         return args.Output(outputPath);
     }
+
+    /// <summary>
+    /// T-348: the noise filter's term that drops the pictures from <paramref name="at"/> on, a time of the output, by DECODING time: a
+    /// picture a shown one is built from is decoded before it, so it is kept, and a few past the end with it.
+    /// </summary>
+    private static string DropFrom(TimeSpan at) =>
+        string.Create(CultureInfo.InvariantCulture, $"gte(dts*tb\\,{at.TotalSeconds - 0.001:0.000000})");
 
     /// <summary>The seconds of one tick of a stream's time base (<c>1/480</c>), or null when it is not known.</summary>
     private static double? TickOf(string? timeBase)
@@ -522,7 +553,10 @@ public static class SplitArgsBuilder
     /// the video starts (T-340), is before the video's own start. A difference under a millisecond is rounding.
     /// </summary>
     internal static bool HidesItsFirstPictures(MediaInfo info, TimeSpan? copyStart, string extension) =>
-        HidesPicturesBeforeItsStart(info, copyStart) && MovExtensions.Contains(extension, StringComparer.OrdinalIgnoreCase);
+        HidesPicturesBeforeItsStart(info, copyStart) && HidesHiddenFootage(extension);
+
+    /// <summary>True for an output name whose muxer can hide what is before a part's start (T-341, T-348).</summary>
+    internal static bool HidesHiddenFootage(string extension) => MovExtensions.Contains(extension, StringComparer.OrdinalIgnoreCase);
 
     /// <summary>
     /// The half of <see cref="HidesItsFirstPictures"/> that is about the source alone (T-347): an MP4 or QuickTime file whose picture,

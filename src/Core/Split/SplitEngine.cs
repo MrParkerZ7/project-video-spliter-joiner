@@ -45,6 +45,7 @@ public sealed class SplitEngine : ISplitEngine
     private readonly ISeekLandingProbe? _landing; // T-237: MediaProbe is one; a probe that is not leaves an MP4 seek at the keyframe, as before
     private readonly IHeadKeyframeProbe? _keyframeTimes; // T-371: the decoding times a scan already holds (Matroska, fragmented MP4, FLV)
     private readonly IKeyframePacketProbe? _packets; // T-330: which video packet each keyframe is, for an AVI the muxer cannot time
+    private readonly IHiddenEdgesProbe? _edges; // T-348: what an MP4 or QuickTime file hides at its end, and in its sound
     private readonly ErrorLogWriter _logWriter;
     private readonly IDiskSpaceProbe _diskProbe;
     private readonly IOriginalDisposer _originalDisposer;
@@ -103,6 +104,7 @@ public sealed class SplitEngine : ISplitEngine
         _landing = probe as ISeekLandingProbe;
         _keyframeTimes = probe as IHeadKeyframeProbe;
         _packets = probe as IKeyframePacketProbe;
+        _edges = probe as IHiddenEdgesProbe;
         _logWriter = logWriter ?? throw new ArgumentNullException(nameof(logWriter));
         _diskProbe = diskProbe ?? throw new ArgumentNullException(nameof(diskProbe));
         _originalDisposer = originalDisposer ?? throw new ArgumentNullException(nameof(originalDisposer));
@@ -152,11 +154,15 @@ public sealed class SplitEngine : ISplitEngine
         // T-340: where the segment muxer's time base starts, null when no keyframe is known.
         copyStart = keyframes.Count == 0 ? null : copyStart ?? keyframes[0];
 
+        // T-348: what the source's edit list hides. A keyframe in a hidden end is no place to cut: the part from it would show nothing.
+        var edges = await HiddenEdgesAsync(req.InputPath, ok.Info, ct).ConfigureAwait(false);
+        var cutKeyframes = edges?.HiddenFrom is { } hiddenFrom ? keyframes.Where(k => k < hiddenFrom).ToList() : keyframes;
+
         // --- Plan (pure): validate cuts, snap, build contiguous ranges. ---
         var plan = SplitPlanner.Plan(
             duration,
             req.CutPoints,
-            keyframes,
+            cutKeyframes,
             _probe.SnapToNearestKeyframe,
             averageGop,
             index => ResolveOutputPath(req, index),
@@ -220,6 +226,7 @@ public sealed class SplitEngine : ISplitEngine
             // delay (Windows' own encoder writes one) has none, so it came out as one file. Without a keyframe list (sound only, a cover
             // stored before the video) a part cannot be cut at one, and the muxer is still the better of the two.
             var warnings = new List<string>(plan.Warnings);
+            var hidden = HiddenIn(req, ok.Info, copyStart, edges, selected, plan.Segments.Count, warnings);
             // T-371: the muxer starts a part at its keyframe's place in the file, after sound shown up to one lag later, so a set with a
             // cut that lags is written one run a part, when every part's seek can be settled first. T-372: so is a set with a cut whose
             // keyframe has leading pictures, which the muxer puts in the next part, where they cannot be decoded.
@@ -227,9 +234,9 @@ public sealed class SplitEngine : ISplitEngine
             var muxer = isFullSet && (keyframes.Count == 0 || !SplitArgsBuilder.IsAsfContainer(ok.Info.Container))
                 && !await ReroutesFullSetAsync(req, ok.Info, keyframes, plan, settled, warnings, ct).ConfigureAwait(false);
             var produced = muxer
-                ? await ExtractAllViaSegmentMuxer(req, plan, ok.Info, copyStart, duration, tempDir, progress, partProgress, ct).ConfigureAwait(false)
+                ? await ExtractAllViaSegmentMuxer(req, plan, ok.Info, copyStart, hidden, duration, tempDir, progress, partProgress, ct).ConfigureAwait(false)
                 : await ExtractSelectedPerSegment(
-                    req, selected, plan.Segments.Count, fileDuration, ok.Info, keyframes, copyStart, settled, warnings,
+                    req, selected, plan.Segments.Count, fileDuration, ok.Info, keyframes, hidden, settled, warnings,
                     tempDir, progress, partProgress, ct).ConfigureAwait(false);
 
             // T-044: ffmpeg finished — entering the finalize phase (temp→move + verify each segment).
@@ -246,6 +253,61 @@ public sealed class SplitEngine : ISplitEngine
             // T-295: a part can still be held for a moment after a cancel.
             await TempSweep.DeleteAsync(tempDir, SweepDelay).ConfigureAwait(false);
         }
+    }
+
+    /// <summary>How the source's hidden footage is kept out of the parts.</summary>
+    /// <param name="KeepStart">The first part keeps its timestamps, so what is before the file's start stays hidden (T-341, T-348).</param>
+    /// <param name="Until">The source time the last part ends at, or null: it runs to the end of the file.</param>
+    private readonly record struct Hidden(bool KeepStart, TimeSpan? Until);
+
+    /// <summary>What an MP4 or QuickTime source's edit list hides (T-348), or null: another container, or it cannot be said.</summary>
+    private async Task<HiddenEdges?> HiddenEdgesAsync(string path, MediaInfo info, CancellationToken ct) =>
+        _edges is null || !SplitArgsBuilder.IsMovContainer(info.Container)
+            ? null
+            : await AskAsync(() => _edges.GetHiddenEdgesAsync(path, info.StartTime + info.Duration, ct)).ConfigureAwait(false);
+
+    /// <summary>
+    /// T-348: what the source hides, and what of it the parts can hide as well; the rest is said in <paramref name="warnings"/>. An MP4
+    /// or QuickTime edit list is the only thing that hides footage: before the start (pictures T-341, sound alone here), and after the end,
+    /// where the last part's picture is then ended on the first hidden picture's time. A video that is also delayed by an empty edit keeps showing
+    /// what it hides between 0 and its start, which no muxer option can express.
+    /// </summary>
+    private static Hidden HiddenIn(
+        SplitRequest req,
+        MediaInfo info,
+        TimeSpan? copyStart,
+        HiddenEdges? edges,
+        IReadOnlyList<SelectedSegment> selected,
+        int planPartCount,
+        List<string> warnings)
+    {
+        var ext = GetOutputExtension(req);
+        var keepStart = SplitArgsBuilder.HidesItsFirstPictures(info, copyStart, ext);
+        var first = selected.Any(s => s.OneBasedIndex == 1);
+        var last = selected.Any(s => s.OneBasedIndex == planPartCount);
+
+        if (first && info.VideoStreams.Count > 0 && info.VideoStreams[0].StartTime is { } videoStart
+            && SplitArgsBuilder.HidesPicturesBeforeItsStart(info, copyStart))
+        {
+            var shown = videoStart - (copyStart!.Value > TimeSpan.Zero ? copyStart.Value : TimeSpan.Zero);
+            // Under one frame there is nothing to see.
+            var frame = info.VideoStreams[0].FrameRate is > 0 and var fps ? TimeSpan.FromSeconds(1 / fps) : TimeSpan.FromSeconds(0.04);
+            if (shown >= frame && videoStart >= frame)
+            {
+                warnings.Add(string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"Part 1 also shows about {shown.TotalSeconds:0.###} s that the video hides before its start: it starts late, and the hidden pictures cannot stay hidden."));
+            }
+        }
+
+        if (edges is null)
+        {
+            return new Hidden(keepStart, null);
+        }
+
+        keepStart |= edges.SoundBeforeStart && SplitArgsBuilder.HidesHiddenFootage(ext);
+
+        return new Hidden(keepStart, last ? edges.HiddenFrom : null);
     }
 
     /// <summary>
@@ -342,6 +404,7 @@ public sealed class SplitEngine : ISplitEngine
         SplitPlan plan,
         MediaInfo info,
         TimeSpan? copyStart,
+        Hidden hidden,
         TimeSpan duration,
         string tempDir,
         IProgress<double>? progress,
@@ -368,8 +431,8 @@ public sealed class SplitEngine : ISplitEngine
             : null;
 
         var args = SplitArgsBuilder.SegmentMuxer(
-            FfmpegInputPath(req), segmentTimes, tempPattern, delta, SplitArgsBuilder.HidesItsFirstPictures(info, copyStart, ext),
-            segmentFrames);
+            FfmpegInputPath(req), segmentTimes, tempPattern, delta, hidden.KeepStart, segmentFrames,
+            hidden.Until is { } until ? until - info.StartTime : null);
         AssertCopyInvariant(args);
 
         // T-069: the muxer stays a SINGLE ffmpeg pass. The runner reports one monotonic overall
@@ -468,7 +531,7 @@ public sealed class SplitEngine : ISplitEngine
         TimeSpan fileDuration,
         MediaInfo info,
         IReadOnlyList<TimeSpan> keyframes,
-        TimeSpan? copyStart,
+        Hidden hidden,
         Dictionary<TimeSpan, SettledAim> settled,
         List<string> warnings,
         string tempDir,
@@ -479,7 +542,6 @@ public sealed class SplitEngine : ISplitEngine
         var ext = GetOutputExtension(req);
         var sourceStartTime = info.StartTime;
         var firstVideoIsCover = info.VideoStreams.Count > 0 && info.VideoStreams[0].IsCoverPicture;
-        var keepHiddenStart = SplitArgsBuilder.HidesItsFirstPictures(info, copyStart, ext);
         var produced = new List<(PlannedSegment, string)>(selected.Count);
 
         for (var i = 0; i < selected.Count; i++)
@@ -494,6 +556,7 @@ public sealed class SplitEngine : ISplitEngine
             // parts pass their explicit snapped end. Either way the boundaries are keyframe-snapped so
             // the -c copy is clean.
             TimeSpan? end = sel.IsFinalPart ? null : planned.SnappedEnd;
+            var until = sel.IsFinalPart ? hidden.Until : null; // T-348
 
             // T-339: the part planned from 0 is read from the file's start, whatever the format start is: no seek, no lead.
             var fromFileStart = planned.SnappedStart <= TimeSpan.Zero;
@@ -508,7 +571,7 @@ public sealed class SplitEngine : ISplitEngine
             // T-371: MP4, QuickTime and Matroska parts take the input seek that drops by the time shown; the rest, and a part whose
             // seek cannot be checked, keep the -to command below.
             var routed = await SeekRouteAsync(
-                req, info, keyframes, planned, sel.OneBasedIndex, end, settled, tempFile, warnings, ct).ConfigureAwait(false);
+                req, info, keyframes, planned, sel.OneBasedIndex, end, until, settled, tempFile, warnings, ct).ConfigureAwait(false);
             TimeSpan? anchor = null;
             var lead = TimeSpan.Zero;
             FfmpegArgs args;
@@ -530,7 +593,7 @@ public sealed class SplitEngine : ISplitEngine
                     lead = await TransportStreamLeadAsync(req.InputPath, info, planned.SnappedStart, keyframes, ct).ConfigureAwait(false);
                 }
                 args = SplitArgsBuilder.PerSegment(
-                    FfmpegInputPath(req), planned.SnappedStart, end, sourceStartTime, tempFile, anchor, lead, keepHiddenStart);
+                    FfmpegInputPath(req), planned.SnappedStart, end, sourceStartTime, tempFile, anchor, lead, hidden.KeepStart, until);
             }
 
             if (SplitArgsBuilder.IsAsfContainer(info.Container) && keyframes.Count > 0 && sel.OneBasedIndex > 1)
@@ -569,7 +632,7 @@ public sealed class SplitEngine : ISplitEngine
 
             if (result.WroteNoVideo(firstVideoIsCover) && (routed is not null || anchor is not null || lead > SplitArgsBuilder.SeekRounding || lead < TimeSpan.Zero))
             {
-                args = SplitArgsBuilder.PerSegment(FfmpegInputPath(req), planned.SnappedStart, end, sourceStartTime, tempFile);
+                args = SplitArgsBuilder.PerSegment(FfmpegInputPath(req), planned.SnappedStart, end, sourceStartTime, tempFile, until: until);
                 AssertCopyInvariant(args);
                 result = await _runner.RunAsync(args, reportedDuration, runProgress, ct).ConfigureAwait(false);
                 ThrowIfFailed(result, args);
@@ -674,6 +737,7 @@ public sealed class SplitEngine : ISplitEngine
         PlannedSegment planned,
         int oneBasedIndex,
         TimeSpan? end,
+        TimeSpan? until,
         Dictionary<TimeSpan, SettledAim> settled,
         string tempFile,
         List<string> warnings,
@@ -717,7 +781,7 @@ public sealed class SplitEngine : ISplitEngine
         }
 
         return SplitArgsBuilder.PerSegmentSeek(
-            FfmpegInputPath(req), start, aim, end, keepEnd, info.StartTime, tempFile, info.VideoStreams[0].TimeBase);
+            FfmpegInputPath(req), start, aim, end, keepEnd, info.StartTime, tempFile, info.VideoStreams[0].TimeBase, until);
     }
 
     /// <summary>

@@ -8,6 +8,9 @@ goal; `0.1.0` is the first end-to-end, shippable cut.
 ## [Unreleased]
 
 ### Fixed
+- **A trimmed `.mp4` or `.mov` no longer brings back what it hides.** The last part of a split could show footage that the file's own
+  trim hides after its end, and part 1 could play hidden sound. Both now stay hidden (up to 3 pictures past the end can still show). A
+  video that also starts late cannot hide its cut beginning; the result says how much shows.
 - **Splitting an open-GOP `.mp4`, `.mov` or `.mkv` into all its parts keeps every picture.** On such a video (many H.265 files, some
   H.264), the last few pictures before a cut could be in no part, and the split was still reported done. The picture at such a cut is
   now in both parts. A file with two video streams, or one encoded with intra refresh, is not yet covered.

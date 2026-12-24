@@ -68,7 +68,7 @@ public interface IMediaProbe
 public sealed record KeyframeScanCall(Task<IReadOnlyList<TimeSpan>> Keyframes, Task Ended);
 
 /// <inheritdoc cref="IMediaProbe" />
-public sealed class MediaProbe : IMediaProbe, IVideoFrameProbe, ISeekLandingProbe, IHeadKeyframeProbe, IClipHeadProbe, ISoundPacketProbe, IKeyframePacketProbe
+public sealed class MediaProbe : IMediaProbe, IVideoFrameProbe, ISeekLandingProbe, IHeadKeyframeProbe, IClipHeadProbe, ISoundPacketProbe, IKeyframePacketProbe, IHiddenEdgesProbe
 {
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
@@ -1007,6 +1007,85 @@ public sealed class MediaProbe : IMediaProbe, IVideoFrameProbe, ISeekLandingProb
 
         times.Sort();
         return times.AsReadOnly();
+    }
+
+    /// <summary>
+    /// Hidden sound no longer than this is an encoder's priming, not footage (T-348): AAC at 22.05 kHz primes 0.046 s. The priming of a
+    /// lower rate is longer (0.128 s at 8 kHz), and keeping that hidden too is as right.
+    /// </summary>
+    private static readonly TimeSpan HiddenPriming = TimeSpan.FromSeconds(0.05);
+
+    /// <inheritdoc />
+    public async Task<HiddenEdges?> GetHiddenEdgesAsync(string path, TimeSpan end, CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
+        {
+            return null;
+        }
+
+        // The first packets of every sound track: what an edit list hides before the start is stored there, flagged D (discard).
+        var sound = await ReadFlaggedPacketsAsync(path, "a", "%+#64", ct).ConfigureAwait(false);
+        var lastSecond = end - TimeSpan.FromSeconds(1);
+        var video = await ReadFlaggedPacketsAsync(
+            path,
+            "v:0",
+            string.Create(CultureInfo.InvariantCulture, $"{Math.Max(0, lastSecond.TotalSeconds):0.######}%"),
+            ct).ConfigureAwait(false);
+        // A video that ends well before the sound leaves nothing shown in that last second: read it whole.
+        if (video is not null && !video.Any(p => !p.Hidden))
+        {
+            video = await ReadFlaggedPacketsAsync(path, "v:0", "0%", ct).ConfigureAwait(false);
+        }
+
+        if (sound is null || video is null)
+        {
+            return null;
+        }
+
+        var shown = video.Where(p => !p.Hidden).Select(p => p.Time).DefaultIfEmpty(TimeSpan.MaxValue).Max();
+        var tail = video.Where(p => p.Hidden && p.Time > shown).Select(p => p.Time).ToList();
+        TimeSpan? from = tail.Count > 0 ? tail.Min() : null;
+        if (video.Any(p => !p.Hidden && p.Decoded >= from))
+        {
+            from = null;
+        }
+
+        return new HiddenEdges(sound.Any(p => p.Hidden && p.Time < -HiddenPriming), from);
+    }
+
+    private async Task<IReadOnlyList<(TimeSpan Time, TimeSpan Decoded, bool Hidden)>?> ReadFlaggedPacketsAsync(
+        string path, string streams, string interval, CancellationToken ct)
+    {
+        var args = FfmpegArgs.ForFfprobe()
+            .Raw(
+                "-v", "error",
+                "-select_streams", streams,
+                "-read_intervals", interval,
+                "-show_entries", "packet=pts_time,dts_time,flags",
+                "-print_format", "json")
+            .Input(path);
+
+        FfprobePacketsRoot? root;
+        try
+        {
+            root = JsonDeserialize<FfprobePacketsRoot>(await _ffprobe.RunJsonAsync(args, ct).ConfigureAwait(false));
+        }
+        catch (Exception ex) when (ex is FfprobeException or JsonException)
+        {
+            return null;
+        }
+
+        var packets = new List<(TimeSpan, TimeSpan, bool)>();
+        foreach (var packet in root?.Packets ?? new List<FfprobePacket>())
+        {
+            if (TryParseSeconds(packet.PtsTime, out var time))
+            {
+                var decoded = TryParseSeconds(packet.DtsTime, out var dts) ? dts : time;
+                packets.Add((time, decoded, packet.Flags?.Contains('D') == true));
+            }
+        }
+
+        return packets;
     }
 
     /// <summary>How many leading bytes of a keyframe packet are read for its NAL units (parameter sets and SEI come before the slice).</summary>
