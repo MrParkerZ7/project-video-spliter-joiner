@@ -19,6 +19,8 @@ goal; `0.1.0` is the first end-to-end, shippable cut.
 - **An Exact cut of an `.mp4` or `.mov` from a camera or an editor comes out whole.** When the video kept its time on another clock than
   ffmpeg's own (90 kHz, 30000 or QuickTime's 600 are common), everything after the first moments was stretched or squeezed, and the cut was
   still reported done.
+- **An Exact cut of an `.mp4` or `.mov` that ends in a quiet stretch stops where you set it.** On a screen recording, a camera clip or
+  slides, a cut that kept a middle could end with the first pictures of the next stretch, and was still reported done.
 - **A lossless part of an `.mp4`, `.mov` or `.mkv` holds its own pictures and sound.** On a video with stretches of few new pictures (a
   screen recording, a camera, slides), a part could open with seconds of the part before it, and splitting into all the parts could leave
   much of the sound unheard, with no warning. Parts of ordinary files also no longer run a couple of frames past their end. Where the

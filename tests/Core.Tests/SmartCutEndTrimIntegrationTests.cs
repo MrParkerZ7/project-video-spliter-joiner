@@ -775,6 +775,89 @@ public sealed class SmartCutEndTrimIntegrationTests : IClassFixture<LosslessBoun
         (await SmartCutJointIntegrity.DecodeAsync(dest)).Lines.Should().BeEmpty();
     }
 
+    // serves-spec: SPEC-001#I68 - T-357: the kept middle of an MP4 or QuickTime burst source. The joint's end is the output's -t, a
+    // decoding time, and the next burst's keyframe decodes before the end, so its first packets were copied. Start 0.3, End 19.9 holds
+    // the 51 source frames of the range (21 of the first burst, 30 of the second) and nothing of the third.
+    [Trait("serves-spec", "SPEC-001")]
+    [SkippableTheory]
+    [InlineData("burst300", 19.9)]
+    [InlineData("burst300mov", 19.9)]
+    [InlineData("burst300vo", 19.9)]
+    [InlineData("burst300", 20.0)]
+    public async Task AKeptMiddle_OfAnMp4OrQuickTimeBurstSource_HoldsNothingOfTheNextBurst(string shape, double end)
+    {
+        RequireBinaries();
+        var src = await _fx.GetAsync(shape);
+        var probe = Probe();
+        var dest = Path.Combine(_dir, "t357", $"middle-{end}{Path.GetExtension(src)}");
+
+        var result = await new SmartCutEngine(new FfmpegRunner(Locator()), probe).CutAsync(src, S(0.3), S(end), dest);
+
+        result.FellBack.Should().BeFalse(result.FallbackReason);
+        var frames = (await probe.GetVideoFrameTimesAsync(dest, TimeSpan.Zero, S(30)))!;
+        frames.Should().HaveCount(51, "the source's frames of [0.3, End) and no frame of the burst at 20 s");
+        frames[^1].Should().BeLessThan(S(12), "the last picture is the second burst's, about 10.6 s into the cut");
+        if (shape != "burst300vo")
+        {
+            var wanted = await SmartCutJointTiming.SourceAudioHashesAsync(src, 0, 0.3, end);
+            (await SmartCutJointTiming.AudioPacketHashesAsync(dest, 0)).Select(p => p.Hash).Should().Equal(wanted, "the sound is the source's own packets of the range");
+        }
+
+        (await SmartCutJointIntegrity.DecodeAsync(dest)).Lines.Should().BeEmpty();
+    }
+
+    // serves-spec: SPEC-001#I68 - T-357: on a constant-frame-rate B-frame file an end on a keyframe, or a frame before one, holds no
+    // picture of the GOP that starts there; one kept picture for each source frame of the range.
+    [Trait("serves-spec", "SPEC-001")]
+    [SkippableTheory]
+    [InlineData("bframes", 4.9667, 141)]
+    [InlineData("bframes", 5.0, 141)]
+    [InlineData("g50", 6.0, 140)]
+    public async Task AKeptMiddle_EndingAtAKeyframe_HoldsNothingOfTheGopThatStartsThere(string shape, double end, int expected)
+    {
+        RequireBinaries();
+        var src = await _fx.GetAsync(shape);
+        var probe = Probe();
+        var start = shape == "g50" ? 0.4 : 0.3;
+        var dest = Path.Combine(_dir, "t357", $"cfr-{shape}-{end}.mp4");
+
+        var result = await new SmartCutEngine(new FfmpegRunner(Locator()), probe).CutAsync(src, S(start), S(end), dest);
+
+        result.FellBack.Should().BeFalse(result.FallbackReason);
+        var frames = (await probe.GetVideoFrameTimesAsync(dest, TimeSpan.Zero, S(30)))!;
+        frames.Should().HaveCount(expected);
+        (await SmartCutJointIntegrity.DecodeAsync(dest)).Lines.Should().BeEmpty();
+    }
+
+    // serves-spec: SPEC-001#I68 - T-357, its review: a variable-frame-rate file with a picture 1 ms before the keyframe the cut ends
+    // on. That picture is inside the range, and others refer to it, so the joint's drop must not take it.
+    [Trait("serves-spec", "SPEC-001")]
+    [SkippableFact]
+    public async Task AKeptMiddle_KeepsThePictureShownOneMillisecondBeforeTheNextKeyframe()
+    {
+        RequireBinaries();
+        var src = Path.Combine(_dir, "near-idr.mp4");
+        var made = await new FfmpegRunner(Locator()).RunAsync(FfmpegArgs.ForFfmpeg()
+            .Raw("-y", "-loglevel", "error")
+            .Raw("-f", "lavfi", "-i", "testsrc2=size=320x240:rate=30:duration=8")
+            .Raw("-f", "lavfi", "-i", "sine=frequency=440:duration=8")
+            .Raw("-vf", "settb=1/90000,setpts='if(eq(N,119),3.999/TB,N/30/TB)'", "-fps_mode", "passthrough", "-enc_time_base", "1/90000")
+            .Raw("-c:v", "libx264", "-pix_fmt", "yuv420p", "-force_key_frames", "expr:eq(mod(n,60),0)", "-g", "60", "-keyint_min", "60")
+            .Raw("-sc_threshold", "0", "-bf", "3", "-x264-params", "b-adapt=0", "-video_track_timescale", "90000", "-c:a", "aac")
+            .Output(src));
+        made.ExitCode.Should().Be(0, made.StdErrText);
+        var probe = Probe();
+        var dest = Path.Combine(_dir, "t357", "near-idr.mp4");
+
+        var result = await new SmartCutEngine(new FfmpegRunner(Locator()), probe).CutAsync(src, S(0.3), S(4.0), dest);
+
+        result.FellBack.Should().BeFalse(result.FallbackReason);
+        var frames = (await probe.GetVideoFrameTimesAsync(dest, TimeSpan.Zero, S(30)))!;
+        frames.Should().HaveCount(111, "the source's pictures 9 to 119, the last of them 1 ms before the keyframe at 4 s");
+        frames[^1].TotalSeconds.Should().BeApproximately(3.699, 0.0005);
+        (await SmartCutJointIntegrity.DecodeAsync(dest)).Lines.Should().BeEmpty();
+    }
+
     // serves-spec: SPEC-001#I71 - a burst source the encoder gate refuses (MPEG-TS) never reaches the end trim: FellBack with
     // the gate's reason, the end snapped, zero runs (unchanged by T-280). The Matroska one is cut since T-352.
     [Trait("serves-spec", "SPEC-001")]

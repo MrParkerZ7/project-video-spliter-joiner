@@ -650,4 +650,26 @@ public sealed class SmartCutTests
             try { Directory.Delete(dir, recursive: true); } catch { /* best-effort */ }
         }
     }
+
+    // serves-spec: SPEC-001#I68 - T-357: the MP4 joint's drop from the next keyframe, with sound and without; with no next keyframe
+    // both commands are the ones they were.
+    [Fact]
+    public void TheJoint_DropsFromTheNextKeyframe_OnlyWhenGivenOne()
+    {
+        var info = H264Aac();
+        var start = TimeSpan.FromSeconds(0.5);
+        var next = TimeSpan.FromSeconds(20);
+        const string drop = @"noise=drop=gte((pts-startpts)*tb\,19.499900)";
+
+        var silent = SmartCutArgsBuilder.SilentJointCopy("list.txt", start, "out.mp4", next).ToList();
+        silent.Should().ContainInConsecutiveOrder("-c", "copy", "-bsf:v", drop);
+        JoinArgsBuilder.SatisfiesCopyInvariant(silent).Should().BeTrue();
+        SmartCutArgsBuilder.SilentJointCopy("list.txt", start, "out.mp4", null).ToList()
+            .Should().Equal(JoinArgsBuilder.ConcatCopy("list.txt", "out.mp4").ToList());
+
+        var withSound = SmartCutArgsBuilder.JointCopy("list.txt", "in.mp4", start, TimeSpan.FromSeconds(19), info, "out.mp4", next).ToList();
+        withSound.Should().ContainInConsecutiveOrder("-bsf:v", drop);
+        SmartCutArgsBuilder.JointCopy("list.txt", "in.mp4", start, TimeSpan.FromSeconds(19), info, "out.mp4").ToList()
+            .Should().NotContain("-bsf:v");
+    }
 }

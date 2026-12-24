@@ -636,8 +636,12 @@ public static class SmartCutArgsBuilder
     ///
     /// <code>
     /// -y -f concat -safe 0 -i &lt;list&gt; -ss &lt;start&gt; [-t &lt;length&gt;] -i &lt;source&gt; -map 0:0 -map 1:1 … -c copy -copypriorss 0
-    ///   [-t &lt;length&gt;] -map_chapters -1 &lt;output&gt;
+    ///   [-t &lt;length&gt;] [-bsf:v noise=drop=gte((pts-startpts)*tb\,X)] -map_chapters -1 &lt;output&gt;
     /// </code>
+    ///
+    /// <para><paramref name="nextKeyframe"/> is the first keyframe shown at or after the end, when it starts a closed GOP (T-357):
+    /// every picture shown from it on is dropped, since <c>-t</c> goes by decoding times and on a burst-style file the next
+    /// burst's first packets decode before the end. Null adds no drop.</para>
     ///
     /// <para><b>The end is the OUTPUT's <c>-t</c> (T-360),</b> and the list has no <c>outpoint</c>. The concat demuxer ends its
     /// source leg at the first packet of ANY stream at or past <c>outpoint</c>, so where a file stores its sound ahead of the
@@ -655,7 +659,13 @@ public static class SmartCutArgsBuilder
     /// chapters are written, as the concat alone wrote none.</para>
     /// </summary>
     public static FfmpegArgs JointCopy(
-        string listFilePath, string sourcePath, TimeSpan start, TimeSpan? length, MediaInfo info, string outputPath)
+        string listFilePath,
+        string sourcePath,
+        TimeSpan start,
+        TimeSpan? length,
+        MediaInfo info,
+        string outputPath,
+        TimeSpan? nextKeyframe = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(listFilePath);
         ArgumentException.ThrowIfNullOrWhiteSpace(sourcePath);
@@ -681,6 +691,7 @@ public static class SmartCutArgsBuilder
             args.Raw("-t", SplitPlanner.ToFfmpegSeconds(outputLength));
         }
 
+        DropFromNextGop(args, start, nextKeyframe, MovNextGopMargin);
         return args
             .Raw("-map_chapters", "-1")
             .Output(outputPath);
@@ -736,18 +747,60 @@ public static class SmartCutArgsBuilder
             args.Raw("-t", SplitPlanner.ToFfmpegSeconds(outputLength));
         }
 
-        if (nextKeyframe is { } next)
-        {
-            args.Raw("-bsf:v", string.Create(
-                System.Globalization.CultureInfo.InvariantCulture,
-                $"noise=drop=gte((pts-startpts)*tb\\,{(next - start - NextGopMargin).TotalSeconds:0.000000})"));
-        }
-
+        DropFromNextGop(args, start, nextKeyframe, NextGopMargin);
         return args
             .Raw("-map_chapters", "1")
             .Raw("-map_metadata", "1")
             .Output(outputPath);
     }
+
+    /// <summary>
+    /// The joint of an MP4 or QuickTime source with no sound (T-357): <see cref="JoinArgsBuilder.ConcatCopy"/> of
+    /// <paramref name="listFilePath"/>, whose <c>outpoint</c> is the end, plus the drop from <paramref name="nextKeyframe"/>
+    /// on: the list ends by decoding times, and on a burst-style file the next burst's first packets decode before the end.
+    /// With no <paramref name="nextKeyframe"/> it is that command unchanged.
+    /// </summary>
+    public static FfmpegArgs SilentJointCopy(string listFilePath, TimeSpan start, string outputPath, TimeSpan? nextKeyframe)
+    {
+        if (nextKeyframe is null)
+        {
+            return JoinArgsBuilder.ConcatCopy(listFilePath, outputPath);
+        }
+
+        ArgumentException.ThrowIfNullOrWhiteSpace(listFilePath);
+        ArgumentException.ThrowIfNullOrWhiteSpace(outputPath);
+
+        var args = FfmpegArgs.ForFfmpeg()
+            .Raw("-y")
+            .Raw("-f", "concat")
+            .Raw("-safe", "0")
+            .Input(listFilePath)
+            .Raw("-map", "0")
+            .Raw("-c", "copy");
+        DropFromNextGop(args, start, nextKeyframe, MovNextGopMargin);
+        return args.Output(outputPath);
+    }
+
+    /// <summary>
+    /// The joint's drop of every picture shown at or after <paramref name="nextKeyframe"/>, the first keyframe at or after the
+    /// end (T-352, T-357), in the output's own times, which are counted from <paramref name="start"/>. Null adds nothing.
+    /// </summary>
+    private static void DropFromNextGop(FfmpegArgs args, TimeSpan start, TimeSpan? nextKeyframe, TimeSpan margin)
+    {
+        if (nextKeyframe is { } next)
+        {
+            args.Raw("-bsf:v", string.Create(
+                System.Globalization.CultureInfo.InvariantCulture,
+                $"noise=drop=gte((pts-startpts)*tb\\,{(next - start - margin).TotalSeconds:0.000000})"));
+        }
+    }
+
+    /// <summary>
+    /// The MP4 and QuickTime joint's margin before the next keyframe's time (T-357): their times are exact to the tick, and a
+    /// picture of the kept GOP can be shown 1 ms before that keyframe (a variable or very high frame rate). With Matroska's
+    /// 2 ms such a picture was dropped, and the pictures that refer to it decoded wrong with no error line.
+    /// </summary>
+    private static readonly TimeSpan MovNextGopMargin = TimeSpan.FromMilliseconds(0.1);
 
     /// <summary>One <c>-map</c> per picture and sound stream, by index: the picture from input 0, the sound from input 1.</summary>
     private static void MapByIndex(FfmpegArgs args, MediaInfo info)

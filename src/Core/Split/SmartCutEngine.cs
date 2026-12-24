@@ -383,7 +383,11 @@ public sealed class SmartCutEngine : ISmartCutEngine
                 SmartCutArgsBuilder.RenderJointList(
                     headPath, headEndTime - plan.Start, inputPath, headEndTime, matroska || ok.Info.HasAudio ? null : plan.End, headFromZero: matroska),
                 ct).ConfigureAwait(false);
-            var drop = matroska && plan.End is { } cutEnd
+            // A Matroska joint drops everything shown from the next keyframe on (T-352). An MP4 or QuickTime joint does too (T-357):
+            // its end goes by decoding times as well, and on a burst-style file the next burst's keyframe decodes before the end.
+            // There the drop is made only with a probe to say the keyframe starts a closed GOP.
+            var bounded = matroska || (_frames is not null && SplitArgsBuilder.IsMovContainer(ok.Info.Container));
+            var drop = bounded && plan.End is { } cutEnd
                 ? await NextGopStartAsync(_frames, inputPath, ok.Info, keyframes, cutEnd, ct).ConfigureAwait(false)
                 : null;
 
@@ -396,8 +400,8 @@ public sealed class SmartCutEngine : ISmartCutEngine
                 ? SmartCutArgsBuilder.MatroskaJointCopy(
                     listPath, inputPath, plan.Start, plan.End - plan.Start, ok.Info, finalTemp, drop)
                 : ok.Info.HasAudio
-                    ? SmartCutArgsBuilder.JointCopy(listPath, inputPath, plan.Start, plan.End - plan.Start, ok.Info, finalTemp)
-                    : JoinArgsBuilder.ConcatCopy(listPath, finalTemp);
+                    ? SmartCutArgsBuilder.JointCopy(listPath, inputPath, plan.Start, plan.End - plan.Start, ok.Info, finalTemp, drop)
+                    : SmartCutArgsBuilder.SilentJointCopy(listPath, plan.Start, finalTemp, drop);
             if (!JoinArgsBuilder.SatisfiesCopyInvariant(concatArgs.ToList()))
             {
                 throw new SplitException(
@@ -559,7 +563,7 @@ public sealed class SmartCutEngine : ISmartCutEngine
     }
 
     /// <summary>
-    /// The keyframe from which a Matroska cut ending at <paramref name="end"/> may drop every picture: the first one shown at
+    /// The keyframe from which a Matroska, MP4 or QuickTime cut ending at <paramref name="end"/> may drop every picture: the first one shown at
     /// or after the end, when it starts a closed GOP (an H.264 one must be an IDR). Null when there is none, or it is not.
     /// </summary>
     private static async Task<TimeSpan?> NextGopStartAsync(
