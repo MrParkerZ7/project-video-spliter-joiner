@@ -173,6 +173,7 @@ public sealed class SmartCutTests
             "-c:v", "libx264", "-preset", SmartCutArgsBuilder.X264HeadPreset,
             "-crf", SmartCutArgsBuilder.X264HeadCrf.ToString(System.Globalization.CultureInfo.InvariantCulture),
             "-pix_fmt", "yuv420p", "-s", "1920x1080",
+            "-video_track_timescale", "12800", // T-364 (a recorded contract change): the source's own clock
             "-c:a", "copy", "-copypriorss", "0", @"C:\v\head.mp4",
         }, "the codec, pix_fmt and size tokens are unchanged; T-192 (a recorded contract change) put the libx264 preset and crf after the codec, T-202 (another) -noautorotate before the input, and T-331 (another) copies the sound");
     }

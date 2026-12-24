@@ -104,6 +104,7 @@ public sealed class SmartCutHeadQualityTests : IDisposable
         {
             "-y", "-noautorotate", "-ss", "5", "-i", @"C:\v\clip.mp4", "-t", "3", "-map", "0",
             "-c:v", encoder, "-pix_fmt", "yuv420p", "-s", "1920x1080",
+            "-video_track_timescale", "12800", // T-364 (a recorded contract change): the source's own clock
             "-c:a", "copy", "-copypriorss", "0", @"C:\v\head.mp4",
         });
     }

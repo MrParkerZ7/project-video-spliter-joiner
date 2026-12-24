@@ -487,6 +487,33 @@ public static class SmartCutArgsBuilder
         info.VideoStreams[0].VideoDelay == 0
         && string.Equals(Path.GetExtension(headPath), ".mxf", StringComparison.OrdinalIgnoreCase);
 
+    /// <summary>The output names ffmpeg writes with its MOV muxer, the one that takes <c>-video_track_timescale</c>.</summary>
+    private static readonly string[] MovMuxerExtensions = { ".mp4", ".mov", ".m4v", ".m4a", ".m4b", ".3gp", ".3g2", ".psp" };
+
+    /// <summary>
+    /// The video timescale the head of an MP4 or QuickTime cut is written with (T-364, SPEC-001 I44): the source's own, from
+    /// its time base <c>1/N</c>. The concat demuxer does not convert the source's times to the head's clock, so a head on
+    /// ffmpeg's own (1/15360 at 30 fps) over a 90 kHz source stretched a 5.7 s cut to 33 s, and over a 600 one squeezed
+    /// every copied picture into 0.67 s, and the cut was reported done. Null for another source or output, and for a time
+    /// base that is not of that form: the head then keeps the muxer's own.
+    /// </summary>
+    private static string? HeadTimescale(MediaInfo info, string headPath)
+    {
+        if (!info.HasVideo
+            || !SplitArgsBuilder.IsMovContainer(info.Container)
+            || !MovMuxerExtensions.Contains(Path.GetExtension(headPath), StringComparer.OrdinalIgnoreCase))
+        {
+            return null;
+        }
+
+        return info.VideoStreams[0].TimeBase is { } timeBase
+            && timeBase.StartsWith("1/", StringComparison.Ordinal)
+            && int.TryParse(timeBase.AsSpan(2), System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var scale)
+            && scale > 0
+                ? scale.ToString(System.Globalization.CultureInfo.InvariantCulture)
+                : null;
+    }
+
     /// <summary>
     /// The head fragment: <c>[start, end)</c> with its picture re-encoded to match the source so it can be concatenated
     /// with the source's own packets from the boundary keyframe. Its sound tracks are copied, each as the source has it
@@ -573,6 +600,11 @@ public static class SmartCutArgsBuilder
             {
                 args.Raw("-s", $"{w}x{h}");
             }
+        }
+
+        if (HeadTimescale(info, outputPath) is { } timescale)
+        {
+            args.Raw("-video_track_timescale", timescale);
         }
 
         // T-331: one codec, rate and channel count for every track turned a second track that differs into packets declared as
