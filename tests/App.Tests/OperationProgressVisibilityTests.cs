@@ -149,8 +149,8 @@ public sealed class OperationProgressVisibilityTests
 
         var run = vm.RunSplitAsync();
 
-        // Let the engine report 0.5 and the Progress<T> post drain.
-        await Task.Delay(30);
+        // The engine's 0.5 arrives through a posted Progress<T> callback: wait for it, not for a time (T-342).
+        await PropertyArrival.WaitAsync(vm.Operation, () => vm.Operation.Progress == 0.5);
         progressMidRun = vm.Operation.Progress;
         statusMidRun = vm.Operation.StatusText;
         indeterminateMidRun = vm.Operation.IsIndeterminate;
@@ -204,7 +204,7 @@ public sealed class OperationProgressVisibilityTests
 
         var run = vm.RunJoinAsync();
 
-        await Task.Delay(30);
+        await PropertyArrival.WaitAsync(vm.Operation, () => vm.Operation.Progress == 0.5);
         var progressMidRun = vm.Operation.Progress;
         var statusMidRun = vm.Operation.StatusText;
         var indeterminateMidRun = vm.Operation.IsIndeterminate;

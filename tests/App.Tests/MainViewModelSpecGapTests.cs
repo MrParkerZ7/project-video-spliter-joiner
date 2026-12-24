@@ -236,7 +236,9 @@ public sealed class MainViewModelSpecGapTests
         await vm.Split.Operation.RunAsync(async (progress, _) =>
         {
             progress.Report(0.3);
-            await Task.Delay(20);
+            // The estimate is set last by the callback, so no re-raise of it lands after `before` is read.
+            await PropertyArrival.WaitAsync(
+                vm.Split.Operation, () => vm.Split.Operation.Progress == 0.3 && vm.Split.Operation.EtaText?.EndsWith("left", StringComparison.Ordinal) == true);
         }, "Splitting…");
 
         raised.Should().BeGreaterThan(0,

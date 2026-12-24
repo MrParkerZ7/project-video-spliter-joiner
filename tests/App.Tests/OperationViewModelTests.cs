@@ -19,6 +19,41 @@ public sealed class OperationViewModelTests
 {
     private sealed record FakeResult(bool Ok, UserFacingError? Failure);
 
+    /// <summary>True once the view model shows an estimate of the time left, which its progress callback sets last (T-342).</summary>
+    private static bool HasEstimate(OperationViewModel vm) => vm.EtaText?.EndsWith("left", StringComparison.Ordinal) == true;
+
+    /// <summary>
+    /// The progress callback writes the estimate just after the value, on its own thread. Where a test cannot see that write
+    /// arrive (the same text again, or none expected), this only lets it finish; no value is waited for this way (T-342).
+    /// </summary>
+    private static Task LetTheCallbackFinish() => Task.Delay(30);
+
+    // T-342: the happy path's mid-run reading with the progress callback held back, as a loaded machine holds it back. The test
+    // waits for the value to arrive, so a late callback only makes it slower; a fixed 20 ms read the old value.
+    [Fact]
+    public async Task RunAsync_WaitsForAProgressCallbackThatIsHeldBack()
+    {
+        var vm = new OperationViewModel();
+        double midProgress = -1;
+        var usual = SynchronizationContext.Current;
+        SynchronizationContext.SetSynchronizationContext(new HeldBackProgressContext(TimeSpan.FromMilliseconds(200)));
+        try
+        {
+            await vm.RunAsync(async (progress, _) =>
+            {
+                progress.Report(0.5);
+                await PropertyArrival.WaitAsync(vm, () => vm.Progress == 0.5);
+                midProgress = vm.Progress;
+            }, "Working…");
+        }
+        finally
+        {
+            SynchronizationContext.SetSynchronizationContext(usual);
+        }
+
+        midProgress.Should().Be(0.5);
+    }
+
     [Fact]
     public async Task RunAsync_HappyPath_ProgressesToOne_AndCompletes()
     {
@@ -31,8 +66,7 @@ public sealed class OperationViewModelTests
         await vm.RunAsync(async (progress, _) =>
         {
             progress.Report(0.5);
-            // Give the Progress<T> post a chance to be applied on this thread.
-            await Task.Delay(20);
+            await PropertyArrival.WaitAsync(vm, () => vm.Progress == 0.5);
             midProgress = vm.Progress;
         }, "Working…");
 
@@ -221,8 +255,7 @@ public sealed class OperationViewModelTests
         {
             vm.IsIndeterminate.Should().BeTrue("no progress reported yet");
             progress.Report(0.42);
-            // Let the Progress<T> post drain on this thread.
-            await Task.Delay(20);
+            await PropertyArrival.WaitAsync(vm, () => vm.Progress == 0.42);
             fractionSeen = vm.Progress;
             indeterminateAfterReport = vm.IsIndeterminate;
         }, "Splitting…");
@@ -314,11 +347,14 @@ public sealed class OperationViewModelTests
             work: async (progress, _) =>
             {
                 progress.Report(0.2);
-                await Task.Delay(20);
+                await PropertyArrival.WaitAsync(vm, () => vm.Progress == 0.2 && HasEstimate(vm));
+                await Task.Delay(20);        // let the run's stopwatch advance between samples
                 progress.Report(0.5);
+                await PropertyArrival.WaitAsync(vm, () => vm.Progress == 0.5 && HasEstimate(vm));
                 await Task.Delay(20);
                 progress.Report(0.9);
-                await Task.Delay(20);
+                await PropertyArrival.WaitAsync(vm, () => vm.Progress == 0.9 && HasEstimate(vm));
+                await LetTheCallbackFinish();   // the estimate already showed for 0.5: a late write would outlive the run
                 return new FakeResult(Ok: true, Failure: null);
             },
             failureSelector: r => r.Failure,
@@ -379,11 +415,11 @@ public sealed class OperationViewModelTests
         await vm.RunAsync(async (progress, _) =>
         {
             progress.Report(1.5);        // above 1 → clamps to 1
-            await Task.Delay(20);
+            await PropertyArrival.WaitAsync(vm, () => vm.Progress == 1d);
             afterHigh = vm.Progress;
 
             progress.Report(-0.5);       // below 0 → clamps to 0
-            await Task.Delay(20);
+            await PropertyArrival.WaitAsync(vm, () => vm.Progress == 0d);
             afterLow = vm.Progress;
         }, "Working…");
 
@@ -407,12 +443,12 @@ public sealed class OperationViewModelTests
             {
                 // A detail that is itself an "…ing…" phrase reads as a sub-status: "Stage — detail".
                 status.Report(new OperationStatus("Preparing", "scanning keyframes…"));
-                await Task.Delay(20);
+                await PropertyArrival.WaitAsync(vm, () => vm.StatusText != "Preparing…");
                 subStatus = vm.StatusText;
 
                 // A null/blank stage collapses the whole line to empty.
                 status.Report(new OperationStatus("   "));
-                await Task.Delay(20);
+                await PropertyArrival.WaitAsync(vm, () => vm.StatusText != subStatus);
                 blankStage = vm.StatusText;
 
                 return new FakeResult(Ok: true, Failure: null);
@@ -450,7 +486,7 @@ public sealed class OperationViewModelTests
             {
                 await Task.Delay(30);        // let the run's stopwatch advance (elapsed > 0)
                 progress.Report(1e-7);       // sub-usable fraction → duration fallback path (not fraction-based)
-                await Task.Delay(30);
+                await PropertyArrival.WaitAsync(vm, () => HasEstimate(vm));
                 return new FakeResult(Ok: true, Failure: null);
             },
             failureSelector: r => r.Failure,
@@ -474,7 +510,8 @@ public sealed class OperationViewModelTests
             {
                 await Task.Delay(30);
                 progress.Report(1e-7);
-                await Task.Delay(30);
+                await PropertyArrival.WaitAsync(vm, () => vm.Progress == 1e-7);
+                await LetTheCallbackFinish();   // "no estimate" means nothing until the callback has had its say
                 return new FakeResult(Ok: true, Failure: null);
             },
             failureSelector: r => r.Failure,
@@ -505,7 +542,8 @@ public sealed class OperationViewModelTests
             {
                 await Task.Delay(30);
                 progress.Report(1e-7);
-                await Task.Delay(30);
+                await PropertyArrival.WaitAsync(vm, () => vm.Progress == 1e-7);
+                await LetTheCallbackFinish();   // "no estimate" means nothing until the callback has had its say
                 return new FakeResult(Ok: true, Failure: null);
             },
             failureSelector: r => r.Failure,
@@ -540,7 +578,8 @@ public sealed class OperationViewModelTests
         }, "Working…");
 
         await started.Task;
-        await Task.Delay(20); // let the marshalled Progress<T> post land
+        // The estimate is set last by the callback, so once it shows, nothing of the post is left to land.
+        await PropertyArrival.WaitAsync(vm, () => vm.Progress == 0.4 && HasEstimate(vm));
         vm.IsRunning.Should().BeTrue("precondition — the run is in flight");
         vm.Progress.Should().Be(0.4);
 
@@ -723,7 +762,8 @@ public sealed class OperationViewModelTests
         }, "Splitting…");
 
         await started.Task;
-        await Task.Delay(20); // let the marshalled Progress<T> post land
+        // The estimate is set last by the callback, so once it shows, nothing of the post is left to land.
+        await PropertyArrival.WaitAsync(vm, () => vm.Progress == 0.4 && HasEstimate(vm));
         vm.IsRunning.Should().BeTrue("precondition — the run is in flight");
         vm.Progress.Should().Be(0.4, "precondition — the run's own fraction has already landed");
 
@@ -1025,7 +1065,7 @@ public sealed class OperationViewModelTests
             vm.IsIndeterminate.Should().BeTrue("the next run opens as a fresh busy pulse, not a stale bar");
             vm.Error.Should().BeNull("BeginRun clears the reported failure like any other error (I2)");
             progress.Report(0.5);
-            await Task.Delay(20);
+            await PropertyArrival.WaitAsync(vm, () => vm.Progress == 0.5 && HasEstimate(vm));
         }, "Splitting…");
 
         vm.State.Should().Be(OperationState.Completed, "the report left nothing half-open behind it");

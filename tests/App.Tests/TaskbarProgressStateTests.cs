@@ -59,8 +59,7 @@ public sealed class TaskbarProgressStateTests
         var run = vm.RunAsync(async (progress, _) =>
         {
             progress.Report(0.5);
-            // Let the marshalled Progress<T> callback apply on this thread.
-            await Task.Delay(20);
+            await PropertyArrival.WaitAsync(vm, () => vm.Progress == 0.5);
             observed = vm.TaskbarProgressState;
             await gate.Task;
         }, "Splitting…");
@@ -154,7 +153,7 @@ public sealed class TaskbarProgressStateTests
         await vm.RunAsync(async (progress, _) =>
         {
             progress.Report(0.5);
-            await Task.Delay(20);
+            await PropertyArrival.WaitAsync(vm, () => vm.Progress == 0.5);
         }, "Splitting…");
 
         raised.Should().BeGreaterThan(0,
