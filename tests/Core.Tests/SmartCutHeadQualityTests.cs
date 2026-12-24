@@ -70,11 +70,27 @@ public sealed class SmartCutHeadQualityTests : IDisposable
         SmartCutArgsBuilder.X264HeadCrf.Should().BeInRange(14, 22, "veryfast at the default 23 is 1.2-2.4 dB below the default head (the floor test shows it), so the constant is lower than 23");
     }
 
-    // serves-spec: SPEC-001#I45 - every other encoder is unchanged: no -preset and no -crf, and the tokens are exactly the ones the
+    // serves-spec: SPEC-001#I80 - a VP9 head (T-332): the encoder's defaults spent about ten times as long on a head as H.264 did.
+    // Good-quality mode at cpu-used 4 with row multithreading, and a constant quality of its own, directly after the codec.
+    [Trait("serves-spec", "SPEC-001")]
+    [Fact]
+    public void AVp9Head_CarriesTheSpeedAndTheQuality_RightAfterItsCodec()
+    {
+        var tokens = HeadTokens("libvpx-vp9");
+
+        var codec = tokens.IndexOf("-c:v");
+        tokens[codec + 1].Should().Be("libvpx-vp9");
+        tokens.Skip(codec + 2).Take(10).Should().Equal(
+            "-deadline", "good", "-cpu-used", SmartCutArgsBuilder.Vp9HeadCpuUsed.ToString(System.Globalization.CultureInfo.InvariantCulture),
+            "-row-mt", "1", "-crf", SmartCutArgsBuilder.Vp9HeadCrf.ToString(System.Globalization.CultureInfo.InvariantCulture), "-b:v", "0");
+        SmartCutArgsBuilder.Vp9HeadCpuUsed.Should().Be(4);
+        SmartCutArgsBuilder.Vp9HeadCrf.Should().BeInRange(18, 30, "below the default 32, which the faster speed needs to keep the quality");
+    }
+
+    // serves-spec: SPEC-001#I45 - every other encoder is unchanged: no speed or quality token, and the tokens are exactly the ones the
     // head had (codec, pix_fmt, size), and the sound copied (T-331).
     [Trait("serves-spec", "SPEC-001")]
     [Theory]
-    [InlineData("libvpx-vp9")]
     [InlineData("libvpx")]
     [InlineData("libsvtav1")]
     [InlineData("mpeg4")]
@@ -83,7 +99,7 @@ public sealed class SmartCutHeadQualityTests : IDisposable
     {
         var tokens = HeadTokens(encoder);
 
-        tokens.Should().NotContain("-preset").And.NotContain("-crf");
+        tokens.Should().NotContain("-preset").And.NotContain("-crf").And.NotContain("-cpu-used").And.NotContain("-deadline");
         tokens.Skip(tokens.IndexOf("-y")).Should().Equal(new[]
         {
             "-y", "-noautorotate", "-ss", "5", "-i", @"C:\v\clip.mp4", "-t", "3", "-map", "0",

@@ -142,6 +142,23 @@ public static class SmartCutArgsBuilder
     public const int X264HeadCrf = 18;
 
     /// <summary>
+    /// The libvpx-vp9 speed of a VP9 head (T-332, SPEC-001 I80): good-quality mode, <c>cpu-used 4</c> with row multithreading,
+    /// about 3 to 8 times faster than the encoder's default <c>cpu-used 1</c> (a 1.5 s head: 15.1 s to 5.2 s at 1080p, 74.5 s to
+    /// 9.6 s on noisy 360p video), which took about ten times as long as an H.264 head. Realtime mode is faster still (3 s at 4K
+    /// against 9 s) and is rejected: it scored 1 to 1.45 dB PSNR below the default head on noisy, dark and 10-bit gradient
+    /// pictures, and at speeds 5 and 6 4.6 dB below on 10-bit video.
+    /// </summary>
+    public const int Vp9HeadCpuUsed = 4;
+
+    /// <summary>
+    /// The libvpx-vp9 constant quality of a VP9 head (T-332, SPEC-001 I80; the encoder's own default is 32). Faster settings lose
+    /// quality at the same number: at 32, <c>cpu-used 4</c> scored 1 to 2.3 dB below the default head. At 24 the head scored above
+    /// the default head on every one of the twelve pictures measured (+0.47 to +3.7 dB); its size grows by about half, which
+    /// does not matter at one GOP.
+    /// </summary>
+    public const int Vp9HeadCrf = 24;
+
+    /// <summary>
     /// Why Exact refuses a source whose format <c>start_time</c> is not zero (T-190), in the words the Bulk Cut row and the
     /// run's warning show. No parentheses: the row warning wraps the reason in its own (T-189's copy rule).
     /// </summary>
@@ -433,10 +450,16 @@ public static class SmartCutArgsBuilder
         {
             args.Raw("-c:v", videoEncoder);
 
-            // T-192: libx264 only. The head is at most one GOP, so its speed and its quality matter and its size does not.
+            // T-192 (libx264) and T-332 (libvpx-vp9): the head is at most one GOP, so its speed and its quality matter and its size
+            // does not. Every other encoder keeps its defaults.
             if (string.Equals(videoEncoder, "libx264", StringComparison.Ordinal))
             {
                 args.Raw("-preset", X264HeadPreset, "-crf", X264HeadCrf.ToString(System.Globalization.CultureInfo.InvariantCulture));
+            }
+            else if (string.Equals(videoEncoder, "libvpx-vp9", StringComparison.Ordinal))
+            {
+                args.Raw("-deadline", "good", "-cpu-used", Vp9HeadCpuUsed.ToString(System.Globalization.CultureInfo.InvariantCulture), "-row-mt", "1");
+                args.Raw("-crf", Vp9HeadCrf.ToString(System.Globalization.CultureInfo.InvariantCulture), "-b:v", "0");
             }
 
             // Reproduce the source's pixel format + resolution so the concat demuxer accepts the join.

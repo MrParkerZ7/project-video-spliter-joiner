@@ -200,6 +200,52 @@ public sealed class SmartCutHeadQualityIntegrationTests : IDisposable
         fastDb.Should().BeGreaterThanOrEqualTo(slowDb - 0.5, "the veryfast head must not be visibly worse than today's head");
     }
 
+    // serves-spec: SPEC-001#I80 - the same floor for a VP9 head (T-332): no more than 0.5 dB PSNR below a default-settings head of
+    // the same frames. The sources are written by libvpx-vp9 at its defaults, so the default head re-quantises what it wrote, the
+    // hardest case. Realtime mode, faster still, fell 1 to 1.45 dB below on noisy, dark and 10-bit gradient pictures, which is why
+    // the head uses good-quality mode.
+    [Trait("serves-spec", "SPEC-001")]
+    [SkippableTheory]
+    [InlineData("testsrc2=size=320x240:rate=25:duration=4", "yuv420p", 4, 50, 0.52, 2.0)]       // a 2 s GOP; the start on a frame, as the engine's is
+    [InlineData("testsrc2=size=320x240:rate=25:duration=6", "yuv444p", 6, 100, 2.4, 4.0)]
+    [InlineData("testsrc2=size=640x360:rate=25:duration=6", "yuv420p10le", 6, 100, 2.4, 4.0)]
+    [InlineData("gradients=size=640x360:rate=25:duration=6:speed=0.03", "yuv420p10le", 6, 100, 2.4, 4.0)]
+    [InlineData("testsrc2=size=640x360:rate=25:duration=6,eq=brightness=-0.6:contrast=0.3", "yuv420p", 6, 100, 2.4, 4.0)]
+    [InlineData("testsrc2=size=320x240:rate=25:duration=6,noise=alls=25:allf=t+u", "yuv420p", 6, 100, 2.4, 4.0)]
+    public async Task TheVp9Head_IsNoMoreThanHalfADecibelBelowTheDefaultHead(string graph, string pixFmt, double seconds, int gop, double start, double headEnd)
+    {
+        RequireBinaries();
+        Skip.IfNot(await SmartCutJointIntegrityTests.HasEncoderAsync("libvpx-vp9"), "the bundled ffmpeg has no libvpx-vp9");
+        var src = Path.Combine(_dir, "vp9.mp4");
+        var g = gop.ToString(CultureInfo.InvariantCulture);
+        var made = await Runner().RunAsync(FfmpegArgs.ForFfmpeg()
+            .Raw("-y", "-loglevel", "error", "-f", "lavfi", "-i", graph)
+            .Raw("-c:v", "libvpx-vp9", "-row-mt", "1", "-g", g, "-keyint_min", g, "-pix_fmt", pixFmt, "-t", seconds.ToString(CultureInfo.InvariantCulture))
+            .Output(src));
+        made.ExitCode.Should().Be(0, "the fixture must be produced before anything is asserted: " + made.StdErrText);
+
+        var info = ((ProbeResult.ProbeSucceeded)await Probe().ProbeAsync(src)).Info;
+        var fast = Path.Combine(_dir, "head-new.mp4");
+        var tokens = SmartCutArgsBuilder.HeadReencode(src, S(start), S(headEnd), info, "libvpx-vp9", fast).ToList().ToList();
+        tokens.Should().ContainInOrder("-c:v", "libvpx-vp9", "-deadline", "good");
+        (await Runner().RunAsync(FfmpegArgs.ForFfmpeg().Raw(tokens.Skip(2).ToArray()))).ExitCode.Should().Be(0);
+
+        var slow = Path.Combine(_dir, "head-default.mp4");
+        var at = tokens.IndexOf("-deadline");
+        tokens.RemoveRange(at, 10); // -deadline … -b:v 0: what the head was before T-332
+        tokens[^1] = slow;
+        (await Runner().RunAsync(FfmpegArgs.ForFfmpeg().Raw(tokens.Skip(2).ToArray()))).ExitCode.Should().Be(0);
+
+        var length = S(headEnd - start);
+        var fastDb = await PsnrAsync(fast, src, S(start), length);
+        var slowDb = await PsnrAsync(slow, src, S(start), length);
+        _output.WriteLine($"{graph} {pixFmt}: default head {slowDb:0.00} dB, new head {fastDb:0.00} dB ({fastDb - slowDb:+0.00;-0.00} dB), "
+            + $"sizes {new FileInfo(slow).Length / 1e6:0.00} / {new FileInfo(fast).Length / 1e6:0.00} MB");
+
+        slowDb.Should().BeGreaterThan(30, "precondition: a default head resembles its source, or the comparison means nothing");
+        fastDb.Should().BeGreaterThanOrEqualTo(slowDb - 0.5, "the faster VP9 head must not be visibly worse than the default one");
+    }
+
     // serves-spec: SPEC-001#I72 - where the relative floor cannot apply (T-240): on a source of two flat levels the default head
     // re-quantises what x264 wrote almost exactly (around 60 dB), so no practical rate factor keeps a veryfast head within 0.5 dB of
     // it, and the floor is not claimed there. What is claimed instead is the absolute reading of the same fact: the head is still far

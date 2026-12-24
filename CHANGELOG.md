@@ -14,6 +14,8 @@ goal; `0.1.0` is the first end-to-end, shippable cut.
   are not kept, and a backup file does not carry the history.
 
 ### Changed
+- **An Exact cut of a VP9 video is several times faster.** A cut that took 15 seconds on a 1080p video now takes about 5,
+  and a 4K one about 9 seconds instead of nearly a minute, at the same picture quality or better.
 - **A large MKV or TS file opens its keyframes much faster the second time, even after a restart.** The app keeps the list it
   read and uses it while the file is unchanged, in `%LOCALAPPDATA%\VideoSplitJoiner\keyframes` (no file names inside, at
   most 32 MB). An update of the app reads each file again once. A very long session also no longer keeps growing what it
