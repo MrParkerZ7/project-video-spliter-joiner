@@ -154,6 +154,65 @@ public sealed class LosslessPartRouteTests : IDisposable
         all.Runs.Should().ContainSingle();
     }
 
+    private sealed class NoPictureRunner : IFfmpegRunner
+    {
+        private readonly int _empty;
+
+        public NoPictureRunner(int empty) => _empty = empty;
+
+        public List<IReadOnlyList<string>> Runs { get; } = new();
+
+        public Task<FfmpegResult> RunAsync(
+            FfmpegArgs args, TimeSpan? totalDuration = null, IProgress<double>? progress = null, CancellationToken ct = default)
+        {
+            Runs.Add(args.ToList().ToList());
+            File.WriteAllText(Runs[^1][^1], "part");
+            return Task.FromResult(new FfmpegResult(0, new[] { $"frame= {(Runs.Count <= _empty ? 0 : 90)} fps=0.0 size=1KiB" }));
+        }
+    }
+
+    // serves-spec: SPEC-001#I77 / I82 - a part the route writes with no picture is cut again with the -to command; still none fails.
+    [Trait("serves-spec", "SPEC-001")]
+    [Fact]
+    public async Task APartWithNoPicture_IsCutAgainWithTheOldCommand_AndFailsWhenItStillHasNone()
+    {
+        var input = Path.Combine(_dir, "src.mp4");
+        File.WriteAllText(input, "placeholder");
+        SplitRequest Request() => new(input, new[] { S(3), S(6) }, Path.Combine(_dir, "again-" + Guid.NewGuid().ToString("N")), SelectedSegmentIndices: new[] { 2 });
+        var once = new NoPictureRunner(1);
+
+        var result = await new SplitEngine(once, new Probe(Info(Mp4)), new ErrorLogWriter(Path.Combine(_dir, "logs"))).SplitAsync(Request());
+
+        once.Runs.Should().HaveCount(2);
+        once.Runs[1].Should().Contain("-to").And.Contain("make_zero");
+        result.Warnings.Should().ContainSingle(w => w.Contains("held no picture", StringComparison.Ordinal));
+
+        var never = () => new SplitEngine(new NoPictureRunner(2), new Probe(Info(Mp4)), new ErrorLogWriter(Path.Combine(_dir, "logs"))).SplitAsync(Request());
+        (await never.Should().ThrowAsync<SplitException>()).Which.Message.Should().Contain("no picture");
+    }
+
+    // serves-spec: SPEC-001#I82 - a cover stored first, and a probe that cannot say where a seek lands, keep today's paths without a word.
+    [Trait("serves-spec", "SPEC-001")]
+    [Fact]
+    public async Task ACoverStoredFirst_OrAProbeWithNoLandingQuestion_KeepsTheOldPaths()
+    {
+        var info = Info(Mp4);
+        var covered = info with
+        {
+            VideoStreams = info.VideoStreams.Prepend(info.VideoStreams[0] with { Index = 2, IsCoverPicture = true }).ToList(),
+        };
+        var (cover, _) = await SplitAsync(new Probe(covered), new[] { 2 });
+        cover.Runs.Single().Tokens.Should().Contain("-to");
+
+        var input = Path.Combine(_dir, "plain.mp4");
+        File.WriteAllText(input, "placeholder");
+        var runner = new RecordingTimingRunner();
+        var result = await new SplitEngine(runner, new FixedInfoProbe(info, Grid)).SplitAsync(
+            new SplitRequest(input, new[] { S(3), S(6) }, Path.Combine(_dir, "plain")));
+        runner.Runs.Should().ContainSingle().Which.Tokens.Should().Contain("segment");
+        result.Warnings.Should().BeEmpty();
+    }
+
     // serves-spec: SPEC-001#I82 - no landing can be read: the -to command, and the result says the part was not checked.
     [Trait("serves-spec", "SPEC-001")]
     [Fact]

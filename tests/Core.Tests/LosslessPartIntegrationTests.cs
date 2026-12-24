@@ -126,6 +126,15 @@ public sealed class LosslessPartIntegrationTests : IClassFixture<LosslessBoundar
                     return path;
                 }
 
+            case "fragmentedlate":
+                return await MakeAsync("fraglate.mp4", "-i", await SourceAsync("bframes"), "-map", "0", "-c", "copy",
+                    "-output_ts_offset", "1.5", "-movflags", "frag_keyframe+empty_moov");
+            case "mkv60":
+                return await MakeAsync("native60.mkv", Join(Picture(10, 60), Tone(10),
+                    new[] { "-c:v", "libx264", "-g", "60", "-keyint_min", "60", "-sc_threshold", "0", "-pix_fmt", "yuv420p", "-c:a", "aac" }));
+            case "burst1hidden":
+                return await MakeAsync("burst1hidden.mp4", "-ss", "5", "-i", await SourceAsync("burst1"), "-map", "0", "-c", "copy",
+                    "-avoid_negative_ts", "disabled");
             case "timecode":
                 return await MakeAsync("timecode.mov", Join(Picture(10), Tone(10), Gop1, new[] { "-c:a", "aac", "-timecode", "01:00:00:00" }));
             case "f4v":
@@ -320,6 +329,9 @@ public sealed class LosslessPartIntegrationTests : IClassFixture<LosslessBoundar
     [InlineData("webm", 3.0, 6.0)]
     [InlineData("deck", 18.0, 36.0)]
     [InlineData("clusterahead", 3.0, 6.0)]
+    [InlineData("fragmentedlate", 4.5, 7.5)]
+    [InlineData("mkv60", 3.0, 6.0)]
+    [InlineData("burst1hidden", 10.0, 10.0)]
     public async Task EveryShape_EachSelectedPart_HoldsItsOwnStretch(string shape, double cut1, double cut2)
     {
         RequireBinaries();
@@ -371,6 +383,25 @@ public sealed class LosslessPartIntegrationTests : IClassFixture<LosslessBoundar
             ct.ThrowIfCancellationRequested();
             return _inner.RunAsync(args, totalDuration, progress, ct);
         }
+    }
+
+    // serves-spec: SPEC-001#I82 - a row on the route that replaces its original leaves the part in its place.
+    [Trait("serves-spec", "SPEC-001")]
+    [SkippableFact]
+    public async Task ABulkRowOnTheRoute_ReplacesItsOriginalWithThePart()
+    {
+        RequireBinaries();
+        var file = Path.Combine(_dir, "replace.mp4");
+        File.Copy(await SourceAsync("burst300"), file);
+        var probe = Probe();
+        var plan = await PlanAsync(probe, await SourceAsync("burst300"), 10, 20);
+
+        var result = await Batch(probe).RunAsync(
+            new[] { new BulkTrimItem(file, S(10), S(20), file) },
+            new BulkTrimOptions(Precision: CutPrecision.Lossless, Output: OutputMode.ReplaceOriginal));
+
+        result.Items.Single().Outcome.Should().Be(ItemOutcome.Done);
+        (await CheckAsync(plan, 2, file)).Should().BeEmpty();
     }
 
     // serves-spec: SPEC-001#I82 - T-371 review: an MP4 under a .flv name, replaced by a Bulk Cut row, keeps readable times.
@@ -481,6 +512,10 @@ public sealed class LosslessPartIntegrationTests : IClassFixture<LosslessBoundar
         var part = first.Segments.Single().Path;
         var plan = await PlanAsync(probe, part, cut - from);
         plan.Cuts.Should().ContainSingle("precondition");
+        if (shape.StartsWith("open", StringComparison.Ordinal))
+        {
+            plan.OpenAtEnd.Should().OnlyContain(o => o, "precondition: the cut is on an open-GOP keyframe");
+        }
 
         var wrong = new List<string>();
         for (var index = 1; index <= 2; index++)
@@ -501,6 +536,11 @@ public sealed class LosslessPartIntegrationTests : IClassFixture<LosslessBoundar
         RequireBinaries();
         var probe = Probe();
         var source = await SourceAsync(shape);
+        if (shape.StartsWith("open", StringComparison.Ordinal))
+        {
+            (await PlanAsync(probe, source, cut1, cut2)).OpenAtEnd.Should().OnlyContain(o => o, "precondition: open-GOP keyframes");
+        }
+
         var paths = new List<string>();
         var frames = new List<string>();
         var sound = 0;

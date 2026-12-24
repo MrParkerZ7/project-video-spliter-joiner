@@ -126,7 +126,8 @@ internal static class LosslessPartOracle
 
         if (expected.Count > 0 && start is not null)
         {
-            var videoEnd = expected[^1].Seconds + (2 * half) - zero;
+            // A last picture is not shown past the end of the file, however far apart the pictures are.
+            var videoEnd = Math.Min(expected[^1].Seconds + (2 * half), source.Start + source.Duration) - zero;
             var want = Math.Max(Math.Max(videoEnd, soundEnd), subtitles.Count > 0 ? subtitles.Max(p => p.Pts!.Value + p.Duration - zero) : 0);
             if (part.Duration > want + 0.1 || (tracks.Count > 0 && part.Duration < want - 0.1))
             {
