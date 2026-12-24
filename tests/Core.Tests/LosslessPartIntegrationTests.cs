@@ -117,6 +117,15 @@ public sealed class LosslessPartIntegrationTests : IClassFixture<LosslessBoundar
                             "-attach", cover, "-metadata:s:t", "mimetype=image/jpeg", "-metadata:s:t", "filename=cover.jpg");
                 }
 
+            // T-366's file: one cluster per picture keyframe and the sound stored half a second ahead of the picture.
+            case "clusterahead":
+                {
+                    var bytes = MatroskaInterleave.ClusterPerKeyframe(await File.ReadAllBytesAsync(await SourceAsync("mkv")), 500);
+                    var path = Path.Combine(_dir, "clusterahead.mkv");
+                    await File.WriteAllBytesAsync(path, bytes);
+                    return path;
+                }
+
             case "timecode":
                 return await MakeAsync("timecode.mov", Join(Picture(10), Tone(10), Gop1, new[] { "-c:a", "aac", "-timecode", "01:00:00:00" }));
             case "f4v":
@@ -310,6 +319,7 @@ public sealed class LosslessPartIntegrationTests : IClassFixture<LosslessBoundar
     [InlineData("f4v", 3.0, 6.0)]
     [InlineData("webm", 3.0, 6.0)]
     [InlineData("deck", 18.0, 36.0)]
+    [InlineData("clusterahead", 3.0, 6.0)]
     public async Task EveryShape_EachSelectedPart_HoldsItsOwnStretch(string shape, double cut1, double cut2)
     {
         RequireBinaries();
