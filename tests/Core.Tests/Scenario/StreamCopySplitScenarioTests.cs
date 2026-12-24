@@ -112,6 +112,13 @@ public sealed class StreamCopySplitScenarioTests : IDisposable
         return tokens[i + 1];
     }
 
+    // T-371: a second real video stream keeps a part on the -to command, whose anchor and warning some cases below pin.
+    private static MediaInfo TwoVideoMp4Info()
+    {
+        var info = Mp4Info();
+        return info with { VideoStreams = info.VideoStreams.Append(info.VideoStreams[0] with { Index = 2 }).ToList() };
+    }
+
     private static MediaInfo Mp4Info(TimeSpan? formatStart = null) =>
         new(
             S(10),
@@ -142,7 +149,8 @@ public sealed class StreamCopySplitScenarioTests : IDisposable
 
         var run = runner.Runs.Should().ContainSingle().Subject;
         run.Tokens.Should().NotContain("-ss").And.NotContain("-itsoffset");
-        Arg(run.Tokens, "-to").Should().Be("4.5");
+        Arg(run.Tokens, "-t").Should().Be("4.497998", "the part ends 2 ms before the keyframe at 3 s, counted from the format start (T-371)");
+        run.Tokens.Should().NotContain("-to");
         run.TotalDuration.Should().Be(S(4.5), "the progress counts what is read: from the format start to the cut");
     }
 
@@ -159,8 +167,8 @@ public sealed class StreamCopySplitScenarioTests : IDisposable
 
         runner.Runs.Should().HaveCount(2);
         runner.Runs[0].Tokens.Should().NotContain("-ss");
-        Arg(runner.Runs[0].Tokens, "-to").Should().Be("4.5");
-        Arg(runner.Runs[1].Tokens, "-ss").Should().Be("4.5", "a later part still seeks: its keyframe minus the format start");
+        Arg(runner.Runs[0].Tokens, "-t").Should().Be("4.497998");
+        Arg(runner.Runs[1].Tokens, "-ss").Should().Be("4.498", "a later part still seeks: 2 ms before its keyframe, minus the format start");
         probe.Asked.Should().NotContain(TimeSpan.Zero, "the first part is not seeked, so nothing is asked about it");
     }
 
@@ -658,7 +666,7 @@ public sealed class StreamCopySplitScenarioTests : IDisposable
     [Fact]
     public async Task SC_split_R37_OS2_ThePlannersWarningAndTheEnginesWarning_BothSurfaceInTheResult()
     {
-        var probe = new LandingInfoProbe(Mp4Info(), K10Mp4, aim => S(Math.Floor(aim.TotalSeconds) - 1));
+        var probe = new LandingInfoProbe(TwoVideoMp4Info(), K10Mp4, aim => S(Math.Floor(aim.TotalSeconds) - 1));
         var runner = new RecordingTimingRunner();
 
         var result = await Engine(runner, probe).SplitAsync(Request(Input("src.mp4"), Cuts(3, 6, 12), sel: new[] { 2 }));
@@ -877,7 +885,7 @@ public sealed class StreamCopySplitScenarioTests : IDisposable
     public async Task SC_split_R75_OS1_OnlyThePartWhoseKeyframeCannotBeLandedOn_CarriesTheWarning()
     {
         // A seek aimed at 6 s lands on 5 s whatever the aim; every other aim lands on its own second.
-        var probe = new LandingInfoProbe(Mp4Info(), K10Mp4, aim => aim >= S(5) ? S(5) : S(Math.Floor(aim.TotalSeconds)));
+        var probe = new LandingInfoProbe(TwoVideoMp4Info(), K10Mp4, aim => aim >= S(5) ? S(5) : S(Math.Floor(aim.TotalSeconds)));
         var runner = new RecordingTimingRunner();
 
         var result = await Engine(runner, probe).SplitAsync(Request(Input("src.mp4"), Cuts(3, 6), sel: new[] { 2, 3 }));
@@ -903,8 +911,8 @@ public sealed class StreamCopySplitScenarioTests : IDisposable
         var result = await Engine(runner, probe).SplitAsync(Request(Input("src.mp4"), Cuts(3.5, 6.5), sel: new[] { 2 }));
 
         runner.Runs.Should().ContainSingle();
-        HasPair(runner.Runs[0].Tokens, "-ss", "2").Should().BeTrue("3.5 s minus the format start of 1.5 s");
-        HasPair(runner.Runs[0].Tokens, "-to", "3").Should().BeTrue();
+        HasPair(runner.Runs[0].Tokens, "-ss", "1.998").Should().BeTrue("2 ms before 3.5 s, minus the format start of 1.5 s");
+        HasPair(runner.Runs[0].Tokens, "-t", "2.999998").Should().BeTrue("to 2 ms before 6.5 s");
         runner.Runs[0].TotalDuration.Should().Be(S(3));
         result.Warnings.Should().BeEmpty();
     }

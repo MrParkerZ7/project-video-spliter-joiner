@@ -78,6 +78,12 @@ public sealed class EndTrimRouteRegressionTests : IClassFixture<LosslessBoundary
     /// <summary>A probe whose seek-landing question cannot say (T-237's <c>Unverified</c>), every other question answered by the real one.</summary>
     private sealed class UnverifiedLandingProbe : IMediaProbe, IVideoFrameProbe, ISeekLandingProbe
     {
+        public Task<KeyframeEdge?> GetKeyframeEdgeAsync(string path, TimeSpan keyframe, CancellationToken ct = default) =>
+            Task.FromResult<KeyframeEdge?>(null);
+
+        public Task<bool?> SoundReachesBackAsync(string path, TimeSpan aim, TimeSpan time, CancellationToken ct = default) =>
+            Task.FromResult<bool?>(null);
+
         private readonly MediaProbe _real;
 
         public UnverifiedLandingProbe(MediaProbe real) => _real = real;

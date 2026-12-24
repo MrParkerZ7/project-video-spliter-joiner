@@ -449,6 +449,8 @@ public sealed class MatroskaSeekTests
         using var ws = new Workspace(".mp4");
         var runner = new EmptyRunsRunner(emptyRuns: 1);
         var info = Info("mov,mp4,m4a,3gp,3g2,mj2", TimeSpan.Zero, S(10.023));
+        // T-371: two real video streams, so the part keeps the anchored -to command this pins.
+        info = info with { VideoStreams = info.VideoStreams.Append(new StreamInfo(2, "h264", "video", 160, 120, "yuv420p", null, null, "1/1000", 30, null, TimeSpan.Zero)).ToList() };
         var landsLate = new LandingInfoProbe(info, Keyframes, aim => aim <= S(3.03) ? S(2.023) : S(3.023));
 
         var result = await new SplitEngine(runner, landsLate, new ErrorLogWriter(Path.Combine(ws.OutDir, "..", "logs"))).SplitAsync(Part2(ws));

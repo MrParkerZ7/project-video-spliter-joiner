@@ -35,6 +35,12 @@ public sealed class SeekAimTests : IDisposable
     /// <summary>A landing probe from a function of the aim; null from the function is "cannot say". Records every aim asked.</summary>
     private sealed class FakeLanding : ISeekLandingProbe
     {
+        public Task<KeyframeEdge?> GetKeyframeEdgeAsync(string path, TimeSpan keyframe, CancellationToken ct = default) =>
+            Task.FromResult<KeyframeEdge?>(null);
+
+        public Task<bool?> SoundReachesBackAsync(string path, TimeSpan aim, TimeSpan time, CancellationToken ct = default) =>
+            Task.FromResult<bool?>(null);
+
         private readonly Func<TimeSpan, TimeSpan?> _landing;
 
         public FakeLanding(Func<TimeSpan, TimeSpan?> landing) => _landing = landing;
@@ -302,6 +308,12 @@ public sealed class SeekAimTests : IDisposable
 
     private sealed class ThrowingLanding : ISeekLandingProbe
     {
+        public Task<KeyframeEdge?> GetKeyframeEdgeAsync(string path, TimeSpan keyframe, CancellationToken ct = default) =>
+            Task.FromResult<KeyframeEdge?>(null);
+
+        public Task<bool?> SoundReachesBackAsync(string path, TimeSpan aim, TimeSpan time, CancellationToken ct = default) =>
+            Task.FromResult<bool?>(null);
+
         private readonly Exception _ex;
 
         public ThrowingLanding(Exception ex) => _ex = ex;
@@ -314,11 +326,17 @@ public sealed class SeekAimTests : IDisposable
 
     // ---- The per-segment path (SplitEngine) ----------------------------------------------------------------------------------
 
+    // T-371: a second real video stream keeps these parts on the -to command, whose aim these tests pin; a source with one takes the
+    // seek route (LosslessPartRouteTests).
     private static MediaInfo Info(string container) =>
         new(
             S(10),
             container,
-            new[] { new StreamInfo(0, "h264", "video", 320, 240, "yuv420p", null, null, "1/1000", 30, null, TimeSpan.Zero) },
+            new[]
+            {
+                new StreamInfo(0, "h264", "video", 320, 240, "yuv420p", null, null, "1/1000", 30, null, TimeSpan.Zero),
+                new StreamInfo(2, "h264", "video", 160, 120, "yuv420p", null, null, "1/1000", 30, null, TimeSpan.Zero),
+            },
             new[] { new StreamInfo(1, "aac", "audio", null, null, null, 44100, 2, "1/1000", null, null, TimeSpan.Zero) },
             TimeSpan.Zero);
 
@@ -615,6 +633,12 @@ public sealed class SeekAimTests : IDisposable
 /// </summary>
 internal sealed class LandingInfoProbe : IMediaProbe, ISeekLandingProbe
 {
+    public Task<KeyframeEdge?> GetKeyframeEdgeAsync(string path, TimeSpan keyframe, CancellationToken ct = default) =>
+        Task.FromResult<KeyframeEdge?>(null);
+
+    public Task<bool?> SoundReachesBackAsync(string path, TimeSpan aim, TimeSpan time, CancellationToken ct = default) =>
+        Task.FromResult<bool?>(null);
+
     private readonly FixedInfoProbe _inner;
     private readonly Func<TimeSpan, TimeSpan?> _landing;
     private readonly Func<(TimeSpan Keyframe, TimeSpan LastKeyframe, TimeSpan End), EndTrimBound?> _bound;

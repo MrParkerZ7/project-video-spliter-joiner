@@ -43,6 +43,7 @@ public sealed class SplitEngine : ISplitEngine
     private readonly IFfmpegRunner _runner;
     private readonly IMediaProbe _probe;
     private readonly ISeekLandingProbe? _landing; // T-237: MediaProbe is one; a probe that is not leaves an MP4 seek at the keyframe, as before
+    private readonly IHeadKeyframeProbe? _keyframeTimes; // T-371: the decoding times a scan already holds (Matroska, fragmented MP4)
     private readonly ErrorLogWriter _logWriter;
     private readonly IDiskSpaceProbe _diskProbe;
     private readonly IOriginalDisposer _originalDisposer;
@@ -99,6 +100,7 @@ public sealed class SplitEngine : ISplitEngine
         _runner = runner ?? throw new ArgumentNullException(nameof(runner));
         _probe = probe ?? throw new ArgumentNullException(nameof(probe));
         _landing = probe as ISeekLandingProbe;
+        _keyframeTimes = probe as IHeadKeyframeProbe;
         _logWriter = logWriter ?? throw new ArgumentNullException(nameof(logWriter));
         _diskProbe = diskProbe ?? throw new ArgumentNullException(nameof(diskProbe));
         _originalDisposer = originalDisposer ?? throw new ArgumentNullException(nameof(originalDisposer));
@@ -216,10 +218,15 @@ public sealed class SplitEngine : ISplitEngine
             // delay (Windows' own encoder writes one) has none, so it came out as one file. Without a keyframe list (sound only, a cover
             // stored before the video) a part cannot be cut at one, and the muxer is still the better of the two.
             var warnings = new List<string>(plan.Warnings);
-            var produced = isFullSet && (keyframes.Count == 0 || !SplitArgsBuilder.IsAsfContainer(ok.Info.Container))
+            // T-371: the muxer starts a part at its keyframe's place in the file, after sound shown up to one lag later, so a set with a
+            // cut that lags is written one run a part, when every part's seek can be settled first.
+            var settled = new Dictionary<TimeSpan, SettledAim>();
+            var muxer = isFullSet && (keyframes.Count == 0 || !SplitArgsBuilder.IsAsfContainer(ok.Info.Container))
+                && !await ReroutesFullSetAsync(req, ok.Info, keyframes, plan, settled, warnings, ct).ConfigureAwait(false);
+            var produced = muxer
                 ? await ExtractAllViaSegmentMuxer(req, plan, ok.Info, copyStart, duration, tempDir, progress, partProgress, ct).ConfigureAwait(false)
                 : await ExtractSelectedPerSegment(
-                    req, selected, plan.Segments.Count, fileDuration, ok.Info, keyframes, copyStart, warnings,
+                    req, selected, plan.Segments.Count, fileDuration, ok.Info, keyframes, copyStart, settled, warnings,
                     tempDir, progress, partProgress, ct).ConfigureAwait(false);
 
             // T-044: ffmpeg finished — entering the finalize phase (temp→move + verify each segment).
@@ -452,6 +459,7 @@ public sealed class SplitEngine : ISplitEngine
         MediaInfo info,
         IReadOnlyList<TimeSpan> keyframes,
         TimeSpan? copyStart,
+        Dictionary<TimeSpan, SettledAim> settled,
         List<string> warnings,
         string tempDir,
         IProgress<double>? progress,
@@ -487,14 +495,29 @@ public sealed class SplitEngine : ISplitEngine
             var seekPoint = fromFileStart || planned.SnappedStart < sourceStartTime ? sourceStartTime : planned.SnappedStart;
             var reportedDuration = (end ?? sourceStartTime + fileDuration) - seekPoint;
 
-            var anchor = await AnchorAsync(
-                req.InputPath, info.Container, planned.SnappedStart, sel.OneBasedIndex, keyframes, sourceStartTime + fileDuration, warnings, ct)
-                .ConfigureAwait(false);
+            // T-371: MP4, QuickTime and Matroska parts take the input seek that drops by the time shown; the rest, and a part whose
+            // seek cannot be checked, keep the -to command below.
+            var routed = await SeekRouteAsync(
+                req, info, keyframes, planned, sel.OneBasedIndex, end, settled, tempFile, warnings, ct).ConfigureAwait(false);
+            TimeSpan? anchor = null;
+            var lead = TimeSpan.Zero;
+            FfmpegArgs args;
+            if (routed is not null)
+            {
+                args = routed;
+            }
+            else
+            {
+                anchor = await AnchorAsync(
+                    req.InputPath, info.Container, planned.SnappedStart, sel.OneBasedIndex, keyframes, sourceStartTime + fileDuration, warnings, ct)
+                    .ConfigureAwait(false);
 
-            // The part that starts at or before the first keyframe is the file's start: a lead would skip the sound before that keyframe.
-            var lead = !fromFileStart && keyframes.Count > 0 && planned.SnappedStart > keyframes[0] ? SplitArgsBuilder.SeekLead(info) : TimeSpan.Zero;
-            var args = SplitArgsBuilder.PerSegment(
-                FfmpegInputPath(req), planned.SnappedStart, end, sourceStartTime, tempFile, anchor, lead, keepHiddenStart);
+                // The part that starts at or before the first keyframe is the file's start: a lead would skip the sound before that keyframe.
+                lead = !fromFileStart && keyframes.Count > 0 && planned.SnappedStart > keyframes[0] ? SplitArgsBuilder.SeekLead(info) : TimeSpan.Zero;
+                args = SplitArgsBuilder.PerSegment(
+                    FfmpegInputPath(req), planned.SnappedStart, end, sourceStartTime, tempFile, anchor, lead, keepHiddenStart);
+            }
+
             if (SplitArgsBuilder.IsAsfContainer(info.Container) && keyframes.Count > 0 && sel.OneBasedIndex > 1)
             {
                 var seekFrom = await AsfSeekFromAsync(req.InputPath, info, planned.SnappedStart, ct).ConfigureAwait(false);
@@ -529,7 +552,7 @@ public sealed class SplitEngine : ISplitEngine
             var result = await _runner.RunAsync(args, reportedDuration, runProgress, ct).ConfigureAwait(false);
             ThrowIfFailed(result, args);
 
-            if (result.WroteNoVideo(firstVideoIsCover) && (anchor is not null || lead > SplitArgsBuilder.SeekRounding))
+            if (result.WroteNoVideo(firstVideoIsCover) && (routed is not null || anchor is not null || lead > SplitArgsBuilder.SeekRounding))
             {
                 args = SplitArgsBuilder.PerSegment(FfmpegInputPath(req), planned.SnappedStart, end, sourceStartTime, tempFile);
                 AssertCopyInvariant(args);
@@ -552,6 +575,221 @@ public sealed class SplitEngine : ISplitEngine
         }
 
         return produced;
+    }
+
+    /// <summary>Where a part's input seek is aimed (T-371): a time, or null for the file's start, which is always right and only slower.</summary>
+    private readonly record struct SettledAim(TimeSpan? Aim);
+
+    /// <summary>A cut that lags more than this is not left to the segment muxer (T-371): it hides that much sound.</summary>
+    internal static readonly TimeSpan MaxMuxerLag = TimeSpan.FromSeconds(0.25);
+
+    /// <summary>The most earlier keyframes a part's seek is tried at before the file's start (T-371).</summary>
+    private const int MaxAimsBack = 8;
+
+    private const string UncheckedSetWarning = "Some sound beside a cut may be missing: the video could not be checked.";
+
+    /// <summary>
+    /// True when the source's parts take <see cref="SplitArgsBuilder.PerSegmentSeek"/> (T-371): an MP4, QuickTime or Matroska file whose
+    /// first video stream is a real video and the only one (covers do not count), written under a name of those families, over a probe that can
+    /// say where a seek lands.
+    /// </summary>
+    private bool TakesSeekRoute(SplitRequest req, MediaInfo info, IReadOnlyList<TimeSpan> keyframes) =>
+        _landing is not null
+        && SplitArgsBuilder.KeepsRouteTimes(GetOutputExtension(req))
+        && keyframes.Count > 0
+        && (SplitArgsBuilder.IsMovContainer(info.Container) || SplitArgsBuilder.IsMatroskaContainer(info.Container))
+        && info.VideoStreams.Count > 0
+        && !info.VideoStreams[0].IsCoverPicture
+        && info.VideoStreams.Count(v => !v.IsCoverPicture) == 1;
+
+    /// <summary>The command of one selected part on the seek route, or null for a part that keeps the <c>-to</c> command (T-371).</summary>
+    private async Task<FfmpegArgs?> SeekRouteAsync(
+        SplitRequest req,
+        MediaInfo info,
+        IReadOnlyList<TimeSpan> keyframes,
+        PlannedSegment planned,
+        int oneBasedIndex,
+        TimeSpan? end,
+        Dictionary<TimeSpan, SettledAim> settled,
+        string tempFile,
+        List<string> warnings,
+        CancellationToken ct)
+    {
+        if (!TakesSeekRoute(req, info, keyframes))
+        {
+            return null;
+        }
+
+        TimeSpan? start = null;
+        TimeSpan? aim = null;
+        if (oneBasedIndex > 1)
+        {
+            start = planned.SnappedStart;
+            if (!keyframes.Any(k => (k - planned.SnappedStart).Duration() <= SeekAim.LandingTolerance))
+            {
+                return null;
+            }
+
+            if (!settled.TryGetValue(planned.SnappedStart, out var known))
+            {
+                var found = await SettleAimAsync(req.InputPath, info, keyframes, planned.SnappedStart, ct).ConfigureAwait(false);
+                if (found is null)
+                {
+                    warnings.Add($"Part {oneBasedIndex.ToString(CultureInfo.InvariantCulture)} may hold pictures or sound from outside its range: the video could not be checked.");
+                    return null;
+                }
+
+                known = found.Value;
+            }
+
+            aim = known.Aim;
+        }
+
+        var keepEnd = false;
+        if (end is { } e && info.VideoStreams[0].VideoDelay is not 0)
+        {
+            var edge = await AskAsync(() => _landing!.GetKeyframeEdgeAsync(req.InputPath, e, ct)).ConfigureAwait(false);
+            keepEnd = edge is null || edge.HasLeadingPictures; // unknown: one frame too many, never one too few
+        }
+
+        return SplitArgsBuilder.PerSegmentSeek(
+            FfmpegInputPath(req), start, aim, end, keepEnd, info.StartTime, tempFile, info.VideoStreams[0].TimeBase);
+    }
+
+    /// <summary>
+    /// The aim of the part that starts on <paramref name="keyframe"/> (T-371): W, a lead before it, when a seek there lands at or before
+    /// the keyframe and, on Matroska, finds the sound that far back; else an earlier keyframe, up to 8 back; else the file's start. Null
+    /// when the demuxer could not say where any of the seeks tried lands.
+    /// </summary>
+    private async Task<SettledAim?> SettleAimAsync(
+        string path, MediaInfo info, IReadOnlyList<TimeSpan> keyframes, TimeSpan keyframe, CancellationToken ct)
+    {
+        var zero = keyframe - SmartCutArgsBuilder.EndTrimSeekLead;
+        var asked = false;
+        var answered = false;
+        var earlier = keyframes.Where(k => k < zero).Reverse().Take(MaxAimsBack);
+        foreach (var aim in earlier.Prepend(zero))
+        {
+            // Nearer the start than the offset ffmpeg takes off a seek by itself, or before 0 where nothing can be asked.
+            if (aim < TimeSpan.Zero || aim - info.StartTime <= SplitArgsBuilder.FfmpegSeekOffset)
+            {
+                break;
+            }
+
+            asked = true;
+            var landed = await SeekAim.LandingAsync(_landing!, path, aim, ct).ConfigureAwait(false);
+            answered |= landed is not null;
+            if (landed is null || landed.Value - keyframe > SeekAim.LandingTolerance)
+            {
+                continue;
+            }
+
+            if (SplitArgsBuilder.IsMatroskaContainer(info.Container) && info.AudioStreams.Count > 0
+                && await AskAsync(() => _landing!.SoundReachesBackAsync(path, aim, zero, ct)).ConfigureAwait(false) != true)
+            {
+                continue;
+            }
+
+            return new SettledAim(aim);
+        }
+
+        // The file's start, which is always right, unless the demuxer could not say where any seek lands.
+        return asked && !answered ? null : new SettledAim(null);
+    }
+
+    /// <summary>
+    /// T-371: whether an all-parts split is written one run a part instead of by the segment muxer: a cut lags more than
+    /// <see cref="MaxMuxerLag"/> and every part's aim is settled (into <paramref name="settled"/>). A set that stays on the muxer although a
+    /// cut lags, or because no cut could be checked, says so in <paramref name="warnings"/>.
+    /// </summary>
+    private async Task<bool> ReroutesFullSetAsync(
+        SplitRequest req,
+        MediaInfo info,
+        IReadOnlyList<TimeSpan> keyframes,
+        SplitPlan plan,
+        Dictionary<TimeSpan, SettledAim> settled,
+        List<string> warnings,
+        CancellationToken ct)
+    {
+        if (!TakesSeekRoute(req, info, keyframes) || info.VideoStreams[0].VideoDelay is not > 0 || info.AudioStreams.Count == 0)
+        {
+            return false;
+        }
+
+        var path = req.InputPath;
+        IReadOnlyList<KeyframeSeekPoint>? points = _keyframeTimes is null
+            ? null
+            : await AskAsync(() => _keyframeTimes.GetKeyframeSeekPointsAsync(path, ct)).ConfigureAwait(false);
+        var checkedCuts = 0;
+        var lags = false;
+        foreach (var cut in plan.InteriorSnappedCuts)
+        {
+            TimeSpan? lag = null;
+            foreach (var point in points ?? Array.Empty<KeyframeSeekPoint>())
+            {
+                if ((point.Presentation - cut).Duration() <= SeekAim.LandingTolerance)
+                {
+                    lag = point.Presentation - point.Decoding;
+                    break;
+                }
+            }
+
+            if (lag is null && !SplitArgsBuilder.IsMatroskaContainer(info.Container))
+            {
+                lag = (await AskAsync(() => _landing!.GetKeyframeEdgeAsync(path, cut, ct)).ConfigureAwait(false))?.Lag;
+            }
+
+            if (lag is null)
+            {
+                continue;
+            }
+
+            checkedCuts++;
+            if (lag.Value > MaxMuxerLag)
+            {
+                lags = true;
+                break;
+            }
+        }
+
+        if (!lags)
+        {
+            if (checkedCuts == 0 && plan.InteriorSnappedCuts.Count > 0)
+            {
+                warnings.Add(UncheckedSetWarning);
+            }
+
+            return false;
+        }
+
+        foreach (var segment in plan.Segments.Skip(1))
+        {
+            var aim = keyframes.Any(k => (k - segment.SnappedStart).Duration() <= SeekAim.LandingTolerance)
+                ? await SettleAimAsync(path, info, keyframes, segment.SnappedStart, ct).ConfigureAwait(false)
+                : null;
+            if (aim is null)
+            {
+                warnings.Add(UncheckedSetWarning);
+                return false;
+            }
+
+            settled[segment.SnappedStart] = aim.Value;
+        }
+
+        return true;
+    }
+
+    /// <summary>A probe question that throws (anything but a cancellation) cannot say, which is the same as null.</summary>
+    private static async Task<T?> AskAsync<T>(Func<Task<T>> question)
+    {
+        try
+        {
+            return await question().ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            return default;
+        }
     }
 
     /// <summary>

@@ -1268,7 +1268,7 @@ public sealed class LosslessBoundaryIntegrationTests : IClassFixture<LosslessBou
         var (check, path) = await SubsetAsync(shape, 2, 2.0);
 
         check.StartsRight.Should().BeTrue(check.Describe());
-        (await LosslessBoundary.ChapterStartsAsync(path)).Should().Equal(new[] { 0.0, 1.5 }, "the chapter at 3.5 s is 1.5 s into a part that starts at 2 s");
+        (await LosslessBoundary.ChapterStartsAsync(path)).Should().Equal(new[] { 0.0, 1.502 }, "the chapter at 3.5 s is 1.5 s into a part whose zero is 2 ms before its keyframe at 2 s (T-371)");
     }
 
     // ---- The probe fields the engine converts by (SPEC-004 I37-I39), on the real files -------------------------

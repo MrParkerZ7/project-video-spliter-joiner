@@ -643,6 +643,12 @@ internal sealed class FakeSettings : IAppSettings
 /// </summary>
 internal sealed class BulkIdrProbe : IMediaProbe, IVideoFrameProbe, ISeekLandingProbe
 {
+    public Task<KeyframeEdge?> GetKeyframeEdgeAsync(string path, TimeSpan keyframe, CancellationToken ct = default) =>
+        Task.FromResult<KeyframeEdge?>(null);
+
+    public Task<bool?> SoundReachesBackAsync(string path, TimeSpan aim, TimeSpan time, CancellationToken ct = default) =>
+        Task.FromResult<bool?>(null);
+
     public BulkFakeProbe Inner { get; } = new();
 
     /// <summary>Where a seek aimed at a time lands (T-352); by default on the aim, as a good seek index does.</summary>

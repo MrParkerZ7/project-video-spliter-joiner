@@ -1323,6 +1323,124 @@ public sealed class MediaProbe : IMediaProbe, IVideoFrameProbe, ISeekLandingProb
         }
     }
 
+    /// <summary>The first read of a keyframe's edge (T-371): never a whole GOP first.</summary>
+    internal const int EdgeFirstPackets = 32;
+
+    /// <summary>The most packets (of every stream) a sound question reads (T-371).</summary>
+    internal const int SoundMaxPackets = 3_000;
+
+    /// <inheritdoc />
+    public async Task<KeyframeEdge?> GetKeyframeEdgeAsync(string path, TimeSpan keyframe, CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(path) || !File.Exists(path) || keyframe < TimeSpan.Zero)
+        {
+            return null;
+        }
+
+        // A seek to the keyframe's own time may land before it (the walk goes on to it) or, on some index, after it: then start earlier.
+        var from = keyframe;
+        foreach (var back in new[] { 1, 5, 30 })
+        {
+            var first = await ReadBoundPacketsAsync(path, from, 1, ct).ConfigureAwait(false);
+            if (first is not { Count: > 0 })
+            {
+                return null;
+            }
+
+            if (first[0].Pts <= keyframe + EndTrimLandingTolerance || from == TimeSpan.Zero)
+            {
+                break;
+            }
+
+            from = keyframe > TimeSpan.FromSeconds(back) ? keyframe - TimeSpan.FromSeconds(back) : TimeSpan.Zero;
+        }
+
+        for (var count = EdgeFirstPackets; ; count = Math.Min(count * 2, EndTrimMaxPackets))
+        {
+            var packets = await ReadBoundPacketsAsync(path, from, count, ct).ConfigureAwait(false);
+            if (packets is not { Count: > 0 })
+            {
+                return null;
+            }
+
+            var ended = packets.Count < count;
+            var at = packets.FindIndex(p => p.Key && (p.Pts - keyframe).Duration() <= EndTrimLandingTolerance);
+            if (at >= 0)
+            {
+                var key = packets[at];
+                var leading = false;
+                for (var i = at + 1; i < packets.Count; i++)
+                {
+                    if (packets[i].Pts > key.Pts)
+                    {
+                        return new KeyframeEdge(key.Pts - key.Dts, leading);
+                    }
+
+                    leading = true;
+                }
+
+                if (ended)
+                {
+                    return new KeyframeEdge(key.Pts - key.Dts, leading);
+                }
+            }
+
+            if (ended || count >= EndTrimMaxPackets)
+            {
+                return null;
+            }
+        }
+    }
+
+    /// <inheritdoc />
+    public async Task<bool?> SoundReachesBackAsync(string path, TimeSpan aim, TimeSpan time, CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(path) || !File.Exists(path) || aim < TimeSpan.Zero)
+        {
+            return null;
+        }
+
+        for (var count = 64; ; count = Math.Min(count * 2, SoundMaxPackets))
+        {
+            // Every stream: with -select_streams a, ffprobe seeks by the sound's own index, not as ffmpeg's -ss does.
+            var interval = string.Create(CultureInfo.InvariantCulture, $"{aim.TotalSeconds:0.######}%+#{count}");
+            var args = FfmpegArgs.ForFfprobe()
+                .Raw(
+                    "-v", "error",
+                    "-read_intervals", interval,
+                    "-show_entries", "packet=codec_type,pts_time,dts_time",
+                    "-print_format", "json")
+                .WithPresentationTimes(path)
+                .Input(path);
+
+            FfprobePacketsRoot? root;
+            try
+            {
+                root = JsonDeserialize<FfprobePacketsRoot>(await _ffprobe.RunJsonAsync(args, ct).ConfigureAwait(false));
+            }
+            catch (Exception ex) when (ex is FfprobeException or JsonException)
+            {
+                return null;
+            }
+
+            if (root?.Packets is not { Count: > 0 } packets)
+            {
+                return null;
+            }
+
+            var sound = packets.FirstOrDefault(p => string.Equals(p.CodecType, "audio", StringComparison.Ordinal));
+            if (sound is not null)
+            {
+                return TryParseSeconds(sound.PtsTime ?? sound.DtsTime, out var shown) ? shown <= time : null;
+            }
+
+            if (packets.Count < count || count >= SoundMaxPackets)
+            {
+                return true;
+            }
+        }
+    }
+
     /// <summary>A video packet of a bound read: its presentation and decoding time (each standing in for the other when absent) and its key flag.</summary>
     private readonly record struct BoundPacket(TimeSpan Pts, TimeSpan Dts, bool Key);
 

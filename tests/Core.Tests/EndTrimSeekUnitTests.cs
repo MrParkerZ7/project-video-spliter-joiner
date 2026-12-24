@@ -653,6 +653,12 @@ public sealed class EndTrimSeekUnitTests : IDisposable
     /// </summary>
     private sealed class RouteProbe : IMediaProbe, IVideoFrameProbe, ISeekLandingProbe
     {
+        public Task<KeyframeEdge?> GetKeyframeEdgeAsync(string path, TimeSpan keyframe, CancellationToken ct = default) =>
+            Task.FromResult<KeyframeEdge?>(null);
+
+        public Task<bool?> SoundReachesBackAsync(string path, TimeSpan aim, TimeSpan time, CancellationToken ct = default) =>
+            Task.FromResult<bool?>(null);
+
         private readonly FixedInfoProbe _source = new(Info(), Grid2s);
         private readonly ProbeResult _output;
         private readonly IReadOnlyList<TimeSpan>? _outputFrames;

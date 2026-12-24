@@ -36,7 +36,27 @@ public interface ISeekLandingProbe
     /// </summary>
     Task<EndTrimBound?> GetEndTrimBoundAsync(
         string path, TimeSpan keyframe, TimeSpan lastKeyframe, TimeSpan end, CancellationToken ct = default);
+
+    /// <summary>
+    /// What a lossless part needs to know about the keyframe it starts or ends on (T-371, SPEC-001 I82): its <b>lag</b>, the time it is
+    /// shown less the time it is decoded, and whether it has <b>leading pictures</b>, packets stored after it and shown before it (an open
+    /// GOP). Read from where a seek to the keyframe lands (from earlier when that is later than the keyframe) to the packet that is the
+    /// keyframe, then on to the first packet shown after it. A read that ends at the end of the file is an answer. Null when it cannot be
+    /// said: no file, ffprobe failed, a packet with no time, the keyframe not met within 16,384 packets; never an error. A Matroska file's
+    /// <c>Lag</c> is not to be used: ffprobe gives no decoding time after a seek there.
+    /// </summary>
+    Task<KeyframeEdge?> GetKeyframeEdgeAsync(string path, TimeSpan keyframe, CancellationToken ct = default);
+
+    /// <summary>
+    /// Whether the first sound packet read after a seek aimed at <paramref name="aim"/>, of any sound track, is shown at or before
+    /// <paramref name="time"/> (T-371): a Matroska file can store its sound far from its picture. True also when no sound packet comes
+    /// within 3,000 packets; null when it cannot be said; never an error.
+    /// </summary>
+    Task<bool?> SoundReachesBackAsync(string path, TimeSpan aim, TimeSpan time, CancellationToken ct = default);
 }
+
+/// <summary>The answer of <see cref="ISeekLandingProbe.GetKeyframeEdgeAsync"/> (T-371).</summary>
+public sealed record KeyframeEdge(TimeSpan Lag, bool HasLeadingPictures);
 
 /// <summary>
 /// The answer of <see cref="ISeekLandingProbe.GetEndTrimBoundAsync"/> (T-280): the decoding time, counted from the cut's keyframe, from

@@ -7,6 +7,12 @@ goal; `0.1.0` is the first end-to-end, shippable cut.
 
 ## [Unreleased]
 
+### Fixed
+- **A lossless part of an `.mp4`, `.mov` or `.mkv` holds its own pictures and sound.** On a video with stretches of few new pictures (a
+  screen recording, a camera, slides), a part could open with seconds of the part before it, and splitting into all the parts could leave
+  much of the sound unheard, with no warning. Parts of ordinary files also no longer run a couple of frames past their end. Where the
+  video cannot be checked, the result says so. A split into all parts can still hide up to a quarter of a second of sound at a cut.
+
 ### Added
 - **Bulk Cut: version history for a saved cut profile.** The **✎ Edit…** window has a **History** button that lists what the
   profile's intro and outro were before, newest first, each with **Restore**. One version is kept per edit, the newest 20,

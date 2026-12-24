@@ -1,3 +1,4 @@
+using System.Globalization;
 using VideoSplitJoiner.Core.Ffmpeg;
 using VideoSplitJoiner.Core.Media;
 
@@ -211,6 +212,133 @@ public static class SplitArgsBuilder
             .Raw("-avoid_negative_ts", keepHiddenStart && seekOffset == TimeSpan.Zero ? "disabled" : "make_zero")
             .Output(outputPath);
     }
+
+    /// <summary>
+    /// Build the command of one part of an MP4, QuickTime or Matroska file (T-371, SPEC-001 I82): an input seek; what is shown before the
+    /// part is dropped, and what is shown from its end on. The part from the keyframe K to the keyframe E holds the pictures shown in
+    /// [K, E) and the sound from <see cref="SmartCutArgsBuilder.EndTrimSeekLead"/> before K to as much before E. All times are source
+    /// timestamps. <c>-to</c> and stream copy's own end test go by DECODING time, which on a file with idle stretches is far before the
+    /// time a keyframe is shown; so the part's zero is W = K less the lead, the length is <c>-t</c>, and the pictures are dropped by the
+    /// time they are shown.
+    /// </summary>
+    /// <param name="start">K, the keyframe the part starts on; null for the first part, read from the file's start (W is the format start).</param>
+    /// <param name="aim">
+    /// Where the input seek is aimed: a time at or before W (normally W itself) or an earlier keyframe's, whose landing is at or before K;
+    /// null to read from the file's start. Not used for the first part.
+    /// </param>
+    /// <param name="end">E, the keyframe the next part starts on; null for the last part, which runs to the end.</param>
+    /// <param name="keepEnd">True when E has leading pictures (an open GOP): they cannot be decoded without E, which is kept with them.</param>
+    public static FfmpegArgs PerSegmentSeek(
+        string inputPath,
+        TimeSpan? start,
+        TimeSpan? aim,
+        TimeSpan? end,
+        bool keepEnd,
+        TimeSpan sourceStartTime,
+        string outputPath,
+        string? videoTimeBase = null)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(inputPath);
+        ArgumentException.ThrowIfNullOrWhiteSpace(outputPath);
+
+        var tick = TickOf(videoTimeBase);
+        // Where the output shows the source time t: ffmpeg rounds the whole offset (-W) to the video's own ticks, half away from zero.
+        double Written(TimeSpan t, TimeSpan zeroAt) => tick is { } s
+            ? (Math.Round(t.TotalSeconds / s) + Math.Round(-(sourceStartTime + zeroAt).TotalSeconds / s, MidpointRounding.AwayFromZero)) * s
+            : (t - sourceStartTime - zeroAt).TotalSeconds;
+        // Half a tick beside a picture's time separates it from its neighbour at any frame rate; never under the times' own rounding.
+        var margin = tick is { } step ? Math.Max(step / 2, 0.000005) : 0.000005;
+
+        var lead = SmartCutArgsBuilder.EndTrimSeekLead;
+        // W and E, counted from the format start as ffmpeg's input -ss is, floored to the microsecond ffmpeg reads.
+        var zero = start is { } k ? Floored(k - sourceStartTime) - lead : TimeSpan.Zero;
+
+        var args = FfmpegArgs.ForFfmpeg().Raw("-y");
+        if (start is not null)
+        {
+            var seek = TimeSpan.Zero;
+            if (aim is { } a)
+            {
+                seek = a == start.Value - lead ? zero : Floored(a - sourceStartTime);
+            }
+
+            var offset = seek > TimeSpan.Zero ? seek - zero : -zero;
+            if (offset != TimeSpan.Zero)
+            {
+                args.Raw("-itsoffset", SplitPlanner.ToFfmpegSeconds(offset));
+            }
+
+            if (seek > TimeSpan.Zero)
+            {
+                args.Raw("-ss", SplitPlanner.ToFfmpegSeconds(seek));
+            }
+        }
+
+        args.Input(inputPath);
+
+        var terms = new List<string>();
+        if (start is not null)
+        {
+            // An unknown time base: below 0, so K itself can never be taken for a picture before it.
+            var first = tick is null ? 0 : Written(start.Value, zero) - margin;
+            terms.Add(string.Create(CultureInfo.InvariantCulture, $"lt(pts*tb\\,{(first > 0 ? first.ToString("0.000000", CultureInfo.InvariantCulture) : "0")})"));
+        }
+
+        if (end is { } e)
+        {
+            // Each part ends the lead before E, where the next one starts; 2 µs less, so a packet exactly there is the next part's only.
+            var at = Floored(e - sourceStartTime) - zero;
+            var length = at - lead - TimeSpan.FromMicroseconds(2);
+            args.Raw("-t", SplitPlanner.ToFfmpegSeconds(length > TimeSpan.Zero ? length : TimeSpan.Zero));
+
+            // By where E itself is written: at a timescale of 24 or 30 the lead of W rounds away, at 480 it rounds up to a whole tick.
+            var from = tick is null
+                ? (keepEnd ? at + lead : at - lead - TimeSpan.FromMicroseconds(10)).TotalSeconds
+                : Written(e, zero) + (keepEnd ? margin : -margin);
+            terms.Add(string.Create(CultureInfo.InvariantCulture, $"gte(pts*tb\\,{from:0.000000})"));
+        }
+
+        args.Raw("-map", "0")
+            .Raw("-c", "copy");
+        if (start is not null)
+        {
+            // Per stream: a bare -copypriorss drops the cover picture and the timecode track.
+            args.Raw("-copypriorss:v:0", "0", "-copypriorss:a", "0", "-copypriorss:s", "0");
+        }
+
+        args.Raw("-avoid_negative_ts", "disabled");
+        if (terms.Count > 0)
+        {
+            // A picture with no time at all is left to the muxer, which refuses it: dropping it would write an unplayable file.
+            args.Raw("-bsf:v:0", $"noise=drop=not(eq(pts\\,nopts))*({string.Join("+", terms)})");
+        }
+
+        return args.Output(outputPath);
+    }
+
+    /// <summary>The seconds of one tick of a stream's time base (<c>1/480</c>), or null when it is not known.</summary>
+    private static double? TickOf(string? timeBase)
+    {
+        var parts = timeBase?.Split('/');
+        return parts is { Length: 2 }
+            && double.TryParse(parts[0], NumberStyles.Float, CultureInfo.InvariantCulture, out var num)
+            && double.TryParse(parts[1], NumberStyles.Float, CultureInfo.InvariantCulture, out var den)
+            && num > 0 && den > 0
+            ? num / den
+            : null;
+    }
+
+    /// <summary>
+    /// True for an output name whose muxer keeps the route's times (T-371): the MP4, QuickTime and Matroska names. The route writes with
+    /// <c>-avoid_negative_ts disabled</c>, and another muxer (an MP4 named <c>.flv</c>) stores its first decoding times, which are below 0,
+    /// as huge ones.
+    /// </summary>
+    internal static bool KeepsRouteTimes(string extension) =>
+        RouteExtensions.Contains(extension, StringComparer.OrdinalIgnoreCase);
+
+    private static readonly string[] RouteExtensions = { ".mp4", ".m4v", ".mov", ".3gp", ".3g2", ".f4v", ".mkv", ".webm" };
+
+    private static TimeSpan Floored(TimeSpan t) => TimeSpan.FromTicks(t.Ticks - (t.Ticks % TimeSpan.TicksPerMicrosecond));
 
     /// <summary>
     /// Build the command of one part of an ASF file (<c>.wmv</c>), which no aim of a seek starts on its keyframe reliably (T-337): the
