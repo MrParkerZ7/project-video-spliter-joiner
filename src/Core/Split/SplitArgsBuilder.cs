@@ -46,12 +46,18 @@ public static class SplitArgsBuilder
     /// True for a source that hides its first pictures (<see cref="HidesItsFirstPictures"/>, T-341): <c>-avoid_negative_ts disabled</c>, so
     /// they stay before the first part's start. By default ffmpeg moves everything up to zero for this muxer, which shows them.
     /// </param>
+    /// <param name="segmentFrames">
+    /// For a source whose packets carry no presentation time (<see cref="LacksPresentationTimes"/>, T-330): the video packet number each
+    /// boundary keyframe has, counted from the first keyframe's, sent as <c>-segment_frames</c> in place of the times, which the muxer
+    /// could compare with nothing. Null for every other source.
+    /// </param>
     public static FfmpegArgs SegmentMuxer(
         string inputPath,
         IReadOnlyList<TimeSpan> interiorSnappedCuts,
         string outputPattern,
         TimeSpan segmentTimeDelta,
-        bool keepHiddenStart = false)
+        bool keepHiddenStart = false,
+        IReadOnlyList<int>? segmentFrames = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(inputPath);
         ArgumentNullException.ThrowIfNull(interiorSnappedCuts);
@@ -70,12 +76,19 @@ public static class SplitArgsBuilder
             .Input(inputPath)
             .Raw("-map", "0")
             .Raw("-c", "copy")
-            .Raw("-f", "segment")
-            .Raw("-segment_times", SplitPlanner.ToSegmentTimes(interiorSnappedCuts));
+            .Raw("-f", "segment");
 
-        if (segmentTimeDelta > TimeSpan.Zero)
+        if (segmentFrames is not null)
         {
-            args.Raw("-segment_time_delta", SplitPlanner.ToFfmpegSeconds(segmentTimeDelta));
+            args.Raw("-segment_frames", string.Join(",", segmentFrames.Select(n => n.ToString(CultureInfo.InvariantCulture))));
+        }
+        else
+        {
+            args.Raw("-segment_times", SplitPlanner.ToSegmentTimes(interiorSnappedCuts));
+            if (segmentTimeDelta > TimeSpan.Zero)
+            {
+                args.Raw("-segment_time_delta", SplitPlanner.ToFfmpegSeconds(segmentTimeDelta));
+            }
         }
 
         if (keepHiddenStart)
@@ -145,7 +158,8 @@ public static class SplitArgsBuilder
     /// the anchor, the same way it is from the keyframe.
     /// </param>
     /// <param name="seekLead">
-    /// <b>Matroska (T-234, T-245).</b> How much later than the keyframe this source's seek has to aim (<see cref="SeekLead"/>), or zero. It is
+    /// <b>Matroska, AVI and FLV (T-234, T-245, T-330).</b> How much later than the keyframe this source's seek has to aim
+    /// (<see cref="SeekLead"/>, less an FLV keyframe's decoding lag, which can make it negative), or zero. It is
     /// added to <c>-ss</c>, and <c>-itsoffset</c> adds it to the input's timestamps, so they still count from the keyframe: <c>-to</c>,
     /// the chapters and the progress are those of a seek to the keyframe itself. Moving <c>-ss</c> alone is not enough: a part shorter than
     /// the lead would end before its own time zero, and ffmpeg refuses a <c>-to</c> of 0. Not used for a part read from the file's start.
@@ -179,7 +193,7 @@ public static class SplitArgsBuilder
 
         var args = FfmpegArgs.ForFfmpeg()
             .Raw("-y");
-        if (seekLead > TimeSpan.Zero)
+        if (seekLead != TimeSpan.Zero)
         {
             args.Raw("-itsoffset", SplitPlanner.ToFfmpegSeconds(seekLead));
         }
@@ -407,9 +421,9 @@ public static class SplitArgsBuilder
     internal static readonly TimeSpan SeekRounding = TimeSpan.FromMicroseconds(1);
 
     /// <summary>
-    /// The <c>seekLead</c> of <see cref="PerSegment"/> for <paramref name="info"/> (T-245): for a Matroska source
-    /// <see cref="SeekRounding"/>, plus <see cref="FfmpegSeekOffset"/> when any video stream has a delay, the condition ffmpeg itself goes
-    /// by; zero for every other container. The seek then aims at the keyframe itself, so it lands on it however close the next one is, on a
+    /// The <c>seekLead</c> of <see cref="PerSegment"/> for <paramref name="info"/> (T-245, T-330). <see cref="FfmpegSeekOffset"/> plus
+    /// <see cref="SeekRounding"/> for a Matroska, AVI or FLV source when any video stream has a delay, the condition ffmpeg itself goes
+    /// by; <see cref="SeekRounding"/> alone for a Matroska source without one; zero otherwise. The seek then aims at the keyframe itself, so it lands on it however close the next one is, on a
     /// last GOP of a single frame, and in a file whose cues are earlier than its keyframes (by less than a GOP). T-234 aimed just before
     /// the next keyframe instead, which failed in all three.
     /// </summary>
@@ -417,13 +431,33 @@ public static class SplitArgsBuilder
     {
         ArgumentNullException.ThrowIfNull(info);
 
-        if (!IsMatroskaContainer(info.Container))
+        var matroska = IsMatroskaContainer(info.Container);
+        if (info.VideoStreams.Any(v => v.VideoDelay > 0))
         {
-            return TimeSpan.Zero;
+            return matroska || IsAviContainer(info.Container) || IsFlvContainer(info.Container)
+                ? FfmpegSeekOffset + SeekRounding
+                : TimeSpan.Zero;
         }
 
-        return info.VideoStreams.Any(v => v.VideoDelay > 0) ? FfmpegSeekOffset + SeekRounding : SeekRounding;
+        return matroska ? SeekRounding : TimeSpan.Zero;
     }
+
+    /// <summary>
+    /// True for a source whose video packets have no presentation time: an AVI with a video delay (T-330), which stores one time per
+    /// packet and ffmpeg takes it for the decoding time. The segment muxer then cuts on none of them.
+    /// </summary>
+    internal static bool LacksPresentationTimes(MediaInfo info)
+    {
+        ArgumentNullException.ThrowIfNull(info);
+
+        return IsAviContainer(info.Container) && info.VideoStreams.Any(v => v.VideoDelay > 0);
+    }
+
+    /// <summary>True for ffprobe's <c>format_name</c> of an AVI file (<c>avi</c>); null or blank is false.</summary>
+    internal static bool IsAviContainer(string? container) => string.Equals(container, "avi", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>True for ffprobe's <c>format_name</c> of an FLV file (<c>flv</c>); null or blank is false.</summary>
+    internal static bool IsFlvContainer(string? container) => string.Equals(container, "flv", StringComparison.OrdinalIgnoreCase);
 
     /// <summary>True for ffprobe's <c>format_name</c> of a Matroska or WebM file (<c>matroska,webm</c>); null or blank is false.</summary>
     internal static bool IsMatroskaContainer(string? container) =>

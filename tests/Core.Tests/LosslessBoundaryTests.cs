@@ -147,6 +147,20 @@ public sealed class LosslessBoundaryTests
             "-segment_times", "3,6", "-reset_timestamps", "1", @"C:\out\part%03d.mp4");
     }
 
+    // serves-spec: SPEC-001#I83 - T-330: a source with no presentation times is cut by packet number, not by time.
+    [Trait("serves-spec", "SPEC-001")]
+    [Fact]
+    public void SegmentMuxer_WithPacketNumbers_CutsByThemAndNotByTime()
+    {
+        var tokens = SplitArgsBuilder.SegmentMuxer(
+            @"C:\in.avi", new[] { S(3), S(6) }, @"C:\out\part%03d.avi", S(0.016667), segmentFrames: new[] { 90, 180 }).ToList();
+
+        tokens.Should().Equal(
+            "-hide_banner", "-nostdin", "-y", "-i", @"C:\in.avi", "-map", "0", "-c", "copy", "-f", "segment",
+            "-segment_frames", "90,180", "-reset_timestamps", "1", @"C:\out\part%03d.avi");
+        SplitArgsBuilder.SatisfiesCopyInvariant(tokens).Should().BeTrue();
+    }
+
     // serves-spec: SPEC-001#I14 — a negative delta is a caller bug.
     [Trait("serves-spec", "SPEC-001")]
     [Fact]

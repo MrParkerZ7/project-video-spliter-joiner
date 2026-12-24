@@ -68,7 +68,7 @@ public interface IMediaProbe
 public sealed record KeyframeScanCall(Task<IReadOnlyList<TimeSpan>> Keyframes, Task Ended);
 
 /// <inheritdoc cref="IMediaProbe" />
-public sealed class MediaProbe : IMediaProbe, IVideoFrameProbe, ISeekLandingProbe, IHeadKeyframeProbe, IClipHeadProbe, ISoundPacketProbe
+public sealed class MediaProbe : IMediaProbe, IVideoFrameProbe, ISeekLandingProbe, IHeadKeyframeProbe, IClipHeadProbe, ISoundPacketProbe, IKeyframePacketProbe
 {
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
@@ -596,6 +596,55 @@ public sealed class MediaProbe : IMediaProbe, IVideoFrameProbe, ISeekLandingProb
         var json = await _ffprobe.RunJsonAsync(PacketScanArgs(path), ct).ConfigureAwait(false);
         var root = JsonDeserialize<FfprobePacketsRoot>(json);
         return new KeyframeScan(KeyframeTimes(root).ToList().AsReadOnly(), SeekPoints(root), CopyStart(root));
+    }
+
+    /// <inheritdoc />
+    public async Task<IReadOnlyList<int>?> GetKeyframePacketNumbersAsync(
+        string path, IReadOnlyList<TimeSpan> keyframes, CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(keyframes);
+        if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
+        {
+            return null;
+        }
+
+        FfprobePacketsRoot? root;
+        try
+        {
+            root = JsonDeserialize<FfprobePacketsRoot>(await _ffprobe.RunJsonAsync(PacketScanArgs(path), ct).ConfigureAwait(false));
+        }
+        catch (Exception ex) when (ex is FfprobeException or JsonException)
+        {
+            return null;
+        }
+
+        var numbers = new int[keyframes.Count];
+        Array.Fill(numbers, -1);
+        var number = -1;
+        foreach (var p in root?.Packets ?? Enumerable.Empty<FfprobePacket>())
+        {
+            var key = IsKeyframeFlag(p.Flags);
+            if (number < 0 && !key)
+            {
+                continue;
+            }
+
+            number++;
+            if (!key || (!TryParseSeconds(p.PtsTime, out var time) && !TryParseSeconds(p.DtsTime, out time)))
+            {
+                continue;
+            }
+
+            for (var i = 0; i < keyframes.Count; i++)
+            {
+                if (numbers[i] < 0 && keyframes[i] == time)
+                {
+                    numbers[i] = number;
+                }
+            }
+        }
+
+        return numbers.All(n => n > 0) ? numbers : null;
     }
 
     /// <inheritdoc />

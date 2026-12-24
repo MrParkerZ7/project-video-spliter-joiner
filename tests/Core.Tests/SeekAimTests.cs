@@ -464,13 +464,14 @@ public sealed class SeekAimTests : IDisposable
         ValueAfter(runner2.Runs.Single().Tokens, "-ss").Should().Be("3");
     }
 
-    // serves-spec: SPEC-001#I75 / I74 - Matroska goes by its video delay (T-245) and is never asked; MPEG-TS and AVI keep the keyframe and are never asked.
+    // serves-spec: SPEC-001#I75 / I74 - Matroska goes by its video delay (T-245) and is never asked; MPEG-TS keeps the keyframe, AVI goes by its delay like Matroska (T-330); neither is asked.
     [Trait("serves-spec", "SPEC-001")]
     [Theory]
     [InlineData("matroska,webm", ".mkv", 2, "3.130435")]
     [InlineData("matroska,webm", ".mkv", 0, "3.000001")]
     [InlineData("mpegts", ".ts", 2, "3")]
-    [InlineData("avi", ".avi", 2, "3")]
+    [InlineData("avi", ".avi", 2, "3.130435")]
+    [InlineData("avi", ".avi", 0, "3")]
     public async Task Subset_OnOtherContainers_IsNeverAskedWhereASeekLands(string container, string extension, int delay, string expectedSs)
     {
         var info = Info(container);

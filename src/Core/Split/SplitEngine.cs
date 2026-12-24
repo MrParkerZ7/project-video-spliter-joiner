@@ -43,7 +43,8 @@ public sealed class SplitEngine : ISplitEngine
     private readonly IFfmpegRunner _runner;
     private readonly IMediaProbe _probe;
     private readonly ISeekLandingProbe? _landing; // T-237: MediaProbe is one; a probe that is not leaves an MP4 seek at the keyframe, as before
-    private readonly IHeadKeyframeProbe? _keyframeTimes; // T-371: the decoding times a scan already holds (Matroska, fragmented MP4)
+    private readonly IHeadKeyframeProbe? _keyframeTimes; // T-371: the decoding times a scan already holds (Matroska, fragmented MP4, FLV)
+    private readonly IKeyframePacketProbe? _packets; // T-330: which video packet each keyframe is, for an AVI the muxer cannot time
     private readonly ErrorLogWriter _logWriter;
     private readonly IDiskSpaceProbe _diskProbe;
     private readonly IOriginalDisposer _originalDisposer;
@@ -101,6 +102,7 @@ public sealed class SplitEngine : ISplitEngine
         _probe = probe ?? throw new ArgumentNullException(nameof(probe));
         _landing = probe as ISeekLandingProbe;
         _keyframeTimes = probe as IHeadKeyframeProbe;
+        _packets = probe as IKeyframePacketProbe;
         _logWriter = logWriter ?? throw new ArgumentNullException(nameof(logWriter));
         _diskProbe = diskProbe ?? throw new ArgumentNullException(nameof(diskProbe));
         _originalDisposer = originalDisposer ?? throw new ArgumentNullException(nameof(originalDisposer));
@@ -358,8 +360,15 @@ public sealed class SplitEngine : ISplitEngine
         var segmentTimes = ToMuxerSegmentTimes(plan.InteriorSnappedCuts, origin);
         var delta = HalfFrameDelta(video?.FrameRate);
 
+        // T-330: an AVI with a video delay has no time the muxer can compare with, so it is told the packets to cut at. When they cannot
+        // be read, the times are sent as before, the muxer cuts on none and the split fails without writing anything.
+        var segmentFrames = _packets is not null && SplitArgsBuilder.LacksPresentationTimes(info)
+            ? await _packets.GetKeyframePacketNumbersAsync(req.InputPath, plan.InteriorSnappedCuts, ct).ConfigureAwait(false)
+            : null;
+
         var args = SplitArgsBuilder.SegmentMuxer(
-            FfmpegInputPath(req), segmentTimes, tempPattern, delta, SplitArgsBuilder.HidesItsFirstPictures(info, copyStart, ext));
+            FfmpegInputPath(req), segmentTimes, tempPattern, delta, SplitArgsBuilder.HidesItsFirstPictures(info, copyStart, ext),
+            segmentFrames);
         AssertCopyInvariant(args);
 
         // T-069: the muxer stays a SINGLE ffmpeg pass. The runner reports one monotonic overall
@@ -449,7 +458,7 @@ public sealed class SplitEngine : ISplitEngine
     /// keyframe, up to which everything is dropped (<see cref="SplitArgsBuilder.PerSegmentFromBefore"/>, T-337). A part that comes out with no
     /// picture is never handed on: an aimed one is cut once more with the plain seek to its keyframe, and one that is still empty
     /// fails the run (T-245). The first part of a source that hides its first pictures (<paramref name="copyStart"/> is before its video's
-    /// start) hides them too (T-341). <paramref name="warnings"/> collects the notes for the result.
+    /// start) hides them too (T-341). An AVI or FLV source with a video delay gets the same seek lead as Matroska (T-330). <paramref name="warnings"/> collects the notes for the result.
     /// </summary>
     private async Task<IReadOnlyList<(PlannedSegment Planned, string TempFile)>> ExtractSelectedPerSegment(
         SplitRequest req,
@@ -514,6 +523,7 @@ public sealed class SplitEngine : ISplitEngine
 
                 // The part that starts at or before the first keyframe is the file's start: a lead would skip the sound before that keyframe.
                 lead = !fromFileStart && keyframes.Count > 0 && planned.SnappedStart > keyframes[0] ? SplitArgsBuilder.SeekLead(info) : TimeSpan.Zero;
+                lead = await LessDecodingLagAsync(req.InputPath, info, planned.SnappedStart, lead, ct).ConfigureAwait(false);
                 args = SplitArgsBuilder.PerSegment(
                     FfmpegInputPath(req), planned.SnappedStart, end, sourceStartTime, tempFile, anchor, lead, keepHiddenStart);
             }
@@ -552,7 +562,7 @@ public sealed class SplitEngine : ISplitEngine
             var result = await _runner.RunAsync(args, reportedDuration, runProgress, ct).ConfigureAwait(false);
             ThrowIfFailed(result, args);
 
-            if (result.WroteNoVideo(firstVideoIsCover) && (routed is not null || anchor is not null || lead > SplitArgsBuilder.SeekRounding))
+            if (result.WroteNoVideo(firstVideoIsCover) && (routed is not null || anchor is not null || lead > SplitArgsBuilder.SeekRounding || lead < TimeSpan.Zero))
             {
                 args = SplitArgsBuilder.PerSegment(FfmpegInputPath(req), planned.SnappedStart, end, sourceStartTime, tempFile);
                 AssertCopyInvariant(args);
@@ -575,6 +585,29 @@ public sealed class SplitEngine : ISplitEngine
         }
 
         return produced;
+    }
+
+    /// <summary>
+    /// T-330: an FLV is sought by DECODING time, and a keyframe is decoded before it is shown, so the lead of its seek is that much less.
+    /// Aimed by the shown time, a keyframe that follows within the lag was landed on instead. Any other source keeps <paramref name="lead"/>.
+    /// </summary>
+    private async Task<TimeSpan> LessDecodingLagAsync(string path, MediaInfo info, TimeSpan keyframe, TimeSpan lead, CancellationToken ct)
+    {
+        if (lead <= SplitArgsBuilder.SeekRounding || _keyframeTimes is null || !SplitArgsBuilder.IsFlvContainer(info.Container))
+        {
+            return lead;
+        }
+
+        var points = await _keyframeTimes.GetKeyframeSeekPointsAsync(path, ct).ConfigureAwait(false);
+        foreach (var point in points ?? Array.Empty<KeyframeSeekPoint>())
+        {
+            if ((point.Presentation - keyframe).Duration() <= SeekAim.LandingTolerance)
+            {
+                return lead - (point.Presentation - point.Decoding);
+            }
+        }
+
+        return lead;
     }
 
     /// <summary>Where a part's input seek is aimed (T-371): a time, or null for the file's start, which is always right and only slower.</summary>

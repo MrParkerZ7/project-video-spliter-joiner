@@ -145,6 +145,27 @@ public sealed class LosslessBoundaryFixtures : IDisposable
                 return await SmartCutJointIntegrityTests.MakeFixtureAsync(
                     Dir, "h264.avi", 8, 30, "-c:v", "libx264", "-bf", "2", "-g", "30", "-keyint_min", "30", "-sc_threshold", "0");
 
+            // T-330: 12 s of AVI with a 2 s GOP and MP3 sound, B-frames (H.264, MPEG-4, MPEG-2) and the control without.
+            case "avigop2h264":
+                return await MakeAviAsync("gop2h264.avi", "-c:v", "libx264", "-bf", "2", "-keyint_min", "60", "-sc_threshold", "0");
+            case "avigop2mpeg4":
+                return await MakeAviAsync("gop2mpeg4.avi", "-c:v", "mpeg4", "-bf", "2", "-b:v", "1M");
+            case "avigop2mpeg2":
+                return await MakeAviAsync("gop2mpeg2.avi", "-c:v", "mpeg2video", "-bf", "2", "-b:v", "1M");
+            case "avigop2bf0":
+                return await MakeAviAsync("gop2bf0.avi", "-c:v", "libx264", "-bf", "0", "-keyint_min", "60", "-sc_threshold", "0");
+
+            // T-330 review: the first B-frame comes 3 s in (noise, adaptive B-frames), so it is the first packet with a presentation time.
+            case "avilateb":
+                return await MakeAviAsync(
+                    "lateb.avi", "-vf", "noise=alls=100:allf=t:enable='lt(t,3)'", "-c:v", "mpeg4", "-bf", "2", "-b_strategy", "1", "-b:v", "2M");
+
+            // T-330 review: an FLV with a second keyframe one frame after the one at frame 120, inside the video delay.
+            case "flvclose":
+                return await SmartCutJointIntegrityTests.MakeFixtureAsync(
+                    Dir, "close.flv", 8, 30, "-c:v", "libx264", "-bf", "2", "-g", "600", "-sc_threshold", "0",
+                    "-force_key_frames", "expr:eq(n,60)+eq(n,120)+eq(n,121)", "-ar", "44100");
+
             // HEVC with B-frames (libx265 defaults), closed 2 s GOP.
             case "hevc":
                 return await SmartCutJointIntegrityTests.MakeFixtureAsync(
@@ -357,6 +378,20 @@ public sealed class LosslessBoundaryFixtures : IDisposable
             default:
                 throw new ArgumentOutOfRangeException(nameof(shape), shape, "unknown fixture shape");
         }
+    }
+
+    private async Task<string> MakeAviAsync(string name, params string[] videoArgs)
+    {
+        var path = Path.Combine(Dir, name);
+        var run = await Runner().RunAsync(FfmpegArgs.ForFfmpeg()
+            .Raw("-y", "-loglevel", "error")
+            .Raw("-f", "lavfi", "-i", "testsrc=size=320x240:rate=30:duration=12")
+            .Raw("-f", "lavfi", "-i", "sine=frequency=440:duration=12")
+            .Raw(videoArgs)
+            .Raw("-g", "60", "-pix_fmt", "yuv420p", "-c:a", "libmp3lame", "-shortest")
+            .Output(path));
+        run.ExitCode.Should().Be(0, run.StdErrText);
+        return path;
     }
 
     /// <summary>
@@ -1368,6 +1403,147 @@ public sealed class LosslessBoundaryIntegrationTests : IClassFixture<LosslessBou
         var check = (await CheckPartsAsync(src, sourceFrames, new[] { (2, plan[1].Start, plan[1].End, result.Segments.Single().Path) }))[0];
         check.StartsRight.Should().BeTrue(check.Describe());
         check.CountRight.Should().BeTrue(check.Describe());
+    }
+
+    // ---- T-330: AVI and FLV with a video delay -----------------------------------------------------------------
+    //
+    // The AVI fixtures have a keyframe every 60 frames. Their packets carry only a decoding time, which the keyframe list
+    // holds, so the expected first frame of a part is named by its number and not looked up by its time.
+
+    private async Task<int> AssertStartsOnFrameAsync(IReadOnlyList<LosslessBoundary.Frame> sourceFrames, string part, int frame)
+    {
+        var frames = await LosslessBoundary.FramesAsync(part, _dir);
+        var described = $"{Path.GetFileName(part)}: {frames.Count} frames, first = {LosslessBoundary.Describe(sourceFrames, frames[0].Hash)}";
+        _output.WriteLine(described);
+        frames[0].Hash.Should().Be(sourceFrames[frame].Hash, $"the part starts on source frame {frame}; {described}");
+        return frames.Count;
+    }
+
+    // serves-spec: SPEC-001#I83 - T-330 repro: ffmpeg takes 0.1304 s off an input seek on an AVI with a video delay, so a
+    // selected part after the first began one keyframe group early and was reported done. The control without B-frames was right.
+    [Trait("serves-spec", "SPEC-001")]
+    [SkippableTheory]
+    [InlineData("avigop2h264")]
+    [InlineData("avigop2mpeg4")]
+    [InlineData("avigop2mpeg2")]
+    [InlineData("avigop2bf0")]
+    public async Task SubsetLaterParts_OnAvi_StartOnTheirKeyframes(string shape)
+    {
+        RequireBinaries();
+        var src = await _fx.GetAsync(shape);
+        var sourceFrames = await LosslessBoundary.FramesAsync(src, _dir);
+        var outDir = Path.Combine(_dir, "later-" + shape);
+
+        var result = await Engine(Probe()).SplitAsync(
+            new SplitRequest(src, new[] { S(4.5), S(8.5) }, outDir, SelectedSegmentIndices: new[] { 2, 3 }));
+
+        // An open GOP (MPEG-2, MPEG-4) loses the two pictures coded after the next keyframe and shown before it.
+        (await AssertStartsOnFrameAsync(sourceFrames, result.Segments[0].Path, 120)).Should().BeInRange(118, 120);
+        (await AssertStartsOnFrameAsync(sourceFrames, result.Segments[1].Path, 240)).Should().Be(120);
+    }
+
+    // serves-spec: SPEC-001#I83 - T-330: a split of an AVI with B-frames into all its parts failed (its packets carry no
+    // presentation time, so the segment muxer cut on none of them).
+    [Trait("serves-spec", "SPEC-001")]
+    [SkippableTheory]
+    [InlineData("avigop2h264")]
+    [InlineData("avigop2mpeg4")]
+    [InlineData("avigop2mpeg2")]
+    [InlineData("avigop2bf0")]
+    public async Task FullSplit_OfAnAvi_EachPartStartsOnItsKeyframe(string shape)
+    {
+        RequireBinaries();
+        var src = await _fx.GetAsync(shape);
+        var sourceFrames = await LosslessBoundary.FramesAsync(src, _dir);
+
+        var result = await Engine(Probe()).SplitAsync(
+            new SplitRequest(src, new[] { S(4.5), S(8.5) }, Path.Combine(_dir, "all-" + shape)));
+
+        result.Segments.Should().HaveCount(3);
+        for (var i = 0; i < 3; i++)
+        {
+            (await AssertStartsOnFrameAsync(sourceFrames, result.Segments[i].Path, 120 * i)).Should().BeInRange(118, 120);
+        }
+    }
+
+    // serves-spec: SPEC-001#I83 - T-330 review: cut by time, the all-parts split of this file started parts seconds early and said
+    // nothing. Each part starts on the picture of the keyframe it was planned on, as the per-part cut of it does.
+    [Trait("serves-spec", "SPEC-001")]
+    [SkippableFact]
+    public async Task FullSplit_OfAnAviWhoseFirstBFrameComesLate_StartsEachPartWhereItsOwnPartDoes()
+    {
+        RequireBinaries();
+        var src = await _fx.GetAsync("avilateb");
+        var probe = Probe();
+        var cuts = new[] { S(4), S(8) };
+        var sourceFrames = await LosslessBoundary.FramesAsync(src, _dir);
+
+        var all = await Engine(probe).SplitAsync(new SplitRequest(src, cuts, Path.Combine(_dir, "lateb-all")));
+        var alone = await Engine(probe).SplitAsync(
+            new SplitRequest(src, cuts, Path.Combine(_dir, "lateb-sub"), SelectedSegmentIndices: new[] { 2, 3 }));
+
+        all.Segments.Should().HaveCount(3);
+        for (var i = 0; i < 2; i++)
+        {
+            var part = await LosslessBoundary.FramesAsync(alone.Segments[i].Path, _dir);
+            var start = sourceFrames.ToList().FindIndex(f => f.Hash == part[0].Hash);
+            start.Should().BeGreaterThan(60, "precondition: the part alone starts at its own cut, not at the file's start");
+            await AssertStartsOnFrameAsync(sourceFrames, all.Segments[i + 1].Path, start);
+        }
+    }
+
+    // serves-spec: SPEC-001#I83 - T-330 review: an FLV is sought by decoding time; aimed by the shown time, the keyframe one frame
+    // later was landed on and the part started a picture late.
+    [Trait("serves-spec", "SPEC-001")]
+    [SkippableFact]
+    public async Task SubsetPart_OnAnFlvWithAKeyframeInsideTheDelay_StartsOnItsOwn()
+    {
+        RequireBinaries();
+
+        var (check, _) = await SubsetAsync("flvclose", 2, 4.0);
+
+        check.StartsRight.Should().BeTrue(check.Describe());
+    }
+
+    // serves-spec: SPEC-001#I83 - T-330: a Bulk Cut lossless row on an AVI with B-frames keeps its middle from the intro's keyframe.
+    [Trait("serves-spec", "SPEC-001")]
+    [SkippableTheory]
+    [InlineData("avigop2h264")]
+    [InlineData("avigop2mpeg4")]
+    [InlineData("avigop2mpeg2")]
+    public async Task BulkLosslessRow_OnAvi_KeptMiddleStartsAtTheSnappedIntro(string shape)
+    {
+        RequireBinaries();
+        var src = await _fx.GetAsync(shape);
+        var probe = Probe();
+        var runner = new FfmpegRunner(Locator());
+        var disposer = new KeepOriginalBackupDisposer();
+        var split = new SplitEngine(runner, probe, new ErrorLogWriter(Path.Combine(_dir, "logs")), new FakeDiskSpaceProbe(long.MaxValue), disposer);
+        var batch = new BulkTrimEngine(
+            split, new KeptMiddleRequestBuilder(probe), new FakeDiskSpaceProbe(long.MaxValue), new SmartCutEngine(runner, probe), disposer);
+
+        var result = await batch.RunAsync(
+            new[] { new BulkTrimItem(src, S(4.5), S(8.5), Path.Combine(_dir, shape + "_trimmed.avi")) },
+            new BulkTrimOptions(Precision: CutPrecision.Lossless));
+
+        result.Items.Single().Outcome.Should().Be(ItemOutcome.Done);
+        var sourceFrames = await LosslessBoundary.FramesAsync(src, _dir);
+        (await AssertStartsOnFrameAsync(sourceFrames, result.Items.Single().OutputPath!, 120)).Should().BeInRange(118, 120);
+    }
+
+    // serves-spec: SPEC-001#I83 - T-330: FLV takes the same seek lead; every selected part after the first was one group early.
+    [Trait("serves-spec", "SPEC-001")]
+    [SkippableTheory]
+    [InlineData(2)]
+    [InlineData(3)]
+    public async Task SubsetLaterParts_OnFlv_StartOnTheirKeyframes(int part)
+    {
+        RequireBinaries();
+
+        var (check, _) = await SubsetAsync("flv", part, 3.0, 6.0);
+
+        check.StartsRight.Should().BeTrue(check.Describe());
+        (check.Frames - check.PlannedFrames).Should().BeInRange(0, 3, "an end overrun of stream copy (T-220) at most: " + check.Describe());
     }
 
     // ---- Bulk Cut: a lossless row on a TS ----------------------------------------------------------------------

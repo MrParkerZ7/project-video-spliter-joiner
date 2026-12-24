@@ -69,7 +69,13 @@ public sealed class MatroskaSeekTests
     [InlineData("matroska,webm", null, 1)]
     [InlineData("mov,mp4,m4a,3gp,3g2,mj2", 2, 0)]
     [InlineData("mpegts", 2, 0)]
-    [InlineData("avi", 2, 0)]
+    [InlineData("avi", 1, 130_435)]
+    [InlineData("avi", 2, 130_435)]
+    [InlineData("avi", 0, 0)]
+    [InlineData("avi", null, 0)]
+    [InlineData("flv", 2, 130_435)]
+    [InlineData("flv", 0, 0)]
+    [InlineData("asf", 1, 0)]
     [InlineData("", 2, 0)]
     public void SeekLead_IsForAMatroskaSource_AndLongerWithAVideoDelay(string container, int? delay, int expectedMicroseconds) =>
         SplitArgsBuilder.SeekLead(Info(container, TimeSpan.Zero, S(10), delay)).Should().Be(TimeSpan.FromMicroseconds(expectedMicroseconds));
@@ -304,12 +310,11 @@ public sealed class MatroskaSeekTests
         runner.Runs.Single().Tokens.Should().NotContain("-to");
     }
 
-    // serves-spec: SPEC-001#I74 - the controls: MP4/MOV, MPEG-TS, AVI and an unnamed container keep the plain seek to the keyframe, delay or not.
+    // serves-spec: SPEC-001#I74 - the controls: MP4/MOV, MPEG-TS and an unnamed container keep the plain seek to the keyframe, delay or not.
     [Trait("serves-spec", "SPEC-001")]
     [Theory]
     [InlineData("mov,mp4,m4a,3gp,3g2,mj2", ".mp4")]
     [InlineData("mpegts", ".ts")]
-    [InlineData("avi", ".avi")]
     [InlineData("", ".bin")]
     public async Task Subset_OnOtherContainers_SeeksToTheKeyframe(string container, string extension)
     {
@@ -319,6 +324,21 @@ public sealed class MatroskaSeekTests
         ValueAfter(runner.Runs[0].Tokens, "-to").Should().Be("3");
         ValueAfter(runner.Runs[1].Tokens, "-ss").Should().Be("6.023");
         runner.Runs.Should().AllSatisfy(r => r.Tokens.Should().NotContain("-itsoffset"));
+    }
+
+    // serves-spec: SPEC-001#I83 - T-330: the selected parts of an AVI or FLV with a video delay get the lead too.
+    [Trait("serves-spec", "SPEC-001")]
+    [Theory]
+    [InlineData("avi", ".avi")]
+    [InlineData("flv", ".flv")]
+    public async Task Subset_OnAviAndFlvWithADelay_SeeksWithTheLead(string container, string extension)
+    {
+        var runner = await SubsetAsync(container, extension, TimeSpan.Zero, 2, new[] { 2, 3 }, 3, 6);
+
+        ValueAfter(runner.Runs[0].Tokens, "-ss").Should().Be("3.153435");
+        ValueAfter(runner.Runs[0].Tokens, "-itsoffset").Should().Be("0.130435");
+        ValueAfter(runner.Runs[0].Tokens, "-to").Should().Be("3");
+        ValueAfter(runner.Runs[1].Tokens, "-ss").Should().Be("6.153435");
     }
 
     // ---- A part with no picture (T-245) ---------------------------------------------------------------------------------
