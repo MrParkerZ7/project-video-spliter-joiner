@@ -86,8 +86,8 @@ public sealed class ThumbnailStartOfFileTests : IDisposable
         tokens.Where(t => t == "-ss").Should().ContainSingle();
     }
 
-    // serves-spec: SPEC-005#I2 / SPEC-005#I38 - MP4, MOV, MKV, WebM, a transport stream, a program stream and a name with no extension
-    // keep the command they ran before.
+    // serves-spec: SPEC-005#I2 / SPEC-005#I38 - MP4, MOV, MKV, WebM, a transport stream and a name with no extension keep the command they
+    // ran before. A program stream is told from its content (I39), so a name alone, with no file behind it, keeps it too.
     [Trait("serves-spec", "SPEC-005")]
     [Theory]
     [InlineData("clip.mp4")]
@@ -128,6 +128,6 @@ public sealed class ThumbnailStartOfFileTests : IDisposable
     [Fact]
     public void ThePicturesOfOlderBuilds_AreInAnotherVersionFolder()
     {
-        FfmpegThumbnailService.CacheVersionFolderName.Should().Be("v3");
+        FfmpegThumbnailService.CacheVersionFolderName.Should().Be("v4");
     }
 }

@@ -17,17 +17,23 @@ internal static class ProgramStream
     private static readonly byte[] PackStart = { 0x00, 0x00, 0x01, 0xBA };
 
     /// <summary>True when the file at <paramref name="path"/> starts with a pack header. False for any file that cannot be read.</summary>
-    public static bool Is(string path)
+    public static bool Is(string path) => IsHead(Head(path));
+
+    /// <summary>True when <paramref name="head"/>, a file's first four bytes, is a pack header.</summary>
+    internal static bool IsHead(byte[] head) => head.AsSpan().SequenceEqual(PackStart);
+
+    /// <summary>The file's first four bytes, or none when it is shorter or cannot be read.</summary>
+    internal static byte[] Head(string path)
     {
         try
         {
             using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-            Span<byte> head = stackalloc byte[4];
-            return file.ReadAtLeast(head, head.Length, throwOnEndOfStream: false) == head.Length && head.SequenceEqual(PackStart);
+            var head = new byte[4];
+            return file.ReadAtLeast(head, head.Length, throwOnEndOfStream: false) == head.Length ? head : Array.Empty<byte>();
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
         {
-            return false;
+            return Array.Empty<byte>();
         }
     }
 

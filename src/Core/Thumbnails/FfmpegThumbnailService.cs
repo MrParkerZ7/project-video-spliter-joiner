@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
 using VideoSplitJoiner.Core.Ffmpeg;
+using VideoSplitJoiner.Core.Media;
 using VideoSplitJoiner.Core.Split;
 
 namespace VideoSplitJoiner.Core.Thumbnails;
@@ -15,10 +16,11 @@ namespace VideoSplitJoiner.Core.Thumbnails;
 /// before <c>t</c> and decodes from there to <c>t</c> itself, so the picture is the frame at the (bucketed) time,
 /// not the keyframe (measured on MP4, MOV and MKV).</para>
 ///
-/// <para><b>An MPEG-TS hover seeks early and trims by absolute time (T-227, SPEC-005 I34):</b> the mpegts demuxer's seek lands on the
-/// first keyframe AFTER the target, so the grab above showed the next keyframe, up to one GOP late (frame 60 for a hover at 1 s on a 2 s
-/// GOP clip, which should show frame 30). For a <c>.ts</c>, <c>.m2ts</c> or <c>.mts</c> bucketed request whose probed format start time is
-/// known, the input <c>-ss</c> is <see cref="TransportStreamSeekLead"/> early (so the demuxer lands on a keyframe at or before the time) and a
+/// <para><b>A hover on an MPEG transport or program stream seeks early and trims by absolute time (T-227, T-358, SPEC-005 I34, I39):</b> the
+/// mpegts and mpeg demuxers' seek lands on the first keyframe AFTER the target, so the grab above showed the next keyframe, up to one GOP
+/// late (frame 60 for a hover at 1 s on a 2 s GOP clip, which should show frame 30). For a bucketed request on a <c>.ts</c>, <c>.m2ts</c> or
+/// <c>.mts</c>, or on a file that starts with a program stream's pack header, whose probed format start time is
+/// known, the input <c>-ss</c> is <see cref="EarlySeekLead"/> early (so the demuxer lands on a keyframe at or before the time) and a
 /// second, output <c>-ss</c> of <c>start + time</c> trims to the frame; <c>-copyts</c> keeps the timestamps absolute, which is what lets the
 /// output <c>-ss</c> be a plain timestamp (measured: without it the same two seeks showed other frames, 60, 91 and 133 for the targets 90,
 /// 135 and 177 of a 30 fps clip with a keyframe every 2 s). No
@@ -31,6 +33,12 @@ namespace VideoSplitJoiner.Core.Thumbnails;
 /// frame 2 s in, an AVI a picture that is no frame of the file. For an <c>.flv</c>, <c>.avi</c>, <c>.divx</c>, <c>.wmv</c> or <c>.asf</c> such
 /// a request has no input <c>-ss</c>: <c>-i</c> first, then an output <c>-ss</c> (none at zero) that drops the frames before the time, which
 /// decodes at most 0.13 s of video.</para>
+///
+/// <para><b>MPEG video with no usable input seek is read from the start (T-358, SPEC-005 I39):</b> an elementary stream (<c>.m2v</c>,
+/// <c>.m1v</c>: it starts with a sequence header) has no timestamps to seek by, and its grab showed a keyframe up to a GOP before the time,
+/// or the second keyframe at 0; a program stream under ffmpeg's seek offset is a seek to before the file, as on FLV. Both are read as an
+/// FLV near its start is (<c>-i</c>, then an output <c>-ss</c>), for an elementary stream at every time: the decode grows with the time asked
+/// (measured, MPEG-2: about 1 s for each 100 s of 720x480 video, 1 s for each 40 s of 1080p).</para>
 ///
 /// <para><b>The stream-info pass is skipped only for an MP4/MOV whose probed start time is exactly 0 (T-195, T-226, SPEC-005
 /// I27):</b> skipping it (<see cref="StreamInfoSkip.Flag"/>, 0.05-0.09 s per 4K H.264 grab) also leaves ffmpeg without the format
@@ -94,11 +102,11 @@ public sealed class FfmpegThumbnailService : IThumbnailService
     /// pictures live under <c>thumb-cache/v&lt;CacheVersion&gt;/</c> and the first use sweeps the older version folders away.
     /// 1 is the layout without a version folder (<c>thumb-cache/&lt;hash&gt;/</c>), which every build before T-243 wrote; 2 is the
     /// first versioned one, and also the one that carries the T-227 MPEG-TS frame fix; 3 carries T-338's frame at the start of an FLV,
-    /// AVI or ASF file.
+    /// AVI or ASF file; 4 carries T-358's frame at the time on an MPEG program stream and an MPEG video elementary stream.
     /// </summary>
-    public const int CacheVersion = 3;
+    public const int CacheVersion = 4;
 
-    /// <summary>The version folder under <see cref="CacheFolderName"/>: <c>v3</c> for <see cref="CacheVersion"/> 3.</summary>
+    /// <summary>The version folder under <see cref="CacheFolderName"/>: <c>v4</c> for <see cref="CacheVersion"/> 4.</summary>
     public static readonly string CacheVersionFolderName = "v" + CacheVersion.ToString(CultureInfo.InvariantCulture);
 
     /// <summary>
@@ -114,12 +122,12 @@ public sealed class FfmpegThumbnailService : IThumbnailService
     public const int DefaultMaxEntries = 128;
 
     /// <summary>
-    /// How far before the hovered time an MPEG-TS grab starts its input seek (T-227, SPEC-005 I34). The mpegts demuxer lands on the first
-    /// keyframe at or AFTER the seek point, so the point must be at least one GOP early for the landing to be at or before the time. 3 s
-    /// covers the 0.5-2 s GOPs of broadcast, camera and AVCHD streams; a longer GOP shows the next keyframe, as before the fix. The decode
-    /// cost is the frames between the landing and the time, at most this much video.
+    /// How far before the hovered time a grab on an MPEG transport or program stream starts its input seek (T-227, T-358, SPEC-005 I34, I39).
+    /// The mpegts and mpeg demuxers land on the first keyframe at or AFTER the seek point, so the point must be at least one GOP early for the
+    /// landing to be at or before the time. 3 s covers the 0.5-2 s GOPs of broadcast, camera, AVCHD and DVD streams; a longer GOP shows the
+    /// next keyframe, as before the fix. The decode cost is the frames between the landing and the time, at most this much video.
     /// </summary>
-    internal static readonly TimeSpan TransportStreamSeekLead = TimeSpan.FromSeconds(3);
+    internal static readonly TimeSpan EarlySeekLead = TimeSpan.FromSeconds(3);
 
     private static readonly string[] TransportStreamExtensions = { ".ts", ".m2ts", ".mts" };
 
@@ -261,8 +269,8 @@ public sealed class FfmpegThumbnailService : IThumbnailService
     /// The one grab both requests share: look up <paramref name="name"/> (a bucket's milliseconds, or an exact time's
     /// <c>x&lt;µs&gt;</c>) at <paramref name="width"/>, reuse a file on disk under that name, or run ffmpeg once for
     /// <paramref name="seek"/> and remember the result. Best-effort: any failure is null. <paramref name="hover"/> is the bucketed
-    /// request, the only one that takes the MPEG-TS early seek: an exact request on a TS is at a keyframe's own time minus the start,
-    /// where the plain seek already lands on the frame (T-196, SPEC-005 I32).
+    /// request, the only one that takes the early seek of a transport or program stream: an exact request on one is, for a cut's picture,
+    /// at a keyframe's own time minus the start, where the plain seek already lands on the frame (T-196, SPEC-005 I32).
     /// </summary>
     private async Task<string?> GrabAsync(string inputPath, TimeSpan seek, string name, int width, bool hover, CancellationToken ct)
     {
@@ -311,8 +319,18 @@ public sealed class FfmpegThumbnailService : IThumbnailService
             // T-226: an MP4/MOV whose probed start time is exactly 0 skips the stream-info decode; any doubt is today's args.
             var skipStreamInfo = await CanSkipStreamInfoAsync(inputPath, ct).ConfigureAwait(false);
 
-            // T-227: a bucketed hover on an MPEG-TS whose start time is known seeks early and trims by absolute time; any doubt is today's args.
-            var transportStreamStart = hover ? await TransportStreamStartAsync(inputPath, ct).ConfigureAwait(false) : null;
+            // T-358, SPEC-005 I39: MPEG video is told from the file's first bytes, not from its name. An elementary stream has no timestamps an
+            // input seek can use, and a program stream under ffmpeg's seek offset is a seek to before the file: both are read from the start.
+            // Off the caller's thread: a chip asks from the UI thread, and a network share can be slow to open.
+            var head = await Task.Run(() => ProgramStream.Head(inputPath), ct).ConfigureAwait(false);
+            var programStream = ProgramStream.IsHead(head);
+            var readFromStart = MpegVideoStream.IsHead(head) || (programStream && seek < SplitArgsBuilder.FfmpegSeekOffset);
+
+            // T-227, T-358: a bucketed hover on an MPEG transport or program stream whose start time is known seeks early and trims by absolute
+            // time; any doubt is today's args.
+            var earlySeekStart = hover && !readFromStart && (programStream || IsTransportStreamExtension(inputPath))
+                ? await ProbedStartAsync(inputPath, ct).ConfigureAwait(false)
+                : null;
 
             // T-228, SPEC-005 I35: ffmpeg writes under a work name of its own beside the final one; the final name is taken only by a
             // rename of a whole picture. A run that is killed (a superseded hover), fails or writes nothing leaves no file at the final name,
@@ -320,16 +338,16 @@ public sealed class FfmpegThumbnailService : IThumbnailService
             var workPath = WorkPathFor(tempPath);
             try
             {
-                var args = BuildArgs(inputPath, seek, width, workPath, skipStreamInfo, transportStreamStart);
+                var args = BuildArgs(inputPath, seek, width, workPath, skipStreamInfo, earlySeekStart, readFromStart);
 
                 ct.ThrowIfCancellationRequested();
                 var result = await _runner.RunAsync(args, totalDuration: null, progress: null, ct: ct)
                     .ConfigureAwait(false);
 
-                // A flagged run (or an MPEG-TS early-seek run) that failed, wrote no file or an empty one is run once more with today's args:
+                // A flagged run (or an early-seek run) that failed, wrote no file or an empty one is run once more with today's args:
                 // the extension and the start time are hints, and a wrong one must cost a second run, never a missing picture. A cancelled
                 // grab is never retried (it threw above); the retry is judged on its own output, never on a file the failed run left behind.
-                if ((skipStreamInfo || transportStreamStart is not null) && !(result.Success && HasPicture(workPath)))
+                if ((skipStreamInfo || earlySeekStart is not null) && !(result.Success && HasPicture(workPath)))
                 {
                     ct.ThrowIfCancellationRequested();
                     TryDeleteFile(workPath);
@@ -404,28 +422,32 @@ public sealed class FfmpegThumbnailService : IThumbnailService
 
     /// <summary>
     /// Build the frame-grab args: fast seek (<c>-ss</c> BEFORE <c>-i</c>, the two cases below apart), single frame, scale to width.
+    /// <paramref name="earlySeekStart"/> is the probed start of a stream that takes the early seek; <paramref name="readFromStart"/> is a
+    /// file whose first bytes say its input seek is not to be used (T-358).
     /// Exposed <c>internal</c> so a unit test can assert the exact token order/values with no ffmpeg run.
     /// </summary>
     internal static FfmpegArgs BuildArgs(
-        string inputPath, TimeSpan bucket, int width, string tempPath, bool skipStreamInfo = false, TimeSpan? transportStreamStart = null)
+        string inputPath, TimeSpan bucket, int width, string tempPath, bool skipStreamInfo = false, TimeSpan? earlySeekStart = null,
+        bool readFromStart = false)
     {
         FfmpegArgs args;
-        if (transportStreamStart is { } start)
+        if (earlySeekStart is { } start)
         {
-            // T-227, SPEC-005 I34: an MPEG-TS input seek lands on the first keyframe AFTER the point, so seek one lead early and let
-            // the output -ss trim to the frame. -copyts keeps the timestamps absolute (start time included), so that output -ss is
-            // the plain timestamp start + bucket; without it the same two seeks showed other frames (measured, SPEC-005 I34).
-            var early = bucket - TransportStreamSeekLead;
+            // T-227, T-358, SPEC-005 I34, I39: an input seek on a transport or program stream lands on the first keyframe AFTER the point, so
+            // seek one lead early and let the output -ss trim to the frame. -copyts keeps the timestamps absolute (start time included), so
+            // that output -ss is the plain timestamp start + bucket; without it the same two seeks showed other frames (measured).
+            var early = bucket - EarlySeekLead;
             args = FfmpegArgs.ForFfmpeg()
                 .Raw("-copyts")
                 .Raw("-ss", FormatSeconds(early > TimeSpan.Zero ? early : TimeSpan.Zero))
                 .Input(inputPath)
                 .Raw("-ss", FormatSeconds(start + bucket));
         }
-        else if (ReadsFromTheStart(inputPath, bucket))
+        else if (readFromStart || ReadsFromTheStart(inputPath, bucket))
         {
-            // T-338, SPEC-005 I38: an input seek under ffmpeg's own offset is a seek to before the file. Read from the start and let an
-            // output -ss drop the frames before the time (none at zero: the first frame is the picture).
+            // T-338, T-358, SPEC-005 I38, I39: the input seek would show another frame (it aims before the file, or the stream has no
+            // timestamps). Read from the start and let an output -ss drop the frames before the time (none at zero: the first frame is the
+            // picture).
             args = FfmpegArgs.ForFfmpeg().Input(inputPath);
             if (bucket > TimeSpan.Zero)
             {
@@ -481,12 +503,12 @@ public sealed class FfmpegThumbnailService : IThumbnailService
     }
 
     /// <summary>
-    /// The probed format start time of an MPEG-TS input (T-227, SPEC-005 I34), or null when the early-seek args do not apply: the extension is
-    /// not .ts/.m2ts/.mts, no start-time source was given, it does not know the start, or it threw. A cancellation propagates.
+    /// The probed format start time of an input that takes the early seek (T-227, T-358, SPEC-005 I34, I39), or null: no start-time source
+    /// was given, it does not know the start, or it threw. A cancellation propagates.
     /// </summary>
-    private async Task<TimeSpan?> TransportStreamStartAsync(string inputPath, CancellationToken ct)
+    private async Task<TimeSpan?> ProbedStartAsync(string inputPath, CancellationToken ct)
     {
-        if (_startTimeOf is null || !IsTransportStreamExtension(inputPath))
+        if (_startTimeOf is null)
         {
             return null;
         }

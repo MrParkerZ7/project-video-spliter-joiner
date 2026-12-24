@@ -330,7 +330,7 @@ public sealed class ThumbnailTransportStreamSeekTests : IDisposable
     {
         var today = FfmpegThumbnailService.BuildArgs("in.ts", S(5), 160, "out.jpg").ToList().ToList();
         var skipping = FfmpegThumbnailService.BuildArgs("in.mp4", S(5), 160, "out.jpg", skipStreamInfo: true).ToList().ToList();
-        var early = FfmpegThumbnailService.BuildArgs("in.ts", S(5), 160, "out.jpg", transportStreamStart: S(Start)).ToList().ToList();
+        var early = FfmpegThumbnailService.BuildArgs("in.ts", S(5), 160, "out.jpg", earlySeekStart: S(Start)).ToList().ToList();
 
         today.Skip(today.IndexOf("-ss")).Should().Equal(
             "-ss", "5", "-i", "in.ts", "-frames:v", "1", "-vf", "scale=160:-1", "-y", "out.jpg");
@@ -352,7 +352,7 @@ public sealed class ThumbnailTransportStreamSeekTests : IDisposable
             CultureInfo.CurrentCulture = new CultureInfo("de-DE");
             ((1.5).ToString(CultureInfo.CurrentCulture)).Should().Be("1,5", "precondition: this culture writes a comma");
 
-            var tokens = FfmpegThumbnailService.BuildArgs("in.ts", S(5), 160, "out.jpg", transportStreamStart: S(Start)).ToList().ToList();
+            var tokens = FfmpegThumbnailService.BuildArgs("in.ts", S(5), 160, "out.jpg", earlySeekStart: S(Start)).ToList().ToList();
 
             tokens.Should().ContainInConsecutiveOrder("-copyts", "-ss", "2", "-i", "in.ts", "-ss", "6.443444");
         }
@@ -366,5 +366,5 @@ public sealed class ThumbnailTransportStreamSeekTests : IDisposable
     [Trait("serves-spec", "SPEC-005")]
     [Fact]
     public void TheSeekLead_IsThreeSeconds() =>
-        FfmpegThumbnailService.TransportStreamSeekLead.Should().Be(S(3));
+        FfmpegThumbnailService.EarlySeekLead.Should().Be(S(3));
 }
