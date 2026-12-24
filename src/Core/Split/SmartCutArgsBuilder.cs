@@ -393,6 +393,17 @@ public static class SmartCutArgsBuilder
     }
 
     /// <summary>
+    /// True for an H.264 head written into an MXF file from a source without B-frames (T-351, SPEC-001 I72). ffmpeg's MXF
+    /// writer gets the times of B-frames wrong: <c>veryfast</c>'s own made a cut reported Done print "non monotonically
+    /// increasing dts" lines on a full decode, over a source that prints none. A source that has B-frames keeps them in its
+    /// head: it prints those lines before any cut, and a head without them over such a copied part printed twenty times as
+    /// many. A source whose <see cref="StreamInfo.VideoDelay"/> is unknown keeps the head it had.
+    /// </summary>
+    private static bool NeedsHeadWithoutBFrames(MediaInfo info, string headPath) =>
+        info.VideoStreams[0].VideoDelay == 0
+        && string.Equals(Path.GetExtension(headPath), ".mxf", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
     /// The head fragment: <c>[start, end)</c> with its picture re-encoded to match the source so it can be concatenated
     /// with the source's own packets from the boundary keyframe. Its sound tracks are copied, each as the source has it
     /// (T-331): on a joint they only keep the head's stream layout the source's, so the concat matches stream to stream,
@@ -455,6 +466,10 @@ public static class SmartCutArgsBuilder
             if (string.Equals(videoEncoder, "libx264", StringComparison.Ordinal))
             {
                 args.Raw("-preset", X264HeadPreset, "-crf", X264HeadCrf.ToString(System.Globalization.CultureInfo.InvariantCulture));
+                if (NeedsHeadWithoutBFrames(info, outputPath))
+                {
+                    args.Raw("-bf", "0");
+                }
             }
             else if (string.Equals(videoEncoder, "libvpx-vp9", StringComparison.Ordinal))
             {
