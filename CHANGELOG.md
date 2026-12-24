@@ -29,6 +29,9 @@ goal; `0.1.0` is the first end-to-end, shippable cut.
   restore.
 
 ### Fixed
+- **The preview picture at the very start of an FLV, AVI or WMV video is the right one.** On such a video with reordered (B)
+  frames, hovering the first second of the timeline showed a frame from two seconds in, a broken picture or nothing, and so
+  could a cut-point or profile picture taken in the first 0.13 s.
 - **A video you take off the screen is no longer read.** The app lists a video's keyframes in the background, and for a large MKV or
   TS file that reads all of it. After Clear, loading another file or removing a Bulk Cut row it went on to the end of the old
   file and kept it in use. It now stops at once, and Bulk Cut never reads more than three files at a time.

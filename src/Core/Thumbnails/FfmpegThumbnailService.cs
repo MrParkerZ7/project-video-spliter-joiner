@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
 using VideoSplitJoiner.Core.Ffmpeg;
+using VideoSplitJoiner.Core.Split;
 
 namespace VideoSplitJoiner.Core.Thumbnails;
 
@@ -23,6 +24,13 @@ namespace VideoSplitJoiner.Core.Thumbnails;
 /// 135 and 177 of a 30 fps clip with a keyframe every 2 s). No
 /// start-time source, an unknown start or a GOP longer than the lead keeps today's args and today's (late) frame; a run that yields no picture
 /// is run once more with them.</para>
+///
+/// <para><b>A time under ffmpeg's own seek offset is read from the file's start (T-338, SPEC-005 I38):</b> on a demuxer that does not seek
+/// by presentation time, ffmpeg takes <see cref="SplitArgsBuilder.FfmpegSeekOffset"/> (0.130434 s) off an input <c>-ss</c> when a stream has
+/// a video delay, so an earlier time is a time before the file, and ffmpeg goes on from where its stream probe stopped: an FLV showed the
+/// frame 2 s in, an AVI a picture that is no frame of the file. For an <c>.flv</c>, <c>.avi</c>, <c>.divx</c>, <c>.wmv</c> or <c>.asf</c> such
+/// a request has no input <c>-ss</c>: <c>-i</c> first, then an output <c>-ss</c> (none at zero) that drops the frames before the time, which
+/// decodes at most 0.13 s of video.</para>
 ///
 /// <para><b>The stream-info pass is skipped only for an MP4/MOV whose probed start time is exactly 0 (T-195, T-226, SPEC-005
 /// I27):</b> skipping it (<see cref="StreamInfoSkip.Flag"/>, 0.05-0.09 s per 4K H.264 grab) also leaves ffmpeg without the format
@@ -85,11 +93,12 @@ public sealed class FfmpegThumbnailService : IThumbnailService
     /// changes what a grab returns (the frame, the scale, the seek): a picture an older build cached is then never served, because the
     /// pictures live under <c>thumb-cache/v&lt;CacheVersion&gt;/</c> and the first use sweeps the older version folders away.
     /// 1 is the layout without a version folder (<c>thumb-cache/&lt;hash&gt;/</c>), which every build before T-243 wrote; 2 is the
-    /// first versioned one, and also the one that carries the T-227 MPEG-TS frame fix.
+    /// first versioned one, and also the one that carries the T-227 MPEG-TS frame fix; 3 carries T-338's frame at the start of an FLV,
+    /// AVI or ASF file.
     /// </summary>
-    public const int CacheVersion = 2;
+    public const int CacheVersion = 3;
 
-    /// <summary>The version folder under <see cref="CacheFolderName"/>: <c>v2</c> for <see cref="CacheVersion"/> 2.</summary>
+    /// <summary>The version folder under <see cref="CacheFolderName"/>: <c>v3</c> for <see cref="CacheVersion"/> 3.</summary>
     public static readonly string CacheVersionFolderName = "v" + CacheVersion.ToString(CultureInfo.InvariantCulture);
 
     /// <summary>
@@ -113,6 +122,10 @@ public sealed class FfmpegThumbnailService : IThumbnailService
     internal static readonly TimeSpan TransportStreamSeekLead = TimeSpan.FromSeconds(3);
 
     private static readonly string[] TransportStreamExtensions = { ".ts", ".m2ts", ".mts" };
+
+    // T-338: the containers whose demuxer does not seek by presentation time and where a time under ffmpeg's seek offset showed another
+    // frame (measured on FLV, AVI and ASF). MP4, MOV and MKV showed the frame at the time and keep the input seek.
+    private static readonly string[] ReadFromStartExtensions = { ".flv", ".avi", ".divx", ".wmv", ".asf" };
 
     private readonly IFfmpegRunner _runner;
     private readonly Func<string, CancellationToken, Task<TimeSpan?>>? _startTimeOf;
@@ -390,7 +403,7 @@ public sealed class FfmpegThumbnailService : IThumbnailService
     }
 
     /// <summary>
-    /// Build the frame-grab args: fast seek (<c>-ss</c> BEFORE <c>-i</c>), single frame, scale to width.
+    /// Build the frame-grab args: fast seek (<c>-ss</c> BEFORE <c>-i</c>, the two cases below apart), single frame, scale to width.
     /// Exposed <c>internal</c> so a unit test can assert the exact token order/values with no ffmpeg run.
     /// </summary>
     internal static FfmpegArgs BuildArgs(
@@ -409,6 +422,16 @@ public sealed class FfmpegThumbnailService : IThumbnailService
                 .Input(inputPath)
                 .Raw("-ss", FormatSeconds(start + bucket));
         }
+        else if (ReadsFromTheStart(inputPath, bucket))
+        {
+            // T-338, SPEC-005 I38: an input seek under ffmpeg's own offset is a seek to before the file. Read from the start and let an
+            // output -ss drop the frames before the time (none at zero: the first frame is the picture).
+            args = FfmpegArgs.ForFfmpeg().Input(inputPath);
+            if (bucket > TimeSpan.Zero)
+            {
+                args.Raw("-ss", FormatSeconds(bucket));
+            }
+        }
         else
         {
             args = FfmpegArgs.ForFfmpeg().Raw("-ss", FormatSeconds(bucket));
@@ -426,6 +449,16 @@ public sealed class FfmpegThumbnailService : IThumbnailService
             .Raw("-y")
             .Output(tempPath);
     }
+
+    /// <summary>
+    /// True when a grab of <paramref name="path"/> at <paramref name="time"/> is read from the file's start (T-338, SPEC-005 I38): the
+    /// extension is <c>.flv</c>, <c>.avi</c>, <c>.divx</c>, <c>.wmv</c> or <c>.asf</c>, in any case, and the time is under
+    /// <see cref="SplitArgsBuilder.FfmpegSeekOffset"/>, where an input seek would aim before the file.
+    /// </summary>
+    internal static bool ReadsFromTheStart(string? path, TimeSpan time) =>
+        time < SplitArgsBuilder.FfmpegSeekOffset
+        && !string.IsNullOrWhiteSpace(path)
+        && ReadFromStartExtensions.Contains(Path.GetExtension(path), StringComparer.OrdinalIgnoreCase);
 
     /// <summary>True when <paramref name="path"/> ends in <c>.ts</c>, <c>.m2ts</c> or <c>.mts</c>, in any case: the MPEG-TS family (T-227).</summary>
     internal static bool IsTransportStreamExtension(string? path)
