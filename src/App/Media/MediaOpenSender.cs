@@ -14,7 +14,8 @@ namespace VideoSplitJoiner.App.Media;
 /// (the same file) ever made the preview ready, which <see cref="MediaOpenGate"/> now drops. A refused open is therefore sent again,
 /// up to <see cref="MediaOpenGate.MaxOpenAttempts"/> sends, each after <see cref="MediaOpenGate.RetryDelayAfter"/> and a fresh wait
 /// for the element to settle. A <c>false</c> that comes with a reported failure (an unreadable file: <c>MediaFailed</c>) is that
-/// failure, not a refusal, and is never sent again. When the attempts are spent the failure is reported, never left silent.</para>
+/// failure, not a refusal, and is never sent again. When the attempts are spent the failure is reported, never left silent. Every send is
+/// noted on the guard (T-328), so the next open waits for this one's command to end.</para>
 ///
 /// <para>Whether a refused open is still wanted is the gate's call (<see cref="MediaOpenGate.JudgeRefusedOpen"/>): the same
 /// generation, nothing of it begun (<c>MediaOpening</c>) or reported.</para>
@@ -65,7 +66,9 @@ public sealed class MediaOpenSender
             var failuresAtFirstSend = _failureCount();
             for (var attempt = 1; ; attempt++)
             {
-                if (await open().ConfigureAwait(true))
+                var command = open();
+                _guard.NoteOpenSent(command);
+                if (await command.ConfigureAwait(true))
                 {
                     return;
                 }

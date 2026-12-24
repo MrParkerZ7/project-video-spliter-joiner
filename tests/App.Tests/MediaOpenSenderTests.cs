@@ -327,6 +327,25 @@ public sealed class MediaOpenSenderTests
         rig.Delays.Should().Equal(TimeSpan.FromMilliseconds(60), TimeSpan.FromMilliseconds(120));
     }
 
+    // T-328: two files asked for in one UI callback. FFME sets IsOpening only once an open's command runs, so the element still
+    // reads settled when the second one asks; the guard has to wait for the first command all the same.
+    [Trait("serves-spec", "SPEC-013")]
+    [Fact]
+    public async Task ASecondOpen_AskedBeforeTheFirstHasBegun_WaitsForIt()
+    {
+        var rig = new Rig();   // the element reads settled throughout: its flags are not yet set
+        var first = new TaskCompletionSource<bool>();
+        var sending = rig.Sender.SendAsync(rig.Generation, () => first.Task, () => true);
+
+        var second = rig.Guard.RequestOpen();
+        var waiting = rig.Guard.WaitUntilReopenableAsync(second);
+
+        waiting.IsCompleted.Should().BeFalse("the first open's command has not ended: a second Open now can run before it");
+        first.SetResult(true);
+        (await waiting).Should().Be(ReopenDecision.Open);
+        await sending;
+    }
+
     [Trait("serves-spec", "SPEC-013")]
     [Fact]
     public void ANullDependency_IsRefused()

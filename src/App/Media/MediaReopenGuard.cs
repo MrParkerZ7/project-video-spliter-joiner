@@ -16,6 +16,12 @@ namespace VideoSplitJoiner.App.Media;
 /// <see cref="IReopenTarget"/> and the inter-poll wait through an injected delay, so the sequencing
 /// logic is fully unit-testable headlessly. <see cref="FfmeMediaPlayer"/> adapts the real FFME
 /// <c>MediaElement</c> to <see cref="IReopenTarget"/>.</para>
+///
+/// <para><b>The element's flags are not enough (T-328).</b> FFME sets <c>IsOpening</c> only once an open's command runs, so two files asked
+/// for in one UI callback both read a settled element: both opens were sent, and could run in the other order, leaving the file asked for
+/// first on screen. An open command that has been sent and has not ended (<see cref="NoteOpenSent"/>) is therefore unsettled too. It holds
+/// the next open for no longer than the settle timeout: past that the flags alone decide, so a command that never ends cannot stop every
+/// later load.</para>
 /// </summary>
 public sealed class MediaReopenGuard
 {
@@ -34,6 +40,9 @@ public sealed class MediaReopenGuard
     // Monotonically increasing lifecycle generation. Every RequestOpen / NotifySuperseded bumps it;
     // a settle wait drops the moment its generation is no longer the newest (a newer Open/Unload won).
     private long _generation;
+
+    // T-328: the latest open command given to the element; while it has not ended, the element is not settled for the next open.
+    private Task? _openCommand;
 
     /// <summary>Create a guard over <paramref name="target"/> with production timing.</summary>
     public MediaReopenGuard(IReopenTarget target)
@@ -81,11 +90,14 @@ public sealed class MediaReopenGuard
     /// </summary>
     public void NotifySuperseded() => Interlocked.Increment(ref _generation);
 
+    /// <summary>Note an <c>Open</c> just sent to the element: <paramref name="command"/> is its task, which ends when FFME is done with it.</summary>
+    public void NoteOpenSent(Task command) => _openCommand = command;
+
     /// <summary>
     /// Await the element out of any transitional (closing/opening/changing) state for the open request
     /// identified by <paramref name="generation"/>. Returns:
     /// <list type="bullet">
-    /// <item><see cref="ReopenDecision.Open"/> — settled and still the newest request → safe to open;</item>
+    /// <item><see cref="ReopenDecision.Open"/> — settled (no open command pending either) and still the newest request → safe to open;</item>
     /// <item><see cref="ReopenDecision.Superseded"/> — a newer Open/Unload arrived while waiting → drop;</item>
     /// <item><see cref="ReopenDecision.Timeout"/> — stayed transitional past the settle timeout → open-unsafe.</item>
     /// </list>
@@ -102,18 +114,17 @@ public sealed class MediaReopenGuard
                 return ReopenDecision.Superseded;
             }
 
-            if (SafeIsReopenable())
+            var settled = SafeIsReopenable();
+            var pending = _openCommand is { IsCompleted: false };
+            if (settled && !pending)
             {
-                // Re-check the generation AFTER confirming settled — a supersede that raced the last
-                // poll must still win (drop rather than open against a newer request's teardown).
-                return Interlocked.Read(ref _generation) == generation
-                    ? ReopenDecision.Open
-                    : ReopenDecision.Superseded;
+                return OpenUnlessSuperseded(generation);
             }
 
             if (_now() >= deadline)
             {
-                return ReopenDecision.Timeout;
+                // T-328: past the deadline the flags alone decide, so a command that never ends cannot stop every later load.
+                return settled ? OpenUnlessSuperseded(generation) : ReopenDecision.Timeout;
             }
 
             try
@@ -126,6 +137,11 @@ public sealed class MediaReopenGuard
             }
         }
     }
+
+    // The generation is checked again AFTER the element read settled: a supersede that raced the last poll must still win
+    // (drop rather than open against a newer request's teardown).
+    private ReopenDecision OpenUnlessSuperseded(long generation) =>
+        Interlocked.Read(ref _generation) == generation ? ReopenDecision.Open : ReopenDecision.Superseded;
 
     /// <summary>
     /// Read <see cref="IReopenTarget.IsReopenable"/> defensively: a throw (e.g. a torn-down element)

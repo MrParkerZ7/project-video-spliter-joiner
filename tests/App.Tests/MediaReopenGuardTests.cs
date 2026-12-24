@@ -263,6 +263,127 @@ public sealed class MediaReopenGuardTests
         guard.Generation.Should().BeGreaterThan(0, "each cycle advanced the lifecycle generation");
     }
 
+    // ---- T-328: an open command that has not ended ------------------------------------------
+
+    // The element reads settled (FFME sets IsOpening only once the command runs), so the command is what the next open waits for.
+    [Trait("serves-spec", "SPEC-013")]
+    [Fact]
+    public async Task AnOpenCommandNotEnded_HoldsTheNextOpen_UntilItEnds()
+    {
+        var target = new FakeReopenTarget();
+        target.Settle();
+        var timing = new FakeTiming();
+        var guard = Build(target, timing);
+        var command = new TaskCompletionSource<bool>();
+        guard.NoteOpenSent(command.Task);
+        timing.OnDelay = () =>
+        {
+            if (timing.Delays.Count == 3)
+            {
+                command.SetResult(true);
+            }
+        };
+
+        var decision = await guard.WaitUntilReopenableAsync(guard.RequestOpen());
+
+        decision.Should().Be(ReopenDecision.Open);
+        timing.Delays.Should().HaveCount(3, "it polled until the command ended, then opened at once");
+    }
+
+    [Trait("serves-spec", "SPEC-013")]
+    [Fact]
+    public async Task ANewerOpen_WhileTheCommandIsPending_SupersedesTheWaitingOne()
+    {
+        var target = new FakeReopenTarget();
+        target.Settle();
+        var timing = new FakeTiming();
+        var guard = Build(target, timing);
+        guard.NoteOpenSent(new TaskCompletionSource<bool>().Task);
+        var second = guard.RequestOpen();
+        timing.OnDelay = () => guard.RequestOpen();
+
+        var decision = await guard.WaitUntilReopenableAsync(second);
+
+        decision.Should().Be(ReopenDecision.Superseded, "A, B, A in one go: B is never sent");
+    }
+
+    // A command that never ends must not stop every later load: past the settle timeout the element's flags decide, as before.
+    [Trait("serves-spec", "SPEC-013")]
+    [Fact]
+    public async Task ACommandThatNeverEnds_HoldsNoLongerThanTheSettleTimeout()
+    {
+        var target = new FakeReopenTarget();
+        target.Settle();
+        var timing = new FakeTiming();
+        var guard = Build(target, timing, settleTimeout: TimeSpan.FromSeconds(1), poll: TimeSpan.FromMilliseconds(100));
+        guard.NoteOpenSent(new TaskCompletionSource<bool>().Task);
+
+        var decision = await guard.WaitUntilReopenableAsync(guard.RequestOpen());
+
+        decision.Should().Be(ReopenDecision.Open);
+        timing.Delays.Should().HaveCount(10);
+    }
+
+    [Trait("serves-spec", "SPEC-013")]
+    [Fact]
+    public async Task ACommandPendingOnATransitionalElement_StillTimesOut()
+    {
+        var timing = new FakeTiming();
+        var guard = Build(new FakeReopenTarget(), timing, settleTimeout: TimeSpan.FromSeconds(1), poll: TimeSpan.FromMilliseconds(100));
+        guard.NoteOpenSent(new TaskCompletionSource<bool>().Task);
+
+        var decision = await guard.WaitUntilReopenableAsync(guard.RequestOpen());
+
+        decision.Should().Be(ReopenDecision.Timeout);
+    }
+
+    [Trait("serves-spec", "SPEC-013")]
+    [Fact]
+    public async Task ACommandThatFailed_HasEnded()
+    {
+        var target = new FakeReopenTarget();
+        target.Settle();
+        var timing = new FakeTiming();
+        var guard = Build(target, timing);
+        guard.NoteOpenSent(Task.FromException(new InvalidOperationException("refused")));
+
+        var decision = await guard.WaitUntilReopenableAsync(guard.RequestOpen());
+
+        decision.Should().Be(ReopenDecision.Open);
+        timing.Delays.Should().BeEmpty();
+    }
+
+    /// <summary>Settled, and a newer open is registered while its flags are being read.</summary>
+    private sealed class SupersedingTarget : IReopenTarget
+    {
+        public Action? OnRead { get; set; }
+
+        public bool IsReopenable
+        {
+            get
+            {
+                OnRead?.Invoke();
+                return true;
+            }
+        }
+
+        public bool IsDetached => false;
+    }
+
+    [Trait("serves-spec", "SPEC-013")]
+    [Fact]
+    public async Task ANewerOpen_ArrivingWhileTheElementIsRead_StillWins()
+    {
+        var target = new SupersedingTarget();
+        var guard = Build(target, new FakeTiming());
+        var first = guard.RequestOpen();
+        target.OnRead = () => guard.RequestOpen();
+
+        var decision = await guard.WaitUntilReopenableAsync(first);
+
+        decision.Should().Be(ReopenDecision.Superseded);
+    }
+
     // ---- T-288: is this generation still the newest? -----------------------------------------
 
     // SPEC-013#I-open-newest — the guard says whether an open's generation is still current.
