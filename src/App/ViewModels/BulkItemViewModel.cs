@@ -1613,7 +1613,8 @@ public sealed class BulkItemViewModel : ObservableObject
         /// <summary>
         /// Debounce → (gated) grab → marshal-back for the frame of <paramref name="inputPath"/> at <paramref name="time"/>, latest-wins.
         /// <paramref name="time"/> is an ffmpeg seek offset and the grab is an EXACT-time request (T-196): a cut-point picture shows
-        /// the frame the run cuts at and costs one frame's decode at a keyframe, not most of a GOP.
+        /// the frame the run cuts at and costs one frame's decode at a keyframe, not most of a GOP (on a transport or program
+        /// stream, up to the 3 s seek lead of decode: T-361, SPEC-005 I34).
         /// </summary>
         public void Request(string inputPath, TimeSpan time)
         {

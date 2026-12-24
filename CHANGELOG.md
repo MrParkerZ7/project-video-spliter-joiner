@@ -40,6 +40,8 @@ goal; `0.1.0` is the first end-to-end, shippable cut.
 - **The preview picture of a DVD or MPEG video is the one under the pointer.** Hovering the timeline of a `.mpg` or `.vob`
   video showed a frame from further on, up to the next key frame. A picture taken from a raw MPEG video file (`.m2v`,
   `.m1v`) is now the frame at that time too.
+- **Use current frame takes the frame you see on a `.ts`, `.mpg` or `.vob` video.** Between two key frames it took the picture
+  of the next one. A cut profile's picture taken again when the profile is applied is fixed the same way.
 - **The preview works when the app is in a folder with a Thai, emoji or other unusual name.** Where Windows' language
   settings could not write that name, the preview stayed empty although cutting worked.
 - **The preview picture at the very start of an FLV, AVI or WMV video is the right one.** On such a video with reordered (B)

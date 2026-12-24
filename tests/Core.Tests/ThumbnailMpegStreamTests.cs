@@ -120,7 +120,7 @@ public sealed class ThumbnailMpegStreamTests : IDisposable
     }
 
     // serves-spec: SPEC-005#I39 - under ffmpeg's seek offset a program stream is read from the start; from the offset on, an exact request
-    // keeps the input seek (a cut's picture is at a keyframe's time, where that seek lands).
+    // seeks early and trims as a hover does (T-361: its time is often no keyframe).
     [Trait("serves-spec", "SPEC-005")]
     [Fact]
     public async Task AProgramStreamExactRequest_IsReadFromTheStartOnlyUnderTheOffset()
@@ -133,7 +133,7 @@ public sealed class ThumbnailMpegStreamTests : IDisposable
         await service.GetExactThumbnailAsync(input, SplitArgsBuilder.FfmpegSeekOffset, 160, CancellationToken.None);
 
         FromSeek(runner.Commands[0]).Should().Equal("-i", input, "-ss", "0.05", "-frames:v", "1", "-vf", "scale=160:-1", "-y");
-        FromSeek(runner.Commands[1]).Should().Equal("-ss", "0.130434", "-i", input, "-frames:v", "1", "-vf", "scale=160:-1", "-y");
+        runner.Commands[1].Should().ContainInConsecutiveOrder("-copyts", "-ss", "0", "-i", input, "-ss", "0.652856");
     }
 
     // serves-spec: SPEC-005#I39 - an elementary stream has no timestamps: every request is read from the start, with no seek at zero.

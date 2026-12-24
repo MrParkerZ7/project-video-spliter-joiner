@@ -37,9 +37,10 @@ public interface IThumbnailService
     /// <para>
     /// For a CUT-POINT or profile picture, where the bucketed request is wrong twice over: it shows a frame up to a second before the
     /// cut, and its floored <c>-ss</c> lands before the cut's keyframe so ffmpeg decodes most of a GOP (9-11 times the CPU of an
-    /// exact seek to the keyframe, measured). The seek is the time itself at six decimals, never rounded to milliseconds. A time of
-    /// zero or less is zero. Its cache key and file name are <c>x&lt;µs&gt;_w&lt;width&gt;</c>, which can never equal a bucket's, so an
-    /// exact request and a hover never serve each other.
+    /// exact seek to the keyframe, measured). The seek is the time itself at six decimals, never rounded to milliseconds. On an MPEG
+    /// transport or program stream the input seek is early and an output seek trims to that time (T-361, SPEC-005 I34), so the frame
+    /// is right between keyframes too. A time of zero or less is zero. Its cache key and file name are <c>x&lt;µs&gt;_w&lt;width&gt;</c>,
+    /// which can never equal a bucket's, so an exact request and a hover never serve each other.
     /// </para>
     /// <para>
     /// <paramref name="time"/> is an ffmpeg SEEK OFFSET, counted from the format <c>start_time</c>; the service passes it through

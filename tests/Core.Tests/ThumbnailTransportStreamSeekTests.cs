@@ -134,11 +134,11 @@ public sealed class ThumbnailTransportStreamSeekTests : IDisposable
         runner.Commands.Should().ContainSingle().Which.Should().ContainInConsecutiveOrder("-ss", "2", "-i", input, "-ss", "6.443444");
     }
 
-    // serves-spec: SPEC-005#I34 - the exact request (T-196) is a keyframe's own time minus the start, where the plain seek already lands on
-    // the frame: it keeps today's args on a TS, with no early seek and no -copyts.
+    // serves-spec: SPEC-005#I34 - T-361: the exact request takes the early seek too, at its own time (never floored to a bucket). Its time
+    // is often no keyframe (a player or profile time), where the plain seek showed the next keyframe.
     [Trait("serves-spec", "SPEC-005")]
     [Fact]
-    public async Task AnExactGrab_OnATransportStream_KeepsTodaysArgs()
+    public async Task AnExactGrab_OnATransportStream_SeeksEarlyAndTrimsAtItsOwnTime()
     {
         var input = MakeInput("clip.ts");
         var runner = Always();
@@ -146,9 +146,7 @@ public sealed class ThumbnailTransportStreamSeekTests : IDisposable
         await NewService(runner, StartOf(Start)).GetExactThumbnailAsync(input, S(3.466667), 640, CancellationToken.None);
 
         var tokens = runner.Commands.Should().ContainSingle().Which;
-        tokens.Should().NotContain("-copyts");
-        tokens.Should().ContainInConsecutiveOrder("-ss", "3.466667", "-i", input);
-        tokens.Where(t => t == "-ss").Should().ContainSingle();
+        tokens.Should().ContainInConsecutiveOrder("-copyts", "-ss", "0.466667", "-i", input, "-ss", "4.910111");
     }
 
     // serves-spec: SPEC-005#I2 / SPEC-005#I34 - only the MPEG-TS family: an MKV, a WebM, an AVI, an MPG, a name like clip.ts.mkv and an

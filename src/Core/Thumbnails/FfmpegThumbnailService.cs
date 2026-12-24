@@ -16,9 +16,9 @@ namespace VideoSplitJoiner.Core.Thumbnails;
 /// before <c>t</c> and decodes from there to <c>t</c> itself, so the picture is the frame at the (bucketed) time,
 /// not the keyframe (measured on MP4, MOV and MKV).</para>
 ///
-/// <para><b>A hover on an MPEG transport or program stream seeks early and trims by absolute time (T-227, T-358, SPEC-005 I34, I39):</b> the
+/// <para><b>A grab on an MPEG transport or program stream seeks early and trims by absolute time (T-227, T-358, T-361, SPEC-005 I34, I39):</b> the
 /// mpegts and mpeg demuxers' seek lands on the first keyframe AFTER the target, so the grab above showed the next keyframe, up to one GOP
-/// late (frame 60 for a hover at 1 s on a 2 s GOP clip, which should show frame 30). For a bucketed request on a <c>.ts</c>, <c>.m2ts</c> or
+/// late (frame 60 for a hover at 1 s on a 2 s GOP clip, which should show frame 30). For a request, bucketed or exact, on a <c>.ts</c>, <c>.m2ts</c> or
 /// <c>.mts</c>, or on a file that starts with a program stream's pack header, whose probed format start time is
 /// known, the input <c>-ss</c> is <see cref="EarlySeekLead"/> early (so the demuxer lands on a keyframe at or before the time) and a
 /// second, output <c>-ss</c> of <c>start + time</c> trims to the frame; <c>-copyts</c> keeps the timestamps absolute, which is what lets the
@@ -58,7 +58,8 @@ namespace VideoSplitJoiner.Core.Thumbnails;
 ///
 /// <para><b>Exact requests (T-196, SPEC-005 I28-I32):</b> <see cref="GetExactThumbnailAsync"/> seeks to the time itself, at six
 /// decimals and never rounded to milliseconds, for a cut-point or profile picture, whose frame must be the one the run cuts at and
-/// whose keyframe is not to be re-decoded from the GOP before it (a floored <c>-ss</c> lands before the keyframe). Its cache key
+/// whose keyframe is not to be re-decoded from the GOP before it (a floored <c>-ss</c> lands before the keyframe; a transport or
+/// program stream takes the early seek below, up to its lead of decode). Its cache key
 /// and file name are <c>x&lt;µs&gt;_w&lt;width&gt;</c>: an <c>x</c> followed by whole microseconds, which no bucket name (digits
 /// only) can equal, in the same per-input folder and the same LRU, so an exact request and a hover never serve each other, two
 /// widths of one exact time are two files, and <see cref="Clear"/> / <see cref="ClearAll"/> remove them. The time is an ffmpeg
@@ -102,11 +103,12 @@ public sealed class FfmpegThumbnailService : IThumbnailService
     /// pictures live under <c>thumb-cache/v&lt;CacheVersion&gt;/</c> and the first use sweeps the older version folders away.
     /// 1 is the layout without a version folder (<c>thumb-cache/&lt;hash&gt;/</c>), which every build before T-243 wrote; 2 is the
     /// first versioned one, and also the one that carries the T-227 MPEG-TS frame fix; 3 carries T-338's frame at the start of an FLV,
-    /// AVI or ASF file; 4 carries T-358's frame at the time on an MPEG program stream and an MPEG video elementary stream.
+    /// AVI or ASF file; 4 carries T-358's frame at the time on an MPEG program stream and an MPEG video elementary stream; 5 carries
+    /// T-361's frame at an exact time between two keyframes on an MPEG transport or program stream.
     /// </summary>
-    public const int CacheVersion = 4;
+    public const int CacheVersion = 5;
 
-    /// <summary>The version folder under <see cref="CacheFolderName"/>: <c>v4</c> for <see cref="CacheVersion"/> 4.</summary>
+    /// <summary>The version folder under <see cref="CacheFolderName"/>: <c>v5</c> for <see cref="CacheVersion"/> 5.</summary>
     public static readonly string CacheVersionFolderName = "v" + CacheVersion.ToString(CultureInfo.InvariantCulture);
 
     /// <summary>
@@ -122,7 +124,7 @@ public sealed class FfmpegThumbnailService : IThumbnailService
     public const int DefaultMaxEntries = 128;
 
     /// <summary>
-    /// How far before the hovered time a grab on an MPEG transport or program stream starts its input seek (T-227, T-358, SPEC-005 I34, I39).
+    /// How far before the asked time a grab on an MPEG transport or program stream starts its input seek (T-227, T-358, SPEC-005 I34, I39).
     /// The mpegts and mpeg demuxers land on the first keyframe at or AFTER the seek point, so the point must be at least one GOP early for the
     /// landing to be at or before the time. 3 s covers the 0.5-2 s GOPs of broadcast, camera, AVCHD and DVD streams; a longer GOP shows the
     /// next keyframe, as before the fix. The decode cost is the frames between the landing and the time, at most this much video.
@@ -254,7 +256,7 @@ public sealed class FfmpegThumbnailService : IThumbnailService
     public Task<string?> GetThumbnailAsync(string inputPath, TimeSpan time, int width, CancellationToken ct)
     {
         var bucket = FloorToBucket(time);
-        return GrabAsync(inputPath, bucket, BucketName(bucket), width, hover: true, ct);
+        return GrabAsync(inputPath, bucket, BucketName(bucket), width, ct);
     }
 
     /// <inheritdoc />
@@ -262,17 +264,15 @@ public sealed class FfmpegThumbnailService : IThumbnailService
     {
         // T-196: the exact time (never floored, never rounded to milliseconds), zero when it is not positive; its own name.
         var exact = time > TimeSpan.Zero ? time : TimeSpan.Zero;
-        return GrabAsync(inputPath, exact, ExactName(exact), width, hover: false, ct);
+        return GrabAsync(inputPath, exact, ExactName(exact), width, ct);
     }
 
     /// <summary>
     /// The one grab both requests share: look up <paramref name="name"/> (a bucket's milliseconds, or an exact time's
     /// <c>x&lt;µs&gt;</c>) at <paramref name="width"/>, reuse a file on disk under that name, or run ffmpeg once for
-    /// <paramref name="seek"/> and remember the result. Best-effort: any failure is null. <paramref name="hover"/> is the bucketed
-    /// request, the only one that takes the early seek of a transport or program stream: an exact request on one is, for a cut's picture,
-    /// at a keyframe's own time minus the start, where the plain seek already lands on the frame (T-196, SPEC-005 I32).
+    /// <paramref name="seek"/> and remember the result. Best-effort: any failure is null.
     /// </summary>
-    private async Task<string?> GrabAsync(string inputPath, TimeSpan seek, string name, int width, bool hover, CancellationToken ct)
+    private async Task<string?> GrabAsync(string inputPath, TimeSpan seek, string name, int width, CancellationToken ct)
     {
         try
         {
@@ -326,9 +326,9 @@ public sealed class FfmpegThumbnailService : IThumbnailService
             var programStream = ProgramStream.IsHead(head);
             var readFromStart = MpegVideoStream.IsHead(head) || (programStream && seek < SplitArgsBuilder.FfmpegSeekOffset);
 
-            // T-227, T-358: a bucketed hover on an MPEG transport or program stream whose start time is known seeks early and trims by absolute
-            // time; any doubt is today's args.
-            var earlySeekStart = hover && !readFromStart && (programStream || IsTransportStreamExtension(inputPath))
+            // T-227, T-358, T-361: a grab on an MPEG transport or program stream whose start time is known seeks early and trims by absolute
+            // time, the exact request too (its time is often no keyframe: a player or profile time); any doubt is today's args.
+            var earlySeekStart = !readFromStart && (programStream || IsTransportStreamExtension(inputPath))
                 ? await ProbedStartAsync(inputPath, ct).ConfigureAwait(false)
                 : null;
 

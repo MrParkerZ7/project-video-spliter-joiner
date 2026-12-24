@@ -211,4 +211,47 @@ public sealed class ThumbnailMpegStreamIntegrationTests : IDisposable
 
         await AssertShowsFrameAsync(src, probe, picture, time);
     }
+
+
+    // serves-spec: SPEC-005#I39 - T-361: from the seek offset on, an exact request between two keyframes showed the next keyframe (frame 60
+    // at 1 s on .mpg and .vob).
+    [Trait("serves-spec", "SPEC-005")]
+    [SkippableTheory]
+    [InlineData("src.mpg", 1)]
+    [InlineData("src.mpg", 3)]
+    [InlineData("src.mpg", 5)]
+    [InlineData("src.vob", 1)]
+    [InlineData("vcd.mpg", 3)]
+    public async Task OnAProgramStream_AnExactRequestBetweenKeyframes_ShowsTheFrameAtTheTime(string name, int seconds)
+    {
+        RequireBinaries();
+        var src = await MakeAsync(name);
+        var probe = Probe();
+        var time = TimeSpan.FromSeconds(seconds);
+
+        var picture = await NewService(probe).GetExactThumbnailAsync(src, time, Width, CancellationToken.None);
+
+        await AssertShowsFrameAsync(src, probe, picture, time);
+    }
+
+    // serves-spec: SPEC-005#I32 - a keyframe's own time minus the start (a lossless cut's picture) still shows that keyframe.
+    [Trait("serves-spec", "SPEC-005")]
+    [SkippableTheory]
+    [InlineData("src.mpg", 1)]
+    [InlineData("src.mpg", 2)]
+    [InlineData("src.mpg", 4)]
+    [InlineData("src.vob", 2)]
+    public async Task OnAProgramStream_AnExactRequestAtAKeyframesOwnTime_ShowsThatKeyframe(string name, int group)
+    {
+        RequireBinaries();
+        var src = await MakeAsync(name);
+        var probe = Probe();
+        var info = ((ProbeResult.ProbeSucceeded)await probe.ProbeAsync(src)).Info;
+        var keyframe = (info.VideoStreams[0].StartTime ?? info.StartTime) + TimeSpan.FromSeconds(2 * group);
+        var time = info.ToSeekOffset(keyframe);
+
+        var picture = await NewService(probe).GetExactThumbnailAsync(src, time, Width, CancellationToken.None);
+
+        await AssertShowsFrameAsync(src, probe, picture, time);
+    }
 }

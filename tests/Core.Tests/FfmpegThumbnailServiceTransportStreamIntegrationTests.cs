@@ -177,4 +177,72 @@ public sealed class FfmpegThumbnailServiceTransportStreamIntegrationTests : IDis
         picture.Should().NotBeNull();
         (await SameFrameAsync(picture!, reference, $"{name} hover at 3 s vs frame {wanted}")).Should().BeTrue($"the picture is frame {wanted}");
     }
+
+
+    // serves-spec: SPEC-005#I34 - T-361: an EXACT request (Use current frame, a profile picture taken again) passes a player or profile
+    // time, which is rarely a keyframe. With the plain input seek it showed the next keyframe (frame 60 at 1 s, 120 at 3 s).
+    [Trait("serves-spec", "SPEC-005")]
+    [SkippableTheory]
+    [InlineData("src.ts", 1)]
+    [InlineData("src.ts", 3)]
+    [InlineData("src.ts", 5)]
+    [InlineData("src.m2ts", 3)]
+    public async Task OnATransportStream_AnExactRequestBetweenKeyframes_ShowsTheFrameAtTheTime(string name, int seconds)
+    {
+        RequireBinaries();
+        var src = await MakeAsync(name);
+        var probe = Probe();
+        var info = ((ProbeResult.ProbeSucceeded)await probe.ProbeAsync(src)).Info;
+        var time = TimeSpan.FromSeconds(seconds);
+        var wanted = ExpectedFrame(info, time);
+        var reference = await ReferenceByIndexAsync(src, wanted, "ref-time");
+
+        var picture = await NewService(probe).GetExactThumbnailAsync(src, time, Width, CancellationToken.None);
+
+        picture.Should().NotBeNull();
+        (await SameFrameAsync(picture!, reference, $"{name} exact at {seconds} s vs frame {wanted}")).Should().BeTrue($"the picture is frame {wanted}");
+    }
+
+    // serves-spec: SPEC-005#I32 - a keyframe's own time (what a lossless cut's picture asks: the keyframe's time minus the start) still
+    // shows that keyframe, the first and the last of the file included.
+    [Trait("serves-spec", "SPEC-005")]
+    [SkippableTheory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(4)]
+    public async Task OnATransportStream_AnExactRequestAtAKeyframesOwnTime_ShowsThatKeyframe(int group)
+    {
+        RequireBinaries();
+        var src = await MakeAsync("src.ts");
+        var probe = Probe();
+        var info = ((ProbeResult.ProbeSucceeded)await probe.ProbeAsync(src)).Info;
+        var keyframe = (info.VideoStreams[0].StartTime ?? info.StartTime) + TimeSpan.FromSeconds(2 * group);
+        var reference = await ReferenceByIndexAsync(src, 60 * group, "ref-keyframe");
+
+        var picture = await NewService(probe).GetExactThumbnailAsync(src, info.ToSeekOffset(keyframe), Width, CancellationToken.None);
+
+        picture.Should().NotBeNull();
+        (await SameFrameAsync(picture!, reference, $"exact at keyframe {60 * group}")).Should().BeTrue($"the picture is keyframe {60 * group}");
+    }
+
+    // serves-spec: SPEC-005#I34 - a keyframe's own time stays right when the keyframes are further apart than the seek lead (5 s here): the
+    // early seek lands on that keyframe itself, the first one at or after the point.
+    [Trait("serves-spec", "SPEC-005")]
+    [SkippableFact]
+    public async Task OnATransportStreamWithSparseKeyframes_AnExactRequestAtAKeyframesOwnTime_ShowsThatKeyframe()
+    {
+        RequireBinaries();
+        var src = await SmartCutJointIntegrityTests.MakeFixtureAsync(
+            _dir, "sparse.ts", 12, Fps, "-c:v", "libx264", "-g", "150", "-keyint_min", "150", "-sc_threshold", "0");
+        var probe = Probe();
+        var info = ((ProbeResult.ProbeSucceeded)await probe.ProbeAsync(src)).Info;
+        var keyframe = (info.VideoStreams[0].StartTime ?? info.StartTime) + TimeSpan.FromSeconds(5);
+        var reference = await ReferenceByIndexAsync(src, 150, "ref-keyframe");
+
+        var picture = await NewService(probe).GetExactThumbnailAsync(src, info.ToSeekOffset(keyframe), Width, CancellationToken.None);
+
+        picture.Should().NotBeNull();
+        (await SameFrameAsync(picture!, reference, "exact at keyframe 150")).Should().BeTrue("the picture is keyframe 150");
+    }
 }
