@@ -567,9 +567,9 @@ public sealed class EndTrimSeekUnitTests : IDisposable
         result.EffectiveStart.Should().Be(S(8));
         probe.BoundAsked.Should().BeEmpty();
         lists.Lists.Should().ContainSingle().Which.Should().Be(
-            SmartCutArgsBuilder.RenderEndTrimList(Path.Combine(_dir, "clip" + extension), S(inpoint), S(9.5)));
+            SmartCutArgsBuilder.RenderEndTrimList(Path.Combine(_dir, "clip" + extension), S(inpoint), null));
         var command = lists.Commands.Single();
-        command.Should().Equal(JoinArgsBuilder.ConcatCopy(command[command.ToList().IndexOf("-i") + 1], command[^1]).ToList(), "the unchanged concat command");
+        command.Should().Equal(SmartCutArgsBuilder.EndTrimConcat(command[command.ToList().IndexOf("-i") + 1], S(9.5 - inpoint), command[^1]).ToList(), "the concat command");
     }
 
     // serves-spec: SPEC-001#I75 - a probe that answers no bound (it cannot say), or throws, keeps today's concat list byte for byte; a
@@ -586,7 +586,7 @@ public sealed class EndTrimSeekUnitTests : IDisposable
 
         result.FellBack.Should().BeFalse(result.FallbackReason);
         probe.BoundAsked.Should().ContainSingle();
-        lists.Lists.Should().ContainSingle().Which.Should().Be(SmartCutArgsBuilder.RenderEndTrimList(Path.Combine(_dir, "clip.mp4"), S(4), S(9.1)));
+        lists.Lists.Should().ContainSingle().Which.Should().Be(SmartCutArgsBuilder.RenderEndTrimList(Path.Combine(_dir, "clip.mp4"), S(4), null));
 
         var cancelling = new LandingInfoProbe(Info(), Grid2s, OnTheGrid, _ => throw new OperationCanceledException());
         var act = () => CutAsync(cancelling, 4, 9.1);
@@ -758,7 +758,7 @@ public sealed class EndTrimSeekUnitTests : IDisposable
         else
         {
             runner.Commands.Should().HaveCount(2, "the seek, then today's concat");
-            runner.Lists.Should().ContainSingle().Which.Should().Be(SmartCutArgsBuilder.RenderEndTrimList(input, S(4), S(9.1)));
+            runner.Lists.Should().ContainSingle().Which.Should().Be(SmartCutArgsBuilder.RenderEndTrimList(input, S(4), null));
             File.ReadAllText(dest).Should().Be("concat-output", "the seek's file was never moved into place");
         }
 

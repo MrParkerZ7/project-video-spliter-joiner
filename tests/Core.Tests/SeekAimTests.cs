@@ -538,7 +538,8 @@ public sealed class SeekAimTests : IDisposable
 
         result.FellBack.Should().BeFalse(result.FallbackReason);
         result.EffectiveStart.Should().Be(S(8));
-        runner.Lists.Should().ContainSingle().Which.Should().EndWith("inpoint 8\noutpoint 13\n");
+        runner.Lists.Should().ContainSingle().Which.Should().EndWith("inpoint 8\n");
+        runner.Commands.Should().ContainSingle().Which.Should().ContainInOrder("-t", "5");
         landing.Asked.Should().Equal(S(8));
     }
 
@@ -558,7 +559,8 @@ public sealed class SeekAimTests : IDisposable
 
         result.FellBack.Should().BeFalse(result.FallbackReason);
         result.EffectiveStart.Should().Be(S(8));
-        runner.Lists.Should().ContainSingle().Which.Should().EndWith("inpoint 8.15\noutpoint 13\n");
+        runner.Lists.Should().ContainSingle().Which.Should().EndWith("inpoint 8.15\n");
+        runner.Commands.Should().ContainSingle().Which.Should().ContainInOrder("-t", "4.85");
     }
 
     // serves-spec: SPEC-001#I75 - T-237 review (blocker on the first version): the inpoint never passes the cut's end, which bounds the aims
@@ -572,7 +574,8 @@ public sealed class SeekAimTests : IDisposable
 
         var (runner, result) = await EndTrimAsync(early(0.1), MovName, ".mp4", 8, 8.2);
         result.FellBack.Should().BeFalse(result.FallbackReason);
-        runner.Lists.Should().ContainSingle().Which.Should().EndWith("inpoint 8.15\noutpoint 8.2\n");
+        runner.Lists.Should().ContainSingle().Which.Should().EndWith("inpoint 8.15\n");
+        runner.Commands.Should().ContainSingle().Which.Should().ContainInOrder("-t", "0.05");
 
         var probe = early(0.1);
         var (runner2, result2) = await EndTrimAsync(probe, MovName, ".mp4", 8, 8.06);
@@ -611,7 +614,8 @@ public sealed class SeekAimTests : IDisposable
         var (runner, result) = await EndTrimAsync(landing, MovName, ".mp4", 0, 1);
 
         result.FellBack.Should().BeFalse(result.FallbackReason);
-        runner.Lists.Should().ContainSingle().Which.Should().EndWith("inpoint 0\noutpoint 1\n");
+        runner.Lists.Should().ContainSingle().Which.Should().EndWith("inpoint 0\n");
+        runner.Commands.Should().ContainSingle().Which.Should().ContainInOrder("-t", "1");
         landing.Asked.Should().BeEmpty();
     }
 
@@ -623,7 +627,8 @@ public sealed class SeekAimTests : IDisposable
         var (runner, result) = await EndTrimAsync(new FakeLanding(_ => null), MovName, ".mp4", 8, 13);
 
         result.FellBack.Should().BeFalse(result.FallbackReason);
-        runner.Lists.Should().ContainSingle().Which.Should().EndWith("inpoint 8\noutpoint 13\n");
+        runner.Lists.Should().ContainSingle().Which.Should().EndWith("inpoint 8\n");
+        runner.Commands.Should().ContainSingle().Which.Should().ContainInOrder("-t", "5");
     }
 }
 

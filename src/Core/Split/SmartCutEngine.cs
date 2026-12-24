@@ -368,12 +368,13 @@ public sealed class SmartCutEngine : ISmartCutEngine
             //        the kept range (T-331), all stream copy. The kept bytes are written once, into the final. ---
             var headEndTime = plan.HeadEnd!.Value;
             var listPath = Path.Combine(tempDir, "concat.txt");
-            // T-352: a Matroska list has no outpoint; its end is the output's -t (MatroskaJointCopy says why).
+            // T-352 / T-360: a list of a source with sound has no outpoint; its end is the output's -t (JointCopy says why).
+            // A Matroska source with no video is refused before, so its list never has one.
             var matroska = SplitArgsBuilder.IsMatroskaContainer(ok.Info.Container);
             await File.WriteAllTextAsync(
                 listPath,
                 SmartCutArgsBuilder.RenderJointList(
-                    headPath, headEndTime - plan.Start, inputPath, headEndTime, matroska ? null : plan.End, headFromZero: matroska),
+                    headPath, headEndTime - plan.Start, inputPath, headEndTime, matroska || ok.Info.HasAudio ? null : plan.End, headFromZero: matroska),
                 ct).ConfigureAwait(false);
             var drop = matroska && plan.End is { } cutEnd
                 ? await NextGopStartAsync(_frames, inputPath, ok.Info, keyframes, cutEnd, ct).ConfigureAwait(false)
@@ -614,8 +615,9 @@ public sealed class SmartCutEngine : ISmartCutEngine
     /// keeps every video packet decoded before the end in the GOPs that start before it (the concat's set less a GOP that starts at or
     /// after the end, so T-220's overrun of up to <c>has_b_frames</c> frames stays), and the sound from the keyframe to the end.</para>
     ///
-    /// <para><b>Every other case: the concat it always was</b>, <see cref="SmartCutArgsBuilder.RenderEndTrimList"/> through the unchanged
-    /// <see cref="JoinArgsBuilder.ConcatCopy"/>, byte for byte: an aim T-237 moved later than the keyframe or a landing it could not verify,
+    /// <para><b>Every other case: the concat</b>, <see cref="SmartCutArgsBuilder.RenderEndTrimList"/> read by
+    /// <see cref="SmartCutArgsBuilder.EndTrimConcat"/> (a source with no sound: an outpoint and the unchanged
+    /// <see cref="JoinArgsBuilder.ConcatCopy"/>): an aim T-237 moved later than the keyframe or a landing it could not verify,
     /// two video streams, a probe that cannot say, and any other container the encoder gate admits (FLV, MXF). Its end is a decoding time to the
     /// concat demuxer, so on a source with B-frames the file keeps up to <c>has_b_frames</c> frames past it (T-220).</para>
     /// </summary>
@@ -686,9 +688,20 @@ public sealed class SmartCutEngine : ISmartCutEngine
         // keyframe's own time unless a seek aimed there lands on the keyframe before it. Nothing follows this entry, so the shift a later
         // inpoint makes to the file's timestamps moves nothing else. The progress total and the reported start stay the keyframe's.
         var listPath = Path.Combine(tempDir, "concat.txt");
-        await File.WriteAllTextAsync(listPath, SmartCutArgsBuilder.RenderEndTrimList(inputPath, listInpoint, end), ct).ConfigureAwait(false);
+        var list = SmartCutArgsBuilder.RenderEndTrimList(inputPath, listInpoint, info.HasAudio ? null : end);
+        await File.WriteAllTextAsync(listPath, list, ct).ConfigureAwait(false);
 
-        await RunEndTrimAsync(JoinArgsBuilder.ConcatCopy(listPath, finalTemp), inputPath, end - inpoint, rowProgress, ct).ConfigureAwait(false);
+        // T-360: with sound the end is the output's -t, counted from the list's inpoint.
+        var concat = info.HasAudio
+            ? SmartCutArgsBuilder.EndTrimConcat(listPath, end - listInpoint, finalTemp)
+            : JoinArgsBuilder.ConcatCopy(listPath, finalTemp);
+        if (!JoinArgsBuilder.SatisfiesCopyInvariant(concat.ToList()))
+        {
+            throw new SplitException(
+                "Internal error: built ffmpeg command violates the stream-copy invariant (would re-encode). Refusing to run.");
+        }
+
+        await RunEndTrimAsync(concat, inputPath, end - inpoint, rowProgress, ct).ConfigureAwait(false);
 
         rowProgress.Reach(1d);
         MoveIntoPlace(finalTemp, outputPath);

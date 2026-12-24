@@ -194,7 +194,8 @@ public sealed class SmartCutScenarioTests : IDisposable
         runner.Commands.Should().ContainSingle().Which.Should().Contain("concat");
         var lines = runner.Lists.Should().ContainSingle().Subject.Split('\n').Select(l => l.TrimEnd('\r')).ToList();
         lines.Should().Contain("inpoint 8");
-        lines.Should().Contain("outpoint 10.011");
+        lines.Should().NotContain(l => l.StartsWith("outpoint", StringComparison.Ordinal), "the end is the output's -t (T-360)");
+        runner.Commands.Single().Should().ContainInOrder("-t", "2.011");
         File.Exists(Output).Should().BeTrue();
     }
 }

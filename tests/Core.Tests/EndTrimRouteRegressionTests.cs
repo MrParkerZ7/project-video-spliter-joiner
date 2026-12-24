@@ -13,7 +13,7 @@ namespace VideoSplitJoiner.Core.Tests;
 /// T-280's regression matrix (SPEC-001 I71 / I75, Detail 5), real ffmpeg. Every end trim of the end-trim tests' sources, and one end inside
 /// the GOP of EVERY keyframe of each (60 % of the way to the next keyframe, or to the end of the file), plus one end two GOPs on, is cut by
 /// the engine and by today's code, built here from the unchanged parts (<see cref="SmartCutArgsBuilder.RenderEndTrimList"/> read by
-/// <see cref="JoinArgsBuilder.ConcatCopy"/>, its inpoint the aim T-237 resolves, as <c>ResolveEndTrimInpointAsync</c> always did):
+/// <see cref="SmartCutArgsBuilder.EndTrimConcat"/>, its inpoint the aim T-237 resolves, as <c>ResolveEndTrimInpointAsync</c> always did):
 /// <list type="bullet">
 /// <item>An end trim the engine still cuts with the concat (an aim T-237 moved later, an <c>Unverified</c> landing, an AVI) is the
 /// reference byte for byte.</item>
@@ -264,8 +264,10 @@ public sealed class EndTrimRouteRegressionTests : IClassFixture<LosslessBoundary
         var reference = Path.Combine(_dir, name + "-reference" + Path.GetExtension(src));
         var inpoint = await TodaysInpointAsync(probe as ISeekLandingProbe ?? real, src, info, keyframes, S(k), S(e));
         var list = reference + ".txt";
-        await File.WriteAllTextAsync(list, SmartCutArgsBuilder.RenderEndTrimList(src, inpoint, S(e)));
-        var made = await new FfmpegRunner(Locator()).RunAsync(JoinArgsBuilder.ConcatCopy(list, reference));
+        await File.WriteAllTextAsync(list, SmartCutArgsBuilder.RenderEndTrimList(src, inpoint, info.HasAudio ? null : S(e)));
+        var made = await new FfmpegRunner(Locator()).RunAsync(info.HasAudio
+            ? SmartCutArgsBuilder.EndTrimConcat(list, S(e) - inpoint, reference)
+            : JoinArgsBuilder.ConcatCopy(list, reference));
         made.ExitCode.Should().Be(0, made.StdErrText);
 
         if (runner.ConcatLists.Count == 1)

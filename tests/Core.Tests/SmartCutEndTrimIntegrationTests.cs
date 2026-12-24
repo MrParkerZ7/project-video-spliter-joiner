@@ -200,7 +200,7 @@ public sealed class SmartCutEndTrimIntegrationTests : IClassFixture<LosslessBoun
         runner.Commands.Should().ContainSingle("one concat, no head encode");
         JoinArgsBuilder.SatisfiesCopyInvariant(runner.Commands.Single()).Should().BeTrue("a stream copy: no encoder token");
         runner.ConcatLists.Should().ContainSingle().Which.Should().Be(
-            "file '" + Path.GetFullPath(src) + "'\ninpoint " + SplitPlanner.ToFfmpegSeconds(keyframe) + "\noutpoint 9.1\n",
+            "file '" + Path.GetFullPath(src) + "'\ninpoint " + SplitPlanner.ToFfmpegSeconds(keyframe) + "\n",
             "the source itself, from its keyframe to the requested end");
         File.Exists(dest).Should().BeTrue();
         Directory.GetDirectories(Path.GetDirectoryName(dest)!, ".vsj-smartcut-*").Should().BeEmpty("the temp dir is swept");
@@ -720,13 +720,13 @@ public sealed class SmartCutEndTrimIntegrationTests : IClassFixture<LosslessBoun
         verdict.Passes.Should().BeTrue(verdict.Describe());
     }
 
-    /// <summary>Today's end trim, built from the unchanged code: the list of <see cref="SmartCutArgsBuilder.RenderEndTrimList"/> read by <see cref="JoinArgsBuilder.ConcatCopy"/>.</summary>
+    /// <summary>Today's end trim, built from the unchanged code: the list of <see cref="SmartCutArgsBuilder.RenderEndTrimList"/> read by <see cref="SmartCutArgsBuilder.EndTrimConcat"/>.</summary>
     private async Task ConcatReferenceAsync(string src, TimeSpan inpoint, TimeSpan end, string dest)
     {
         Directory.CreateDirectory(Path.GetDirectoryName(dest)!);
         var list = dest + ".txt";
-        await File.WriteAllTextAsync(list, SmartCutArgsBuilder.RenderEndTrimList(src, inpoint, end));
-        var run = await new FfmpegRunner(Locator()).RunAsync(JoinArgsBuilder.ConcatCopy(list, dest));
+        await File.WriteAllTextAsync(list, SmartCutArgsBuilder.RenderEndTrimList(src, inpoint, null));
+        var run = await new FfmpegRunner(Locator()).RunAsync(SmartCutArgsBuilder.EndTrimConcat(list, end - inpoint, dest));
         run.ExitCode.Should().Be(0, run.StdErrText);
     }
 

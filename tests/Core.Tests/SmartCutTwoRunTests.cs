@@ -311,6 +311,19 @@ public sealed class SmartCutTwoRunTests : IDisposable
         list.Should().Be("file 'C:\\videos\\clip.mp4'\ninpoint 8\noutpoint 13.016667\n", "seconds rounded to 6 places, like the joint list");
     }
 
+    // serves-spec: SPEC-001#I71 - T-360: a source with sound has no outpoint; its end is the concat's output -t, on the list's
+    // own timeline, moved to zero as a whole.
+    [Trait("serves-spec", "SPEC-001")]
+    [Fact]
+    public void EndTrimConcat_EndsByTheOutputLength_OnTheListsOwnTimeline()
+    {
+        SmartCutArgsBuilder.RenderEndTrimList(@"C:\videos\clip.mp4", S(8), null).Should().Be("file 'C:\\videos\\clip.mp4'\ninpoint 8\n");
+        var args = SmartCutArgsBuilder.EndTrimConcat(@"C:\v\concat.txt", S(5.25), @"C:\v\out.mp4").ToList();
+
+        args.Should().ContainInOrder("-copyts", "-f", "concat", "-i", @"C:\v\concat.txt", "-c", "copy", "-t", "5.25", "-avoid_negative_ts", "make_zero");
+        JoinArgsBuilder.SatisfiesCopyInvariant(args).Should().BeTrue();
+    }
+
     // serves-spec: SPEC-001#I71 - a single quote is escaped the concat-demuxer way, and a relative path is made absolute.
     [Trait("serves-spec", "SPEC-001")]
     [Fact]
@@ -353,9 +366,10 @@ public sealed class SmartCutTwoRunTests : IDisposable
         result.EffectiveStart.Should().Be(S(8));
         result.EndSnapped.Should().BeFalse();
         runner.Commands.Should().ContainSingle("no head encode");
-        JoinArgsBuilder.SatisfiesCopyInvariant(runner.Commands[0]).Should().BeTrue("a stream copy through the unchanged ConcatCopy");
+        JoinArgsBuilder.SatisfiesCopyInvariant(runner.Commands[0]).Should().BeTrue("a stream copy, no encoder token");
+        runner.Commands[0].Should().ContainInOrder("-t", "5");
         runner.Lists.Should().ContainSingle().Which.Should().Be(
-            "file '" + Path.GetFullPath(input).Replace("'", "'\\''", StringComparison.Ordinal) + "'\ninpoint 8\noutpoint 13\n");
+            "file '" + Path.GetFullPath(input).Replace("'", "'\\''", StringComparison.Ordinal) + "'\ninpoint 8\n");
         File.Exists(output).Should().BeTrue();
         Directory.GetDirectories(_dir, ".vsj-smartcut-*").Should().BeEmpty("the temp dir is swept in a finally");
     }
@@ -424,7 +438,9 @@ public sealed class SmartCutTwoRunTests : IDisposable
 
         result.FellBack.Should().BeFalse(result.FallbackReason);
         runner.Commands.Should().ContainSingle();
-        runner.Lists.Should().ContainSingle().Which.Should().EndWith($"inpoint 8\noutpoint {written}\n");
+        runner.Lists.Should().ContainSingle().Which.Should().EndWith("inpoint 8\n");
+        var length = (decimal.Parse(written, System.Globalization.CultureInfo.InvariantCulture) - 8m).ToString(System.Globalization.CultureInfo.InvariantCulture);
+        runner.Commands.Single().Should().ContainInOrder("-t", length);
     }
 
     // serves-spec: SPEC-001#I71 - a source with a subtitle, a data stream or a cover picture (ExtraStreams) keeps the lossless cut,
@@ -505,7 +521,8 @@ public sealed class SmartCutTwoRunTests : IDisposable
 
         result.FellBack.Should().BeFalse(result.FallbackReason);
         result.EffectiveStart.Should().Be(S(8), "the file starts on the keyframe, up to 10 ms before the request");
-        runner.Lists.Should().ContainSingle().Which.Should().Contain("inpoint 8\n").And.Contain("outpoint 13\n");
+        runner.Lists.Should().ContainSingle().Which.Should().EndWith("inpoint 8\n");
+        runner.Commands.Single().Should().ContainInOrder("-t", "5");
     }
 
     // serves-spec: SPEC-001#I71 / SPEC-001#I46 - a source Exact does not cut keeps the lossless cut with an end inside a GOP too, and
@@ -643,10 +660,11 @@ public sealed class SmartCutTwoRunTests : IDisposable
 
     // ---- The run shape with an end ----------------------------------------------------------------------------------
 
-    // serves-spec: SPEC-001#I44 / SPEC-001#I48 - a kept middle is still two runs, and its list ends with the outpoint.
+    // serves-spec: SPEC-001#I44 / SPEC-001#I48 - a kept middle is still two runs; with sound its list has no outpoint and the
+    // concat ends by the output's -t (T-360).
     [Trait("serves-spec", "SPEC-001")]
     [Fact]
-    public async Task SmartCutEngine_HeadReencodeWithAnEnd_IsTwoRuns_AndTheListCarriesTheOutpoint()
+    public async Task SmartCutEngine_HeadReencodeWithAnEnd_IsTwoRuns_AndTheConcatEndsByItsOutputLength()
     {
         var input = Placeholder("it's clip.mp4");
         var runner = new ListCapturingRunner();
@@ -657,11 +675,11 @@ public sealed class SmartCutTwoRunTests : IDisposable
         result.FellBack.Should().BeFalse();
         runner.Commands.Should().HaveCount(2);
         var lines = runner.Lists.Should().ContainSingle().Which.Split('\n', StringSplitOptions.RemoveEmptyEntries);
-        lines.Should().HaveCount(5);
+        lines.Should().HaveCount(4);
         lines[1].Should().Be("duration 1", "5 s to the 6 s keyframe");
         lines[2].Should().Be("file '" + Path.GetFullPath(input).Replace("'", "'\\''", StringComparison.Ordinal) + "'");
         lines[3].Should().Be("inpoint 6");
-        lines[4].Should().Be("outpoint 22");
+        runner.Commands[1].Should().ContainInOrder("-t", "17", "-map_chapters");
     }
 
     // ---- The concat run fails -----------------------------------------------------------------------------------------

@@ -590,8 +590,14 @@ public static class SmartCutArgsBuilder
     /// source from the boundary keyframe), the sound from the source itself over the kept range, every stream copied.
     ///
     /// <code>
-    /// -y -f concat -safe 0 -i &lt;list&gt; -ss &lt;start&gt; [-t &lt;length&gt;] -i &lt;source&gt; -map 0:0 -map 1:1 … -c copy -copypriorss 0 -map_chapters -1 &lt;output&gt;
+    /// -y -f concat -safe 0 -i &lt;list&gt; -ss &lt;start&gt; [-t &lt;length&gt;] -i &lt;source&gt; -map 0:0 -map 1:1 … -c copy -copypriorss 0
+    ///   [-t &lt;length&gt;] -map_chapters -1 &lt;output&gt;
     /// </code>
+    ///
+    /// <para><b>The end is the OUTPUT's <c>-t</c> (T-360),</b> and the list has no <c>outpoint</c>. The concat demuxer ends its
+    /// source leg at the first packet of ANY stream at or past <c>outpoint</c>, so where a file stores its sound ahead of the
+    /// picture of the same time the last pictures before the end were never read. The output's <c>-t</c> ends each stream on
+    /// its own, by the same decoding time.</para>
     ///
     /// <para><b>Why not the concat's own sound.</b> The concat demuxer hands over the second file's sound packets from before its
     /// <c>inpoint</c>, which repeat what the head's sound already covered: every codec had about 0.1 s of sound written twice right
@@ -624,10 +630,13 @@ public static class SmartCutArgsBuilder
 
         args.Input(sourcePath);
         MapByIndex(args, info);
+        args.Raw("-c", "copy").Raw("-copypriorss", "0");
+        if (length is { } outputLength)
+        {
+            args.Raw("-t", SplitPlanner.ToFfmpegSeconds(outputLength));
+        }
 
         return args
-            .Raw("-c", "copy")
-            .Raw("-copypriorss", "0")
             .Raw("-map_chapters", "-1")
             .Output(outputPath);
     }
@@ -641,10 +650,8 @@ public static class SmartCutArgsBuilder
     ///   [-t &lt;length&gt;] [-bsf:v noise=drop=gte((pts-startpts)*tb\,X)] -map_chapters 1 -map_metadata 1 &lt;output&gt;
     /// </code>
     ///
-    /// <para>The concat demuxer ends its source leg at the first packet of ANY stream at or past <c>outpoint</c>, the sound it
-    /// reads and nobody maps included, and a Matroska file is read in the order it was written: where sound is stored ahead of
-    /// the picture of the same time (the order MKVToolNix writes), the pictures before the end were never read and the cut was
-    /// reported done without them (measured: 0.5 s lost). The output's <c>-t</c> ends each stream on its own.</para>
+    /// <para>The list has no <c>outpoint</c> for the reason <see cref="JointCopy"/> gives (measured here: 0.5 s lost, on the
+    /// order MKVToolNix writes).</para>
     ///
     /// <para><paramref name="nextKeyframe"/> is the first keyframe shown at or after the end, when it starts a closed GOP: every
     /// picture shown from it on is dropped, since <c>-t</c> goes by decoding times ffmpeg has to invent for Matroska, and on a
@@ -715,7 +722,7 @@ public static class SmartCutArgsBuilder
     /// duration &lt;HeadEnd − Start&gt;
     /// file '&lt;source&gt;'
     /// inpoint &lt;HeadEnd&gt;
-    /// outpoint &lt;End&gt;          (only when the kept range has an end)
+    /// outpoint &lt;End&gt;          (only for a kept range with an end on a source with no sound: see <see cref="JointCopy"/>)
     /// </code>
     ///
     /// <para><c>HeadEnd</c> is by construction a keyframe (SPEC-001 I41), so the demuxer's seek to <c>inpoint</c> lands on it
@@ -762,7 +769,7 @@ public static class SmartCutArgsBuilder
 
     /// <summary>
     /// The concat list of a cut that only trims the end (T-224): the joint list without its head - the SOURCE ITSELF from the
-    /// keyframe the cut starts on to the requested end.
+    /// keyframe the cut starts on. A source with sound has no <c>outpoint</c> (T-360, <see cref="EndTrimConcat"/>).
     ///
     /// <code>
     /// file '&lt;source&gt;'
@@ -771,19 +778,46 @@ public static class SmartCutArgsBuilder
     /// </code>
     ///
     /// <para>Seconds and quoting are the joint list's (<see cref="SplitPlanner.ToFfmpegSeconds"/>,
-    /// <see cref="JoinArgsBuilder.QuoteConcatPath"/>), and the command that reads it is the same
-    /// <see cref="JoinArgsBuilder.ConcatCopy"/>. <paramref name="inpoint"/> is a keyframe by construction (the planner found the
+    /// <see cref="JoinArgsBuilder.QuoteConcatPath"/>), and the command that reads it is
+    /// <see cref="JoinArgsBuilder.ConcatCopy"/> for a source with no sound, <see cref="EndTrimConcat"/> otherwise. <paramref name="inpoint"/> is a keyframe by construction (the planner found the
     /// start on one), so nothing before it is copied.</para>
     /// </summary>
-    public static string RenderEndTrimList(string sourcePath, TimeSpan inpoint, TimeSpan outpoint)
+    public static string RenderEndTrimList(string sourcePath, TimeSpan inpoint, TimeSpan? outpoint)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(sourcePath);
 
-        return string.Join(
+        var list = string.Join(
             "\n",
             $"file {JoinArgsBuilder.QuoteConcatPath(Path.GetFullPath(sourcePath))}",
-            $"inpoint {SplitPlanner.ToFfmpegSeconds(inpoint)}",
-            $"outpoint {SplitPlanner.ToFfmpegSeconds(outpoint)}") + "\n";
+            $"inpoint {SplitPlanner.ToFfmpegSeconds(inpoint)}") + "\n";
+        return outpoint is { } end ? list + $"outpoint {SplitPlanner.ToFfmpegSeconds(end)}\n" : list;
+    }
+
+    /// <summary>
+    /// The end trim by the concat list of a source with sound (T-360): <see cref="JoinArgsBuilder.ConcatCopy"/> with the end as
+    /// the output's <c>-t</c>, since a list's <c>outpoint</c> ends the file at the first packet of any stream that reaches it
+    /// (<see cref="JointCopy"/> says why).
+    ///
+    /// <code>
+    /// -y -f concat -safe 0 -i &lt;list&gt; -map 0 -c copy -t &lt;length&gt; &lt;output&gt;
+    /// </code>
+    /// </summary>
+    public static FfmpegArgs EndTrimConcat(string listFilePath, TimeSpan length, string outputPath)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(listFilePath);
+        ArgumentException.ThrowIfNullOrWhiteSpace(outputPath);
+
+        return FfmpegArgs.ForFfmpeg()
+            .Raw("-y")
+            .Raw("-copyts")
+            .Raw("-f", "concat")
+            .Raw("-safe", "0")
+            .Input(listFilePath)
+            .Raw("-map", "0")
+            .Raw("-c", "copy")
+            .Raw("-t", SplitPlanner.ToFfmpegSeconds(length > TimeSpan.Zero ? length : TimeSpan.Zero))
+            .Raw("-avoid_negative_ts", "make_zero")
+            .Output(outputPath);
     }
 
     /// <summary>

@@ -43,6 +43,8 @@ goal; `0.1.0` is the first end-to-end, shippable cut.
   restore.
 
 ### Fixed
+- **An Exact cut with an end keeps every picture on a file that stores its sound first.** On some `.mp4`, `.mov` and `.flv` files
+  the last half second or so of picture was missing from a cut reported done.
 - **Screen readers can read the Split, Join and Bulk Cut screens.** A screen reader, and any tool that drives the app through
   Windows' UI Automation, saw the window's frame and the tab names and nothing inside a tab.
 - **The preview picture of a DVD or MPEG video is the one under the pointer.** Hovering the timeline of a `.mpg` or `.vob`
