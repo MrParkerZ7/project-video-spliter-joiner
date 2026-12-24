@@ -30,18 +30,26 @@ public static class JoinArgsBuilder
     /// <c>-y -f concat -safe 0 -i &lt;listFile&gt; -map 0 -c copy &lt;out&gt;</c>.
     /// The list file is a temp file of <c>file '&lt;abs-path&gt;'</c> lines (see
     /// <see cref="RenderConcatList"/>); <c>-safe 0</c> allows the absolute paths it holds.
+    /// <paramref name="ignoreUnknown"/> (T-353) adds <c>-ignore_unknown</c>: a track of no known codec is left out in place of
+    /// stopping the join.
     /// </summary>
-    public static FfmpegArgs ConcatCopy(string listFilePath, string outputPath)
+    public static FfmpegArgs ConcatCopy(string listFilePath, string outputPath, bool ignoreUnknown = false)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(listFilePath);
         ArgumentException.ThrowIfNullOrWhiteSpace(outputPath);
 
-        return FfmpegArgs.ForFfmpeg()
+        var args = FfmpegArgs.ForFfmpeg()
             .Raw("-y")
             .Raw("-f", "concat")
             .Raw("-safe", "0")
             .Input(listFilePath)
-            .Raw("-map", "0")
+            .Raw("-map", "0");
+        if (ignoreUnknown)
+        {
+            args.Raw("-ignore_unknown");
+        }
+
+        return args
             .Raw("-c", "copy")
             .Output(outputPath);
     }

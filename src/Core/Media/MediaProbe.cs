@@ -260,6 +260,7 @@ public sealed class MediaProbe : IMediaProbe, IVideoFrameProbe, ISeekLandingProb
         var audio = new List<StreamInfo>();
         var streamDurations = new List<TimeSpan>();
         var extraStreams = 0;
+        var unreadable = new List<StreamInfo>();
 
         foreach (var s in root.Streams)
         {
@@ -279,6 +280,10 @@ public sealed class MediaProbe : IMediaProbe, IVideoFrameProbe, ISeekLandingProb
             else
             {
                 extraStreams++; // subtitle, data, attachment (T-224)
+                if (info.CodecName == "unknown")
+                {
+                    unreadable.Add(info); // T-353
+                }
             }
 
             if (TryParseSeconds(s.Duration, out var sd))
@@ -293,7 +298,7 @@ public sealed class MediaProbe : IMediaProbe, IVideoFrameProbe, ISeekLandingProb
         // T-219: the time base of ffmpeg's input -ss (an offset from format.start_time); zero when absent or unparsable.
         var startTime = TryParseSeconds(root.Format?.StartTime, out var st) ? st : TimeSpan.Zero;
 
-        var info2 = new MediaInfo(duration, container, video.AsReadOnly(), audio.AsReadOnly(), startTime, extraStreams);
+        var info2 = new MediaInfo(duration, container, video.AsReadOnly(), audio.AsReadOnly(), startTime, extraStreams, unreadable.AsReadOnly());
         var success = new ProbeResult.ProbeSucceeded(info2);
         if (hasKey)
         {

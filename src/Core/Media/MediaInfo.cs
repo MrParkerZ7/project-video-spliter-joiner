@@ -20,13 +20,18 @@ namespace VideoSplitJoiner.Core.Media;
 /// <see cref="VideoStreams"/> when they are a cover picture. Zero for a file of picture and sound only, and for a
 /// <see cref="MediaInfo"/> built without the count.
 /// </param>
+/// <param name="UnreadableExtras">
+/// T-353: those of the <see cref="ExtraStreams"/> ffprobe knows no codec for (a camera's <c>tmcd</c> timecode, an iPhone's
+/// <c>mebx</c> metadata). The concat demuxer calls such a track unknown, and ffmpeg will not map it. Null or empty for none.
+/// </param>
 public sealed record MediaInfo(
     TimeSpan Duration,
     string Container,
     IReadOnlyList<StreamInfo> VideoStreams,
     IReadOnlyList<StreamInfo> AudioStreams,
     TimeSpan StartTime = default,
-    int ExtraStreams = 0)
+    int ExtraStreams = 0,
+    IReadOnlyList<StreamInfo>? UnreadableExtras = null)
 {
     /// <summary>True when the file has at least one video stream.</summary>
     public bool HasVideo => VideoStreams.Count > 0;
