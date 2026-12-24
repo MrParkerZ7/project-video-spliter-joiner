@@ -158,8 +158,8 @@ public static class SplitArgsBuilder
     /// the anchor, the same way it is from the keyframe.
     /// </param>
     /// <param name="seekLead">
-    /// <b>Matroska, AVI and FLV (T-234, T-245, T-330).</b> How much later than the keyframe this source's seek has to aim
-    /// (<see cref="SeekLead"/>, less an FLV keyframe's decoding lag, which can make it negative), or zero. It is
+    /// <b>Matroska, AVI, FLV and MPEG-TS (T-234, T-245, T-330, T-336).</b> How much later than the keyframe this source's seek has to aim
+    /// (<see cref="SeekLead"/>, less an FLV keyframe's decoding lag, or <see cref="TransportStreamLead"/>; either can be negative), or zero. It is
     /// added to <c>-ss</c>, and <c>-itsoffset</c> adds it to the input's timestamps, so they still count from the keyframe: <c>-to</c>,
     /// the chapters and the progress are those of a seek to the keyframe itself. Moving <c>-ss</c> alone is not enough: a part shorter than
     /// the lead would end before its own time zero, and ffmpeg refuses a <c>-to</c> of 0. Not used for a part read from the file's start.
@@ -443,6 +443,44 @@ public static class SplitArgsBuilder
     }
 
     /// <summary>
+    /// The longest decoding lag an MPEG-TS seek is corrected for. Past it ffmpeg takes the step between a keyframe's two times for a broken
+    /// clock and moves the packets apart: on a burst-style file with gaps of 19 s the corrected part came out damaged and was reported done.
+    /// </summary>
+    internal static readonly TimeSpan MaxTransportStreamLag = TimeSpan.FromSeconds(10);
+
+    /// <summary>
+    /// The <c>seekLead</c> of <see cref="PerSegment"/> for the MPEG-TS part that starts at <paramref name="keyframe"/> (T-336). A transport
+    /// stream is sought by DECODING time, and stream copy then drops everything up to the first keyframe it reads. So the plain seek is
+    /// right, and is kept (zero), whenever the first keyframe decoded at or after its target is this one: it also keeps the sound, and a
+    /// second picture, that the file stores just before the keyframe. Otherwise the seek aims <see cref="FfmpegSeekOffset"/> before the
+    /// keyframe's decoding time, or, when another keyframe is decoded in that stretch, at the decoding time itself.
+    /// </summary>
+    /// <param name="keyframe">The part's keyframe by both of its times.</param>
+    /// <param name="keyframes">Every keyframe of the picture by both of its times.</param>
+    /// <param name="videoDelay">True when any video stream has a delay: ffmpeg then takes <see cref="FfmpegSeekOffset"/> off the target.</param>
+    internal static TimeSpan TransportStreamLead(KeyframeSeekPoint keyframe, IReadOnlyList<KeyframeSeekPoint> keyframes, bool videoDelay)
+    {
+        var lag = keyframe.Presentation - keyframe.Decoding;
+        if (lag > MaxTransportStreamLag)
+        {
+            return TimeSpan.Zero;
+        }
+
+        var takenOff = videoDelay ? FfmpegSeekOffset : TimeSpan.Zero;
+        bool ReadsItFirst(TimeSpan target) =>
+            target <= keyframe.Decoding && !keyframes.Any(k => k.Decoding >= target && k.Decoding < keyframe.Decoding);
+
+        if (ReadsItFirst(keyframe.Presentation - takenOff))
+        {
+            return TimeSpan.Zero;
+        }
+
+        return ReadsItFirst(keyframe.Decoding - FfmpegSeekOffset)
+            ? takenOff - FfmpegSeekOffset - lag
+            : takenOff + SeekRounding - lag;
+    }
+
+    /// <summary>
     /// True for a source whose video packets have no presentation time: an AVI with a video delay (T-330), which stores one time per
     /// packet and ffmpeg takes it for the decoding time. The segment muxer then cuts on none of them.
     /// </summary>
@@ -458,6 +496,9 @@ public static class SplitArgsBuilder
 
     /// <summary>True for ffprobe's <c>format_name</c> of an FLV file (<c>flv</c>); null or blank is false.</summary>
     internal static bool IsFlvContainer(string? container) => string.Equals(container, "flv", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>True for ffprobe's <c>format_name</c> of an MPEG transport stream (<c>mpegts</c>: <c>.ts</c>, <c>.m2ts</c>); null or blank is false.</summary>
+    internal static bool IsTransportStreamContainer(string? container) => string.Equals(container, "mpegts", StringComparison.OrdinalIgnoreCase);
 
     /// <summary>True for ffprobe's <c>format_name</c> of a Matroska or WebM file (<c>matroska,webm</c>); null or blank is false.</summary>
     internal static bool IsMatroskaContainer(string? container) =>

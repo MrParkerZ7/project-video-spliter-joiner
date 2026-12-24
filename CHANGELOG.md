@@ -8,14 +8,13 @@ goal; `0.1.0` is the first end-to-end, shippable cut.
 ## [Unreleased]
 
 ### Fixed
-<<<<<<< Updated upstream
-- **An Exact cut of a lossless H.264 `.mp4` or `.mov` (what screen recorders write) comes out right.** Everything after the first moments
-  was garbled, and the cut was still reported done.
-=======
+- **A lossless part of a `.ts` or `.m2ts` starts where you cut.** On many such files (open-GOP H.264 or H.265), every part after the
+  first, and every Bulk Cut row, could begin a few seconds late, or come out with sound only, and was still reported done.
 - **A lossless part of an `.avi` or `.flv` starts where you cut.** On most such files with B-frames, every part after the first, and
   every Bulk Cut row, began a few seconds early and was still reported done. Splitting an `.avi` of that kind into all its parts
   failed, and now works. MPEG-2 and MPEG-4 video can be a couple of frames short just before a cut.
->>>>>>> Stashed changes
+- **An Exact cut of a lossless H.264 `.mp4` or `.mov` (what screen recorders write) comes out right.** Everything after the first moments
+  was garbled, and the cut was still reported done.
 - **An Exact cut of an `.mp4` or `.mov` from a camera or an editor comes out whole.** When the video kept its time on another clock than
   ffmpeg's own (90 kHz, 30000 or QuickTime's 600 are common), everything after the first moments was stretched or squeezed, and the cut was
   still reported done.

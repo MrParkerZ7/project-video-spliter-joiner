@@ -70,11 +70,11 @@ internal static class LosslessBoundary
     }
 
     /// <summary>The first video stream's frame count, decoded and counted by ffprobe (<c>-count_frames</c>).</summary>
-    public static async Task<int> CountFramesAsync(string mediaPath)
+    public static async Task<int> CountFramesAsync(string mediaPath, int videoStream = 0)
     {
         var json = await new FfprobeRunner(Locator()).RunJsonAsync(
             FfmpegArgs.ForFfprobe()
-                .Raw("-v", "error", "-count_frames", "-select_streams", "v:0")
+                .Raw("-v", "error", "-count_frames", "-select_streams", "v:" + videoStream.ToString(CultureInfo.InvariantCulture))
                 .Raw("-show_entries", "stream=nb_read_frames", "-print_format", "json")
                 .Input(mediaPath));
         using var doc = JsonDocument.Parse(json);

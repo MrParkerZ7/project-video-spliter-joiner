@@ -310,7 +310,94 @@ public sealed class MatroskaSeekTests
         runner.Runs.Single().Tokens.Should().NotContain("-to");
     }
 
-    // serves-spec: SPEC-001#I74 - the controls: MP4/MOV, MPEG-TS and an unnamed container keep the plain seek to the keyframe, delay or not.
+    // serves-spec: SPEC-001#I84 - T-336: an MPEG-TS is sought by decoding time. A keyframe decoded too early for the plain seek is aimed
+    // at by its own decoding time, and -itsoffset gives the difference back.
+    [Trait("serves-spec", "SPEC-001")]
+    [Theory]
+    [InlineData(2, "2.823", "-0.2", "5.823")]
+    [InlineData(0, "2.692566", "-0.330434", "5.692566")]
+    public async Task Subset_OnATransportStream_WithAnEarlyDecodedKeyframe_SeeksByTheDecodingTime(int delay, string seek2, string offset, string seek3)
+    {
+        var runner = await TransportSubsetAsync(delay, lag: _ => S(0.2));
+
+        ValueAfter(runner.Runs[0].Tokens, "-ss").Should().Be(seek2);
+        ValueAfter(runner.Runs[0].Tokens, "-itsoffset").Should().Be(offset);
+        ValueAfter(runner.Runs[0].Tokens, "-to").Should().Be("3", "the part still counts from its keyframe");
+        ValueAfter(runner.Runs[1].Tokens, "-ss").Should().Be(seek3);
+        runner.Runs.Should().AllSatisfy(r => SplitArgsBuilder.SatisfiesCopyInvariant(r.Tokens).Should().BeTrue());
+    }
+
+    // serves-spec: SPEC-001#I84 - T-336: a keyframe with no known decoding time keeps the plain seek, and so does one decoded so early
+    // that the aim would be before the file. A keyframe the plain seek already reads first keeps it too, with what is stored before it.
+    [Trait("serves-spec", "SPEC-001")]
+    [Theory]
+    [InlineData(null)]
+    [InlineData(4.0)]
+    [InlineData(0.067)]
+    public async Task Subset_OnATransportStream_WithoutAUsableDecodingTime_KeepsThePlainSeek(double? lag)
+    {
+        var runner = await TransportSubsetAsync(2, k => k < S(4) && lag is { } l ? S(l) : null);
+
+        ValueAfter(runner.Runs[0].Tokens, "-ss").Should().Be("3.023");
+        runner.Runs[0].Tokens.Should().NotContain("-itsoffset");
+    }
+
+    // serves-spec: SPEC-001#I84 - T-336: the lead by the keyframe's two times and its neighbours' decoding times. K is shown at 10 s.
+    [Trait("serves-spec", "SPEC-001")]
+    [Theory]
+    [InlineData(9.933, 8.0, true, 0)] // decoded 67 ms early: the plain seek reads it first
+    [InlineData(10.0, 8.0, false, 0)]
+    [InlineData(9.8, 7.8, true, -200_000)] // decoded too early: aimed by its decoding time
+    [InlineData(9.8, 9.7, true, -69_565)] // and another keyframe decoded just before it: at the decoding time itself
+    [InlineData(9.933, 9.9, true, 63_435)] // a short group inside what ffmpeg takes off the plain seek
+    [InlineData(-9.0, -11.0, true, 0)] // a lag over 10 s is left to the plain seek
+    public void TransportStreamLead_GoesByTheDecodingTimes(double decoded, double before, bool delay, int microseconds)
+    {
+        var keyframe = new KeyframeSeekPoint(S(10), S(decoded));
+        var all = new[] { new KeyframeSeekPoint(S(before + 0.1), S(before)), keyframe };
+
+        SplitArgsBuilder.TransportStreamLead(keyframe, all, delay).Should().Be(TimeSpan.FromMicroseconds(microseconds));
+    }
+
+    private static async Task<RecordingTimingRunner> TransportSubsetAsync(int delay, Func<TimeSpan, TimeSpan?> lag)
+    {
+        using var ws = new Workspace(".ts");
+        var runner = new RecordingTimingRunner();
+        var points = Keyframes.Where(k => lag(k) is not null).Select(k => new KeyframeSeekPoint(k, k - lag(k)!.Value)).ToList();
+        var probe = new SeekPointProbe(Info("mpegts", TimeSpan.Zero, S(10.023), delay), Keyframes, points);
+
+        await new SplitEngine(runner, probe).SplitAsync(
+            new SplitRequest(ws.Input, new[] { S(3), S(6) }, ws.OutDir, SelectedSegmentIndices: new[] { 2, 3 }));
+        return runner;
+    }
+
+    private sealed class SeekPointProbe : IMediaProbe, IHeadKeyframeProbe
+    {
+        private readonly FixedInfoProbe _inner;
+        private readonly IReadOnlyList<KeyframeSeekPoint> _points;
+
+        public SeekPointProbe(MediaInfo info, IReadOnlyList<TimeSpan> keyframes, IReadOnlyList<KeyframeSeekPoint> points)
+        {
+            _inner = new FixedInfoProbe(info, keyframes);
+            _points = points;
+        }
+
+        public Task<ProbeResult> ProbeAsync(string path, CancellationToken ct = default) => _inner.ProbeAsync(path, ct);
+
+        public Task<IReadOnlyList<TimeSpan>> GetKeyframesAsync(string path, CancellationToken ct = default) => _inner.GetKeyframesAsync(path, ct);
+
+        public KeyframeSnap SnapToNearestKeyframe(IReadOnlyList<TimeSpan> keyframes, TimeSpan requested) =>
+            _inner.SnapToNearestKeyframe(keyframes, requested);
+
+        public TimeSpan AverageGop(IReadOnlyList<TimeSpan> keyframes) => _inner.AverageGop(keyframes);
+
+        public Task<TimeSpan?> GetSecondKeyframeAsync(string path, CancellationToken ct = default) => Task.FromResult<TimeSpan?>(null);
+
+        public Task<IReadOnlyList<KeyframeSeekPoint>?> GetKeyframeSeekPointsAsync(string path, CancellationToken ct = default) =>
+            Task.FromResult<IReadOnlyList<KeyframeSeekPoint>?>(_points);
+    }
+
+    // serves-spec: SPEC-001#I74 - the controls: MP4/MOV, an MPEG-TS with no decoding times and an unnamed container keep the plain seek to the keyframe, delay or not.
     [Trait("serves-spec", "SPEC-001")]
     [Theory]
     [InlineData("mov,mp4,m4a,3gp,3g2,mj2", ".mp4")]

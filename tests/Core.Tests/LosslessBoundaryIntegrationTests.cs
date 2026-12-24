@@ -52,6 +52,33 @@ public sealed class LosslessBoundaryFixtures : IDisposable
                 return await SmartCutJointIntegrityTests.MakeFixtureAsync(
                     Dir, "src.ts", 10, 30, "-c:v", "libx264", "-g", "60", "-keyint_min", "60", "-sc_threshold", "0");
 
+            // T-336: open-GOP MPEG-TS, 16 s with a keyframe every 2 s: every keyframe after the first is decoded before the B-frames shown
+            // ahead of it. x265's defaults at 25 fps show a keyframe 0.24 s after it is decoded; x264 at 30 fps with five B-frames
+            // shows its own 0.2 s after, well past the 0.1304 s that ffmpeg takes off a seek.
+            case "tsopenx265":
+                return await SmartCutJointIntegrityTests.MakeFixtureAsync(
+                    Dir, "openx265.ts", 16, 25, "-c:v", "libx265", "-x265-params", "keyint=50:min-keyint=50:scenecut=0:open-gop=1:log-level=error");
+            case "tsopenx264":
+                return await SmartCutJointIntegrityTests.MakeFixtureAsync(
+                    Dir, "openx264.ts", 8, 30, "-c:v", "libx264", "-bf", "5", "-b_strategy", "0",
+                    "-x264-params", "open-gop=1:keyint=30:min-keyint=30:scenecut=0");
+
+            // T-336 review: a TS with two pictures, the second with B-frames and so a longer decoding lag than the first: its keyframe is
+            // stored before the first's.
+            case "tstwovideo":
+                {
+                    var path = Path.Combine(Dir, "twov.ts");
+                    var run = await Runner().RunAsync(FfmpegArgs.ForFfmpeg()
+                        .Raw("-y", "-loglevel", "error")
+                        .Raw("-f", "lavfi", "-i", "testsrc=size=320x240:rate=30:duration=8")
+                        .Raw("-f", "lavfi", "-i", "sine=frequency=440:duration=8")
+                        .Raw("-map", "0:v", "-map", "0:v", "-map", "1:a", "-c:v", "libx264", "-g", "60", "-keyint_min", "60")
+                        .Raw("-sc_threshold", "0", "-bf:v:0", "0", "-bf:v:1", "3", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest")
+                        .Output(path));
+                    run.ExitCode.Should().Be(0, run.StdErrText);
+                    return path;
+                }
+
             // That TS remuxed to MP4 with -c copy: format.start_time 0, but its video starts at 0.023 s (the AAC
             // priming carried over), keyframes at 0.023 + 2k s.
             case "tsremux":
@@ -1544,6 +1571,106 @@ public sealed class LosslessBoundaryIntegrationTests : IClassFixture<LosslessBou
 
         check.StartsRight.Should().BeTrue(check.Describe());
         (check.Frames - check.PlannedFrames).Should().BeInRange(0, 3, "an end overrun of stream copy (T-220) at most: " + check.Describe());
+    }
+
+    // serves-spec: SPEC-001#I84 - T-336: a TS seeks by decoding time, so a seek aimed by the shown time of an open-GOP keyframe
+    // that is decoded early landed on the next keyframe, and the part started a group late.
+    [Trait("serves-spec", "SPEC-001")]
+    [SkippableTheory]
+    [InlineData("tsopenx265", 2)]
+    [InlineData("tsopenx264", 1)]
+    public async Task SubsetLaterParts_OnAnOpenGopTs_StartOnTheirKeyframes(string shape, int gopSeconds)
+    {
+        RequireBinaries();
+        if (shape == "tsopenx265")
+        {
+            Skip.IfNot(await SmartCutJointIntegrityTests.HasEncoderAsync("libx265"), "the bundled ffmpeg has no libx265");
+        }
+
+        var src = await _fx.GetAsync(shape);
+        var probe = Probe();
+        var cuts = Enumerable.Range(1, 7).Select(i => S(gopSeconds * i + 1.4)).ToList();
+        var plan = await PlanAsync(probe, src, cuts);
+        var sourceFrames = await LosslessBoundary.FramesAsync(src, _dir);
+
+        var result = await Engine(probe).SplitAsync(new SplitRequest(
+            src, cuts, Path.Combine(_dir, "open-" + shape), SelectedSegmentIndices: Enumerable.Range(2, 7).ToArray()));
+
+        result.Segments.Should().HaveCount(7);
+        result.Warnings.Should().BeEmpty();
+        var parts = result.Segments.Select((s, i) => (i + 2, plan[i + 1].Start, plan[i + 1].End, s.Path)).ToList();
+        var checks = await CheckPartsAsync(src, sourceFrames, parts);
+        checks.Should().OnlyContain(c => c.StartsRight, string.Join("; ", checks.Select(c => c.Describe())));
+
+        // The sound of each part lasts as long as the part does.
+        foreach (var (segment, check) in result.Segments.Zip(checks))
+        {
+            var sound = await LosslessBoundary.AudioPacketTimesAsync(segment.Path);
+            (sound.Max() - sound.Min()).Should().BeGreaterThan(gopSeconds - 0.15, check.Describe());
+        }
+
+        // An open GOP gives up the pictures shown before the next keyframe and decoded after it, and stream copy may keep
+        // that keyframe and the picture after it (T-220); a part a group off is further out than that.
+        checks.Should().OnlyContain(
+            c => c.Frames >= c.PlannedFrames - 5 && c.Frames <= c.PlannedFrames + 3, string.Join("; ", checks.Select(c => c.Describe())));
+    }
+
+    // serves-spec: SPEC-001#I84 - T-336: a Bulk Cut lossless row on an open-GOP TS keeps its middle from the intro's keyframe.
+    [Trait("serves-spec", "SPEC-001")]
+    [SkippableFact]
+    public async Task BulkLosslessRow_OnAnOpenGopTs_KeptMiddleStartsAtTheSnappedIntro()
+    {
+        RequireBinaries();
+        var src = await _fx.GetAsync("tsopenx264");
+        var probe = Probe();
+        var runner = new FfmpegRunner(Locator());
+        var disposer = new KeepOriginalBackupDisposer();
+        var split = new SplitEngine(runner, probe, new ErrorLogWriter(Path.Combine(_dir, "logs")), new FakeDiskSpaceProbe(long.MaxValue), disposer);
+        var batch = new BulkTrimEngine(
+            split, new KeptMiddleRequestBuilder(probe), new FakeDiskSpaceProbe(long.MaxValue), new SmartCutEngine(runner, probe), disposer);
+
+        var result = await batch.RunAsync(
+            new[] { new BulkTrimItem(src, S(3.4), S(6.4), Path.Combine(_dir, "opengop_trimmed.ts")) },
+            new BulkTrimOptions(Precision: CutPrecision.Lossless));
+
+        result.Items.Single().Outcome.Should().Be(ItemOutcome.Done);
+        var sourceFrames = await LosslessBoundary.FramesAsync(src, _dir);
+        await AssertStartsOnFrameAsync(sourceFrames, result.Items.Single().OutputPath!, 60);
+    }
+
+    // serves-spec: SPEC-001#I84 - T-336 review: aimed exactly at the first picture's decoding time, the second picture, whose keyframe is
+    // stored before it, lost its whole first group.
+    [Trait("serves-spec", "SPEC-001")]
+    [SkippableFact]
+    public async Task SubsetLaterParts_OnATsWithTwoPictures_KeepTheFirstGroupOfBoth()
+    {
+        RequireBinaries();
+        var src = await _fx.GetAsync("tstwovideo");
+
+        var result = await Engine(Probe()).SplitAsync(new SplitRequest(
+            src, new[] { S(3.4), S(5.4) }, Path.Combine(_dir, "twov"), SelectedSegmentIndices: new[] { 2, 3 }));
+
+        foreach (var segment in result.Segments)
+        {
+            (await LosslessBoundary.CountFramesAsync(segment.Path)).Should().BeGreaterThanOrEqualTo(60);
+            (await LosslessBoundary.CountFramesAsync(segment.Path, videoStream: 1)).Should().BeGreaterThanOrEqualTo(60);
+        }
+    }
+
+    // serves-spec: SPEC-001#I84 - T-336 (from T-281): a burst-style TS, whose keyframes are decoded 9 s before they are shown. Part 2 held
+    // two pictures of the next burst and part 3 none.
+    [Trait("serves-spec", "SPEC-001")]
+    [SkippableTheory]
+    [InlineData(2)]
+    [InlineData(3)]
+    public async Task SubsetLaterPart_OnABurstTs_StartsOnItsKeyframe(int part)
+    {
+        RequireBinaries();
+
+        var (check, _) = await SubsetAsync("burst300ts", part, 10.5, 20.5);
+
+        check.StartsRight.Should().BeTrue(check.Describe());
+        check.Frames.Should().BeInRange(check.PlannedFrames, check.PlannedFrames + 3, check.Describe());
     }
 
     // ---- Bulk Cut: a lossless row on a TS ----------------------------------------------------------------------

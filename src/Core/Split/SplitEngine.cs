@@ -524,6 +524,10 @@ public sealed class SplitEngine : ISplitEngine
                 // The part that starts at or before the first keyframe is the file's start: a lead would skip the sound before that keyframe.
                 lead = !fromFileStart && keyframes.Count > 0 && planned.SnappedStart > keyframes[0] ? SplitArgsBuilder.SeekLead(info) : TimeSpan.Zero;
                 lead = await LessDecodingLagAsync(req.InputPath, info, planned.SnappedStart, lead, ct).ConfigureAwait(false);
+                if (!fromFileStart && SplitArgsBuilder.IsTransportStreamContainer(info.Container))
+                {
+                    lead = await TransportStreamLeadAsync(req.InputPath, info, planned.SnappedStart, keyframes, ct).ConfigureAwait(false);
+                }
                 args = SplitArgsBuilder.PerSegment(
                     FfmpegInputPath(req), planned.SnappedStart, end, sourceStartTime, tempFile, anchor, lead, keepHiddenStart);
             }
@@ -608,6 +612,32 @@ public sealed class SplitEngine : ISplitEngine
         }
 
         return lead;
+    }
+
+    /// <summary>
+    /// T-336: the lead of an MPEG-TS part's seek (<see cref="SplitArgsBuilder.TransportStreamLead"/>). Zero, the plain seek, for the part at
+    /// the first keyframe, for a keyframe whose decoding time is not known, and for one decoded so early that the aim would be before the
+    /// file.
+    /// </summary>
+    private async Task<TimeSpan> TransportStreamLeadAsync(
+        string path, MediaInfo info, TimeSpan keyframe, IReadOnlyList<TimeSpan> keyframes, CancellationToken ct)
+    {
+        if (_keyframeTimes is null || keyframes.Count == 0 || keyframe <= keyframes[0])
+        {
+            return TimeSpan.Zero;
+        }
+
+        var points = await _keyframeTimes.GetKeyframeSeekPointsAsync(path, ct).ConfigureAwait(false);
+        foreach (var point in points ?? Array.Empty<KeyframeSeekPoint>())
+        {
+            if ((point.Presentation - keyframe).Duration() <= SeekAim.LandingTolerance)
+            {
+                var lead = SplitArgsBuilder.TransportStreamLead(point, points!, info.VideoStreams.Any(v => v.VideoDelay > 0));
+                return keyframe - info.StartTime + lead > TimeSpan.Zero ? lead : TimeSpan.Zero;
+            }
+        }
+
+        return TimeSpan.Zero;
     }
 
     /// <summary>Where a part's input seek is aimed (T-371): a time, or null for the file's start, which is always right and only slower.</summary>
