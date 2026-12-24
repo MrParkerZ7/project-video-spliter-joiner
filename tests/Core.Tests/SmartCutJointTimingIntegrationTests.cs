@@ -267,6 +267,75 @@ public sealed class SmartCutJointTimingIntegrationTests : IDisposable
         File.Exists(cut.Dest).Should().BeFalse("nothing is written for a cut handed back to the lossless path");
     }
 
+    // ---- T-344: every sound codec whose copy is proven -------------------------------------------------------
+
+    // serves-spec: SPEC-001#I45 / SPEC-001#I68 — no sound is encoded (T-331), so a source is not refused for a codec with no
+    // encoder. Each codec is cut on every shape Exact has: a head joint, a kept middle, a range inside one GOP (the head is the
+    // whole output) and an end trim from a keyframe. The sound is always the source's own packets of the range.
+    [Trait("serves-spec", "SPEC-001")]
+    [SkippableTheory]
+    [InlineData("aac", "mp4")]
+    [InlineData("libmp3lame", "mp4")]
+    [InlineData("libopus", "mp4")]
+    [InlineData("libvorbis", "mp4")]
+    [InlineData("ac3", "mp4")]
+    [InlineData("eac3", "mp4")]
+    [InlineData("flac", "mp4")]
+    [InlineData("pcm_s16le", "mov")]
+    [InlineData("alac", "mp4")]
+    [InlineData("mp2", "mov")]
+    [InlineData("dca", "mp4")]
+    [InlineData("pcm_s16be", "mov")]
+    [InlineData("pcm_s24le", "mov")]
+    [InlineData("pcm_s24le", "mp4")]
+    [InlineData("pcm_s24be", "mov")]
+    [InlineData("pcm_s32le", "mov")]
+    [InlineData("pcm_f32le", "mov")]
+    [InlineData("pcm_u8", "mov")]
+    [InlineData("pcm_mulaw", "mov")]
+    [InlineData("pcm_alaw", "mov")]
+    [InlineData("adpcm_ima_qt", "mov")]
+    public async Task AnExactCut_OfAProvenSoundCodec_PassesOnEveryCutShape(string encoder, string ext)
+    {
+        RequireBinaries();
+        var src = await MakeSoundSourceAsync(_dir, "s." + ext, encoder);
+
+        await AssertJointAsync(await CutAsync(src, 3.3, null, "head." + ext), encoder);
+        await AssertJointAsync(await CutAsync(src, 3.3, 9.3, "middle." + ext), encoder + " kept middle");
+        await AssertNoJointCutAsync(await CutAsync(src, 3.3, 3.9, "gop." + ext), SmartCutStrategy.FullReencode, encoder + " inside one GOP");
+        await AssertNoJointCutAsync(await CutAsync(src, 4, 7.3, "trim." + ext), SmartCutStrategy.PureCopy, encoder + " end trim");
+    }
+
+    /// <summary>
+    /// A cut with no joint (a range inside one GOP, or an end trim): a silent full decode, the source's own sound packets of the
+    /// range, and its frames. An end trim may hold up to the two B-frames past its end (T-220), and the sound packet that starts
+    /// in the <see cref="SmartCutArgsBuilder.EndTrimSeekLead"/> before its keyframe (T-280).
+    /// </summary>
+    private async Task AssertNoJointCutAsync(CutRun cut, SmartCutStrategy strategy, string label)
+    {
+        cut.Result.FellBack.Should().BeFalse($"{label} is exact-cuttable (reason: {cut.Result.FallbackReason})");
+        cut.Plan.Strategy.Should().Be(strategy, "precondition of " + label);
+        using var scope = new AssertionScope(label);
+
+        var (_, lines) = await SmartCutJointIntegrity.DecodeAsync(cut.Dest);
+        lines.Should().BeEmpty("a full decode prints no line");
+        var want = await SourceAudioHashesAsync(cut.Source, 0, cut.EffectiveStart, cut.End);
+        var sound = (await AudioPacketHashesAsync(cut.Dest, 0)).Select(p => p.Hash).ToList();
+        if (strategy == SmartCutStrategy.PureCopy && sound.Count != want.Count)
+        {
+            want = await SourceAudioHashesAsync(
+                cut.Source, 0, cut.EffectiveStart - SmartCutArgsBuilder.EndTrimSeekLead.TotalSeconds, cut.End);
+        }
+
+        sound.Should().Equal(want, "the sound is the source's own packets of the range, each once");
+
+        var probe = Probe();
+        var end = cut.End!.Value;
+        var frames = (await probe.GetVideoFrameTimesAsync(cut.Source, S(cut.EffectiveStart), S(end)))!.Count;
+        var got = (await probe.GetVideoFrameTimesAsync(cut.Dest, TimeSpan.Zero, S(end - cut.EffectiveStart + 3)))!.Count;
+        got.Should().BeInRange(frames, frames + (strategy == SmartCutStrategy.PureCopy ? 2 : 0), "the picture is the source's frames of the range");
+    }
+
     // ---- The repro: B-frame H.264 + AAC, 2 s GOP and 10 s GOP, a start-only cut and a kept middle ------------------
 
     // serves-spec: SPEC-001#I68 / SPEC-001#I48 / SPEC-001#I44 — the joint lands on time, audio runs on, the decode is
@@ -621,12 +690,11 @@ public sealed class SmartCutJointTimingIntegrationTests : IDisposable
     }
 
     // serves-spec: SPEC-001#I45 / SPEC-001#I46 / SPEC-001#I68 - Matroska and WebM fall back, whatever their format start_time.
-    // Measured on the bench's mkv fixture shape (format start 0, video 21 ms late) AFTER the frame snap, so the Start is not the
-    // cause: at Starts on and off the frame grid (10.5, 10.518, 10.531, 3.3, 25.5 s) the Exact result lost and repeated no
-    // frame, but its joint was 21 ms early (-0.63 frames) with 4-5 non-increasing audio packets (one AAC frame of overlap) and
-    // 3-4 lines in a full decode. The head file is Matroska too and starts at -21 ms (the AAC priming packet, which an MP4 head
-    // hides in an edit list), so the concat shifts it 21 ms against the copied part. No small fix held, and an ffmpeg-made .mkv
-    // starts below zero anyway (-21 ms h264+aac), so the whole container is refused with a reason that names the files.
+    // T-190 measured a joint 21 ms early with an AAC overlap; T-344 measured it again with the head's sound copied, and on a file
+    // whose format starts at 0 the joint is on time. It stays refused for what still fails: a format that starts below zero (every
+    // ffmpeg-made file: the H.264 + AAC head falls back, an Opus result is a sound packet off), an H.264 end trim (three sound
+    // packets from before the start, the picture 53-75 ms late), and a seek index later than the keyframes (a VP9 cut reported
+    // done with its head missing, or with 1.7 s of extra sound).
     [Trait("serves-spec", "SPEC-001")]
     [SkippableTheory]
     [InlineData("remuxed-from-mp4")]

@@ -87,6 +87,30 @@ internal static class SmartCutJointTiming
         return path;
     }
 
+    /// <summary>
+    /// The source of the T-344 sound cases: 12 s, 30 fps H.264 with B-frames and a 2 s GOP, and one stereo 48 kHz sine track in
+    /// <paramref name="audio"/>. <c>-strict -2</c> and the bitrate are what ffmpeg's experimental DTS encoder needs.
+    /// </summary>
+    public static async Task<string> MakeSoundSourceAsync(string dir, string name, string audio)
+    {
+        var path = Path.Combine(dir, name);
+        var args = FfmpegArgs.ForFfmpeg()
+            .Raw("-y", "-loglevel", "error")
+            .Raw("-f", "lavfi", "-i", "testsrc2=size=320x240:rate=30:duration=12")
+            .Raw("-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=12")
+            .Raw("-strict", "-2", "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p", "-bf", "2")
+            .Raw("-g", "60", "-keyint_min", "60", "-sc_threshold", "0")
+            .Raw("-c:a", audio, "-ac", "2", "-t", "12");
+        if (audio == "dca")
+        {
+            args.Raw("-b:a", "1536k");
+        }
+
+        var run = await Runner().RunAsync(args.Output(path));
+        run.ExitCode.Should().Be(0, "the fixture must be produced before anything is asserted: " + run.StdErrText);
+        return path;
+    }
+
     /// <summary>One sound track of <see cref="MakeTracksSourceAsync"/>: the encoder, channel count, sample rate, length and late start.</summary>
     internal readonly record struct Track(string Encoder, int Channels, int SampleRate, double Seconds = 12, double Delay = 0);
 

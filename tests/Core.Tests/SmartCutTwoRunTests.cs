@@ -200,7 +200,7 @@ public sealed class SmartCutTwoRunTests : IDisposable
     [Trait("serves-spec", "SPEC-001")]
     [Theory]
     [InlineData("hevc", "aac")]
-    [InlineData("h264", "pcm_s24le")]
+    [InlineData("h264", "truehd")]
     [InlineData("prores_raw_hq", "aac")]
     public void TheTimeBaseGate_IsCheckedBeforeTheCodecs(string videoCodec, string audioCodec)
     {
@@ -514,7 +514,7 @@ public sealed class SmartCutTwoRunTests : IDisposable
     [Theory]
     [InlineData(1.4, "h264", "aac")]
     [InlineData(0.0, "hevc", "aac")]
-    [InlineData(0.0, "h264", "pcm_s24le")]
+    [InlineData(0.0, "h264", "truehd")]
     public async Task SmartCutEngine_AnEndTrimOnASourceExactDoesNotCut_FallsBackWithTheReason_AndSaysTheEndSnaps(
         double formatStart, string video, string audio)
     {

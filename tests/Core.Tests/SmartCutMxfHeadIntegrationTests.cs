@@ -49,16 +49,16 @@ public sealed class SmartCutMxfHeadIntegrationTests : IDisposable
     private static TimeSpan S(double seconds) => TimeSpan.FromSeconds(seconds);
 
     /// <summary>12 s of H.264 at 25 fps with a keyframe every 2 s and one PCM sound track, in MXF.</summary>
-    private async Task<string> MakeMxfAsync(int bFrames)
+    private async Task<string> MakeMxfAsync(int bFrames, string sound = "pcm_s16le")
     {
-        var path = Path.Combine(_dir, $"source-bf{bFrames}.mxf");
+        var path = Path.Combine(_dir, $"source-bf{bFrames}-{sound}.mxf");
         var run = await new FfmpegRunner(Locator()).RunAsync(FfmpegArgs.ForFfmpeg()
             .Raw("-y", "-loglevel", "error")
             .Raw("-f", "lavfi", "-i", "testsrc=duration=12:size=320x240:rate=25")
             .Raw("-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=12")
             .Raw("-c:v", "libx264", "-bf", bFrames.ToString(System.Globalization.CultureInfo.InvariantCulture))
             .Raw("-g", "50", "-keyint_min", "50", "-sc_threshold", "0", "-pix_fmt", "yuv420p")
-            .Raw("-c:a", "pcm_s16le")
+            .Raw("-c:a", sound)
             .Output(path));
         run.ExitCode.Should().Be(0, run.StdErrText);
         return path;
@@ -78,13 +78,14 @@ public sealed class SmartCutMxfHeadIntegrationTests : IDisposable
     // copied part) and inside the last GOP (the whole range re-encoded), decodes with no line at all.
     [Trait("serves-spec", "SPEC-001")]
     [SkippableTheory]
-    [InlineData(3.0, 9.0, SmartCutStrategy.HeadReencode, 150)]
-    [InlineData(11.0, 11.8, SmartCutStrategy.FullReencode, 20)]
+    [InlineData(3.0, 9.0, SmartCutStrategy.HeadReencode, 150, "pcm_s16le")]
+    [InlineData(11.0, 11.8, SmartCutStrategy.FullReencode, 20, "pcm_s16le")]
+    [InlineData(3.0, 9.0, SmartCutStrategy.HeadReencode, 150, "pcm_s24le")] // T-344: the gate admits 24-bit PCM
     public async Task AnExactCut_OfAnMxfFileWithoutBFrames_DecodesWithNoLine(
-        double start, double end, SmartCutStrategy strategy, int frames)
+        double start, double end, SmartCutStrategy strategy, int frames, string sound)
     {
         RequireBinaries();
-        var source = await MakeMxfAsync(bFrames: 0);
+        var source = await MakeMxfAsync(bFrames: 0, sound);
         (await SmartCutJointIntegrity.DecodeAsync(source)).Lines.Should().BeEmpty("precondition: the source is clean");
 
         var (result, _) = await CutAsync(source, start, end);

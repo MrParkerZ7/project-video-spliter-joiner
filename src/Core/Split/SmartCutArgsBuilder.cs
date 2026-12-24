@@ -36,20 +36,26 @@ public static class SmartCutArgsBuilder
             ["av1"] = "libsvtav1",
         };
 
-    // The first sound track's codec still decides whether Exact runs, although no sound is re-encoded since T-331: which
-    // codecs a copy is proven for is T-344's question, and until then the gate answers as it did.
-    private static readonly IReadOnlyDictionary<string, string> AudioEncoders =
-        new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
-        {
-            ["aac"] = "aac",
-            ["mp3"] = "libmp3lame",
-            ["opus"] = "libopus",
-            ["vorbis"] = "libvorbis",
-            ["ac3"] = "ac3",
-            ["eac3"] = "eac3",
-            ["flac"] = "flac",
-            ["pcm_s16le"] = "pcm_s16le",
-        };
+    /// <summary>
+    /// The sound codecs (ffprobe <c>codec_name</c>) whose COPY Exact has proven (T-344, SPEC-001 I45). No sound is encoded
+    /// (T-331): the head copies every track so the concat matches stream to stream, and the result's sound is the source's own
+    /// packets of the kept range. A codec is here only when that passed on every cut shape (a head joint, a kept middle, a
+    /// range inside one GOP and an end trim from a keyframe): a silent full decode and the source's own packets of the range,
+    /// an end trim also carrying one that starts in the <see cref="EndTrimSeekLead"/> before it, as with any codec
+    /// (<c>SmartCutJointTimingIntegrationTests</c>, on MP4 and MOV). Measured and left out: <c>adpcm_ms</c> (the head failed
+    /// to write) and <c>truehd</c> (MP4 cannot hold it). A codec that was not measured is refused by name too
+    /// (<see cref="UnprovenSoundReason"/>).
+    /// </summary>
+    private static readonly IReadOnlySet<string> CopiedSoundCodecs = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+    {
+        "aac", "mp3", "mp2", "opus", "vorbis", "ac3", "eac3", "dts", "flac", "alac",
+        "pcm_s16le", "pcm_s16be", "pcm_s24le", "pcm_s24be", "pcm_s32le", "pcm_f32le", "pcm_u8", "pcm_mulaw", "pcm_alaw",
+        "adpcm_ima_qt",
+    };
+
+    /// <summary>Why Exact refuses a source with a sound track of a codec not in <see cref="CopiedSoundCodecs"/>, in the words the row shows.</summary>
+    private static string UnprovenSoundReason(string codec) =>
+        $"frame-exact cutting is not supported yet for videos with {(codec == "unknown" ? "this kind of" : codec)} sound";
 
     /// <summary>
     /// Video codecs whose head/tail joint is known to break, each with the reason a user reads on the row (T-189, T-202).
@@ -166,17 +172,15 @@ public static class SmartCutArgsBuilder
         "frame-exact cutting is not supported yet for .ts, .m2ts and .mts files or other files whose timestamps do not start at zero";
 
     /// <summary>
-    /// Why Exact refuses a Matroska or WebM source (T-190, second pass). Measured with the engine's own commands, AFTER the
-    /// frame snap, on the bench <c>mkv</c> fixture's shape (format start 0, video 21 ms late) at Starts on and off its frame
-    /// grid (10.5, 10.518, 10.531, 3.3, 25.5 s): no frame lost or repeated, but at every one of them the joint was 21 ms early
-    /// (-0.63 frames), 4-5 audio packets did not increase (one AAC frame of overlap) and a full decode printed 3-4 lines. The
-    /// head file is Matroska too and starts at -21 ms (the AAC encoder's priming packet, which an MP4 head hides in an edit
-    /// list and starts at 0), so the concat shifts the head 21 ms against the copied part; the Start is not the cause. No
-    /// small fix held (the head with <c>-avoid_negative_ts make_zero</c>, an <c>inpoint 0</c> on the head entry, an
-    /// <c>asetpts</c> or <c>aresample</c> filter, an MP4 head: the joint, the audio or the decode stayed wrong or got worse),
-    /// and almost every ffmpeg-made Matroska/WebM file starts below zero anyway (h264+aac .mkv -0.021 s, h264+opus .mkv and
-    /// vp9+opus .webm -0.007 s), so the file types are named here instead of leaving the user a reason about timestamps. No
-    /// parentheses (the row warning wraps the reason in its own).
+    /// Why Exact refuses a Matroska or WebM source (T-190, second pass; measured again by T-344, after the sound stopped being
+    /// re-encoded). T-190's cause is gone: it was the head's own AAC priming (-21 ms), and with the sound copied a Matroska or
+    /// WebM file whose format starts at 0 joins on time. Three things still fail, each measured with the engine's own commands:
+    /// (1) an ffmpeg-made file starts below zero (h264+aac .mkv -0.021 s, vp9+opus .webm -0.007 s) and the offsets of its
+    /// seeks are then wrong: the H.264 + AAC head falls back, and an Opus result's sound is off by a packet; (2) an end trim of
+    /// an H.264 .mkv held three sound packets from before the start and its picture started 53-75 ms late (a VP9 one was
+    /// exact); (3) on a file whose seek index is later than its keyframes a VP9 cut was reported done with its head missing,
+    /// or with 1.7 s of extra sound. So the file types are still named here instead of leaving the user a reason about
+    /// timestamps. No parentheses (the row warning wraps the reason in its own).
     /// </summary>
     internal const string MatroskaUnsupportedReason = "frame-exact cutting is not supported yet for .mkv and .webm files";
 
@@ -269,7 +273,7 @@ public static class SmartCutArgsBuilder
     internal static readonly TimeSpan StartTimeTolerance = TimeSpan.FromMilliseconds(1);
 
     /// <summary>
-    /// Resolve the encoders needed to reproduce <paramref name="info"/>'s streams, or explain why this
+    /// Resolve the encoder of <paramref name="info"/>'s picture and the codec of the sound the cut keeps, or explain why this
     /// source cannot be smart-cut. A null result means the caller MUST fall back to the lossless cut —
     /// never guess an encoder, because a mismatch surfaces as a corrupt or failed concat.
     ///
@@ -290,14 +294,14 @@ public static class SmartCutArgsBuilder
     public static bool TryResolveEncoders(
         MediaInfo info,
         out string? videoEncoder,
-        out string? audioEncoder,
+        out string? audioCodec,
         out string? reason,
         string? sourcePath = null,
         string? outputPath = null)
     {
         ArgumentNullException.ThrowIfNull(info);
         videoEncoder = null;
-        audioEncoder = null;
+        audioCodec = null;
         reason = null;
 
         // ffprobe names both .mkv and .webm "matroska,webm". Such a file is refused at the end (MatroskaUnsupportedReason), after
@@ -346,14 +350,15 @@ public static class SmartCutArgsBuilder
 
         if (info.HasAudio)
         {
-            var codec = info.AudioStreams[0].CodecName;
-            if (!AudioEncoders.TryGetValue(codec, out var enc))
+            // T-344: every sound track is copied, so every one is asked, not only the first.
+            if (info.AudioStreams.FirstOrDefault(a => !CopiedSoundCodecs.Contains(a.CodecName)) is { } unproven)
             {
-                reason = $"no known encoder for audio codec '{codec}'";
+                videoEncoder = null;
+                reason = UnprovenSoundReason(unproven.CodecName);
                 return false;
             }
 
-            audioEncoder = enc;
+            audioCodec = info.AudioStreams[0].CodecName;
         }
 
         if (!info.HasVideo && !info.HasAudio)
@@ -373,7 +378,7 @@ public static class SmartCutArgsBuilder
         if (containerReason is not null)
         {
             videoEncoder = null;
-            audioEncoder = null;
+            audioCodec = null;
             reason = containerReason;
             return false;
         }
@@ -384,7 +389,7 @@ public static class SmartCutArgsBuilder
         if (info.ExtraStreams > 0)
         {
             videoEncoder = null;
-            audioEncoder = null;
+            audioCodec = null;
             reason = ExtraStreamsReason;
             return false;
         }

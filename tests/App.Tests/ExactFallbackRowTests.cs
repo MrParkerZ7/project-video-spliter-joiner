@@ -423,11 +423,11 @@ public sealed class ExactFallbackRowTests : IDisposable
 
     // ---- The generic branch -------------------------------------------------------------------------------
 
-    // serves-spec: SPEC-011#I164 — a row the generic "no known encoder" branch refuses behaves the same way.
+    // serves-spec: SPEC-011#I164 — a row refused for a codec no special reason names behaves the same way.
     [Trait("serves-spec", "SPEC-011")]
     [Theory]
     [InlineData("prores", "aac", "no known encoder for video codec 'prores'")]
-    [InlineData("h264", "pcm_s24le", "no known encoder for audio codec 'pcm_s24le'")]
+    [InlineData("h264", "truehd", "frame-exact cutting is not supported yet for videos with truehd sound")]
     public async Task ARowTheGenericBranchRefuses_ShowsTheSnappedCut_AndTheReason(string video, string audio, string reason)
     {
         var (vm, probe, thumbs, _) = Build();

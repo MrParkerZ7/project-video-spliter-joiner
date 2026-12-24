@@ -111,12 +111,12 @@ public sealed class HevcExactFallbackTests : IDisposable
         why.Should().NotContainAny(new[] { "(", ")" }, "the row warning wraps the reason in parentheses already");
     }
 
-    // serves-spec: SPEC-001#I46 — the video gate wins over an unmappable audio codec, so the row names HEVC.
+    // serves-spec: SPEC-001#I46 — the video gate wins over a refused sound codec, so the row names HEVC.
     [Trait("serves-spec", "SPEC-001")]
     [Fact]
     public void TryResolveEncoders_NamesHevc_EvenWhenTheAudioIsUnmappableToo()
     {
-        SmartCutArgsBuilder.TryResolveEncoders(Info("hevc", "pcm_s24le"), out _, out _, out var why).Should().BeFalse();
+        SmartCutArgsBuilder.TryResolveEncoders(Info("hevc", "truehd"), out _, out _, out var why).Should().BeFalse();
         why.Should().Be(HevcReason);
     }
 

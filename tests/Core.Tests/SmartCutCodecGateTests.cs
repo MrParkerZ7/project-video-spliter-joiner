@@ -140,6 +140,68 @@ public sealed class SmartCutCodecGateTests : IDisposable
         why.Should().BeNull();
     }
 
+    // ---- Sound (T-344) --------------------------------------------------------------------------------------
+
+    private static MediaInfo WithSound(params string[] codecs) => new(
+        TimeSpan.FromSeconds(30),
+        "mov,mp4,m4a,3gp,3g2,mj2",
+        new[] { new StreamInfo(0, "h264", "video", 1920, 1080, "yuv420p", null, null, "1/30") },
+        codecs.Select((c, i) => new StreamInfo(i + 1, c, "audio", null, null, null, 48000, 2, "1/48000")).ToArray());
+
+    private static string SoundReason(string codec) => $"frame-exact cutting is not supported yet for videos with {codec} sound";
+
+    // serves-spec: SPEC-001#I45 — no sound is encoded (T-331), so a codec counts by whether its copy is proven on every cut
+    // shape, not by whether an encoder exists for it.
+    [Trait("serves-spec", "SPEC-001")]
+    [Theory]
+    [InlineData("aac")]
+    [InlineData("mp3")]
+    [InlineData("MP2")]
+    [InlineData("opus")]
+    [InlineData("vorbis")]
+    [InlineData("ac3")]
+    [InlineData("eac3")]
+    [InlineData("dts")]
+    [InlineData("flac")]
+    [InlineData("alac")]
+    [InlineData("pcm_s16le")]
+    [InlineData("pcm_s16be")]
+    [InlineData("pcm_s24le")]
+    [InlineData("pcm_s24be")]
+    [InlineData("pcm_s32le")]
+    [InlineData("pcm_f32le")]
+    [InlineData("pcm_u8")]
+    [InlineData("pcm_mulaw")]
+    [InlineData("pcm_alaw")]
+    [InlineData("adpcm_ima_qt")]
+    public void TryResolveEncoders_AdmitsASoundCodecWhoseCopyIsProven(string codec)
+    {
+        SmartCutArgsBuilder.TryResolveEncoders(WithSound(codec), out _, out var sound, out var why).Should().BeTrue(why);
+        sound.Should().Be(codec, "the sound keeps its own codec: it is copied, never encoded");
+    }
+
+    // serves-spec: SPEC-001#I46 — a sound codec whose copy is not proven is refused by name: the head of MS ADPCM failed to
+    // write and MP4 cannot hold TrueHD.
+    [Trait("serves-spec", "SPEC-001")]
+    [Theory]
+    [InlineData("adpcm_ms")]
+    [InlineData("truehd")]
+    [InlineData("wmav2")]
+    public void TryResolveEncoders_RefusesAnUnprovenSoundCodec_NamingIt(string codec) =>
+        ShouldRefuse(WithSound(codec), SoundReason(codec));
+
+    // serves-spec: SPEC-001#I46 — a stream ffprobe names no codec for reads "unknown" (MediaProbe): not shown as a name.
+    [Trait("serves-spec", "SPEC-001")]
+    [Fact]
+    public void TryResolveEncoders_RefusesASoundTrackOfNoKnownCodec_WithoutCallingItUnknown() =>
+        ShouldRefuse(WithSound("unknown"), SoundReason("this kind of"));
+
+    // serves-spec: SPEC-001#I46 — every sound track is copied, so every one is asked, not only the first.
+    [Trait("serves-spec", "SPEC-001")]
+    [Fact]
+    public void TryResolveEncoders_AsksEverySoundTrack() =>
+        ShouldRefuse(WithSound("aac", "truehd"), SoundReason("truehd"));
+
     // ---- The engine on real files: falls back before any ffmpeg run ------------------------------------------
 
     private static FfmpegBinaryLocator Locator() => new(
@@ -155,6 +217,8 @@ public sealed class SmartCutCodecGateTests : IDisposable
     [InlineData("vp9.avi", "-c:v libvpx-vp9 -b:v 1M -cpu-used 4", "yuv420p", "libmp3lame", AviReason)]
     [InlineData("h264-bframes.avi", "-c:v libx264 -preset veryfast -bf 2", "yuv420p", "libmp3lame", AviReason)]
     [InlineData("av1-444.mp4", "-c:v libaom-av1 -usage realtime -cpu-used 8 -crf 30 -b:v 0", "yuv444p", "aac", Av1ColorReason)]
+    [InlineData("adpcm.mov", "-c:v libx264 -preset veryfast", "yuv420p", "adpcm_ms",
+        "frame-exact cutting is not supported yet for videos with adpcm_ms sound")]
     public async Task SmartCutEngine_OnASourceWhoseJointBreaks_FallsBackWithTheReason_AndRunsNoFfmpeg(
         string name, string video, string pixFmt, string audio, string reason)
     {

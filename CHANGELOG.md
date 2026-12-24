@@ -14,6 +14,10 @@ goal; `0.1.0` is the first end-to-end, shippable cut.
   are not kept, and a backup file does not carry the history.
 
 ### Changed
+- **An Exact cut now works on more kinds of sound.** A video whose sound is 24-bit or 32-bit PCM (common from cameras),
+  big-endian, 8-bit or G.711 PCM, ALAC, DTS, MP2 or IMA ADPCM was turned down with a message about a missing encoder,
+  although no sound is encoded; it is now cut exactly. A sound format that cannot be copied safely is named on the row, and
+  every sound track is checked, not only the first.
 - **An Exact cut of a VP9 video is several times faster.** A cut that took 15 seconds on a 1080p video now takes about 5,
   and a 4K one about 9 seconds instead of nearly a minute, at the same picture quality or better.
 - **A large MKV or TS file opens its keyframes much faster the second time, even after a restart.** The app keeps the list it
