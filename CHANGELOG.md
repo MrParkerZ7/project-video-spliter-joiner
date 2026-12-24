@@ -37,6 +37,8 @@ goal; `0.1.0` is the first end-to-end, shippable cut.
   restore.
 
 ### Fixed
+- **Screen readers can read the Split, Join and Bulk Cut screens.** A screen reader, and any tool that drives the app through
+  Windows' UI Automation, saw the window's frame and the tab names and nothing inside a tab.
 - **The preview picture of a DVD or MPEG video is the one under the pointer.** Hovering the timeline of a `.mpg` or `.vob`
   video showed a frame from further on, up to the next key frame. A picture taken from a raw MPEG video file (`.m2v`,
   `.m1v`) is now the frame at that time too.

@@ -252,15 +252,15 @@
             <Grid Grid.Row="1">
                 <TabControl x:Name="ScreenTabs" Margin="8,4,8,8"
                             SelectedIndex="{Binding SelectedTabIndex, Mode=TwoWay}">
-                    <TabItem Header="Split">
+                    <views:ScreenTabItem Header="Split" Style="{StaticResource {x:Type TabItem}}">
                         <views:SplitView x:Name="SplitScreen" DataContext="{Binding Split}" />
-                    </TabItem>
-                    <TabItem Header="Join">
+                    </views:ScreenTabItem>
+                    <views:ScreenTabItem Header="Join" Style="{StaticResource {x:Type TabItem}}">
                         <views:JoinView x:Name="JoinScreen" DataContext="{Binding Join}" />
-                    </TabItem>
-                    <TabItem Header="Bulk Cut">
+                    </views:ScreenTabItem>
+                    <views:ScreenTabItem Header="Bulk Cut" Style="{StaticResource {x:Type TabItem}}">
                         <views:BulkCutView x:Name="BulkScreen" DataContext="{Binding BulkCut}" />
-                    </TabItem>
+                    </views:ScreenTabItem>
                 </TabControl>
 
                 <!-- Right-aligned Load / Clear on the tab-header line. Top+Right aligned, its margin
