@@ -137,6 +137,13 @@ internal sealed class FfprobeNalFraming
 
 internal sealed class FfprobePacket
 {
+    // Which stream the packet is of, and its kind; only the clip head read asks for them (T-347).
+    [JsonPropertyName("codec_type")]
+    public string? CodecType { get; set; }
+
+    [JsonPropertyName("stream_index")]
+    public int? StreamIndex { get; set; }
+
     [JsonPropertyName("pts_time")]
     public string? PtsTime { get; set; }
 

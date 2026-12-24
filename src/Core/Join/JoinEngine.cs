@@ -2,6 +2,7 @@ using VideoSplitJoiner.Core.Errors;
 using VideoSplitJoiner.Core.Ffmpeg;
 using VideoSplitJoiner.Core.Io;
 using VideoSplitJoiner.Core.Media;
+using VideoSplitJoiner.Core.Split;
 
 namespace VideoSplitJoiner.Core.Join;
 
@@ -43,6 +44,7 @@ public sealed class JoinEngine : IJoinEngine
 {
     private readonly IFfmpegRunner _runner;
     private readonly IMediaProbe _probe;
+    private readonly IClipHeadProbe? _heads;
     private readonly ErrorLogWriter _logWriter;
 
     /// <summary>How the temp sweep and a refused last step wait between tries (T-295, T-304); a test replaces it.</summary>
@@ -65,6 +67,7 @@ public sealed class JoinEngine : IJoinEngine
     {
         _runner = runner ?? throw new ArgumentNullException(nameof(runner));
         _probe = probe ?? throw new ArgumentNullException(nameof(probe));
+        _heads = probe as IClipHeadProbe; // MediaProbe is one; a probe that is not leaves the list without inpoints
         _logWriter = logWriter ?? throw new ArgumentNullException(nameof(logWriter));
     }
 
@@ -193,7 +196,8 @@ public sealed class JoinEngine : IJoinEngine
 
         try
         {
-            var listBody = JoinArgsBuilder.RenderConcatList(req.InputPaths);
+            var (inpoints, hiding, unjoined) = await HiddenStartsAsync(req.InputPaths, ct).ConfigureAwait(false);
+            var listBody = JoinArgsBuilder.RenderConcatList(req.InputPaths, inpoints);
             await File.WriteAllTextAsync(listFile, listBody, ct).ConfigureAwait(false);
 
             var args = JoinArgsBuilder.ConcatCopy(listFile, tempOut);
@@ -266,7 +270,8 @@ public sealed class JoinEngine : IJoinEngine
 
             progress?.Report(1.0);
             status?.Report(new OperationStatus("Done", null, 1.0));
-            return JoinResult.Ok(name, warning);
+            var notes = new[] { HiddenStartNote(hiding), UnjoinedNote(unjoined), warning }.Where(n => n is not null).ToList();
+            return JoinResult.Ok(name, notes.Count == 0 ? null : string.Join(" ", notes));
         }
         finally
         {
@@ -280,6 +285,109 @@ public sealed class JoinEngine : IJoinEngine
 
             await TempSweep.DeleteAsync(listFile, SweepDelay).ConfigureAwait(false);
         }
+    }
+
+    /// <summary>
+    /// T-347: the time the concat list starts each clip at that has pictures before its own start (an MP4 or QuickTime file
+    /// trimmed without re-encoding, an open-GOP part), and the trimmed ones, whose hidden pictures the joined file shows. The concat demuxer places a clip by its start time, so
+    /// after another clip those packets fell before the joint and were squeezed into it. Such a clip after the first starts at
+    /// its earliest packet of picture or sound, and every such packet lands after the clip before. The first clip needs no inpoint: nothing
+    /// is before it. A clip whose head cannot be read is left as it is, and is not named.
+    /// </summary>
+    /// <returns>
+    /// One inpoint per input, null for a clip as it is; the numbers (from 1) of the clips that show what they hide; and of those
+    /// that had to be left as they are although something lies before their start.
+    /// </returns>
+    private async Task<(TimeSpan?[] Inpoints, List<int> Hiding, List<int> Unjoined)> HiddenStartsAsync(
+        IReadOnlyList<string> inputPaths, CancellationToken ct)
+    {
+        var inpoints = new TimeSpan?[inputPaths.Count];
+        var hiding = new List<int>();
+        var unjoined = new List<int>();
+        if (_heads is null)
+        {
+            return (inpoints, hiding, unjoined);
+        }
+
+        for (var i = 0; i < inputPaths.Count; i++)
+        {
+            if (await _probe.ProbeAsync(inputPaths[i], ct).ConfigureAwait(false) is not ProbeResult.ProbeSucceeded { Info: var info }
+                || !SplitArgsBuilder.IsMovContainer(info.Container))
+            {
+                continue;
+            }
+
+            // The main picture: the largest that is not a cover picture. A cover or a small thumbnail track can be listed first.
+            var picture = info.VideoStreams
+                .Where(v => !v.IsCoverPicture)
+                .MaxBy(v => (long)(v.Width ?? 0) * (v.Height ?? 0));
+            // Uncompressed sound has no way to hold a silent stretch in an MP4 or MOV: the muxer writes its samples end to end,
+            // so a stretch without them moves everything after it earlier.
+            var uncompressed = info.AudioStreams
+                .Where(a => a.CodecName.StartsWith("pcm_", StringComparison.OrdinalIgnoreCase))
+                .Select(a => a.Index)
+                .ToList();
+            if (picture is null
+                || await _heads.GetClipHeadAsync(inputPaths[i], picture.Index, uncompressed, ct).ConfigureAwait(false)
+                    is not { } head)
+            {
+                continue;
+            }
+
+            if (i > 0 && SplitArgsBuilder.HidesPicturesBeforeItsStart(info, head.FirstPicture, picture))
+            {
+                if (head.LeavesAGap)
+                {
+                    unjoined.Add(i + 1);
+                }
+                else
+                {
+                    inpoints[i] = head.EarliestPacket;
+                }
+            }
+
+            // Named only when the keyframe the clip opens on is itself hidden, a trim. An open-GOP part has pictures before its
+            // keyframe and nothing its owner cut away.
+            if (SplitArgsBuilder.HidesPicturesBeforeItsStart(info, head.OpeningPicture, picture))
+            {
+                hiding.Add(i + 1);
+            }
+        }
+
+        return (inpoints, hiding, unjoined);
+    }
+
+    /// <summary>
+    /// What a join says of the clips it could not start before their hidden pictures (T-347): the joint keeps the fault the
+    /// inpoint takes away elsewhere. Null when there is none.
+    /// </summary>
+    private static string? UnjoinedNote(IReadOnlyList<int> clips)
+    {
+        if (clips.Count == 0)
+        {
+            return null;
+        }
+
+        var named = clips.Count == 1
+            ? $"Clip {clips[0]} could not be joined cleanly: its uncompressed sound starts later than the pictures it hides,"
+            : $"Clips {string.Join(", ", clips.Take(clips.Count - 1))} and {clips[^1]} could not be joined cleanly: their uncompressed sound starts later than the pictures they hide,";
+        return named + " so the picture may stutter at the joint and the sound may run late.";
+    }
+
+    /// <summary>
+    /// What a join says of the clips whose hidden pictures the joined file shows (T-347). Null when there is none.
+    /// </summary>
+    private static string? HiddenStartNote(IReadOnlyList<int> clips)
+    {
+        if (clips.Count == 0)
+        {
+            return null;
+        }
+
+        var named = clips.Count == 1
+            ? $"Clip {clips[0]} shows footage its own file hides before its start."
+            : $"Clips {string.Join(", ", clips.Take(clips.Count - 1))} and {clips[^1]} show footage their own files hide before their start.";
+        return named + " Joining without re-encoding does not hide it.";
     }
 
     /// <summary>

@@ -1,4 +1,5 @@
 using VideoSplitJoiner.Core.Ffmpeg;
+using VideoSplitJoiner.Core.Split;
 
 namespace VideoSplitJoiner.Core.Join;
 
@@ -50,16 +51,22 @@ public static class JoinArgsBuilder
     /// <c>file '&lt;absolute-path&gt;'</c> line per input, in order. Paths are made absolute; a
     /// single-quote inside a path is escaped the concat-demuxer way — close the quote, emit an
     /// escaped quote, reopen — e.g. <c>a'b</c> → <c>'a'\''b'</c>. Lines are joined with <c>\n</c>.
+    /// <paramref name="inpoints"/> (T-347), one per input when given, adds an <c>inpoint</c> line under each input that has one:
+    /// the time of a source that the concat demuxer starts that clip at.
     /// </summary>
-    public static string RenderConcatList(IReadOnlyList<string> inputPaths)
+    public static string RenderConcatList(IReadOnlyList<string> inputPaths, IReadOnlyList<TimeSpan?>? inpoints = null)
     {
         ArgumentNullException.ThrowIfNull(inputPaths);
 
         var lines = new List<string>(inputPaths.Count);
-        foreach (var p in inputPaths)
+        for (var i = 0; i < inputPaths.Count; i++)
         {
-            var abs = Path.GetFullPath(p);
+            var abs = Path.GetFullPath(inputPaths[i]);
             lines.Add($"file {QuoteConcatPath(abs)}");
+            if (inpoints?[i] is { } inpoint)
+            {
+                lines.Add($"inpoint {SplitPlanner.ToFfmpegSeconds(inpoint)}");
+            }
         }
 
         return string.Join("\n", lines) + "\n";

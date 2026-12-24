@@ -68,7 +68,7 @@ public interface IMediaProbe
 public sealed record KeyframeScanCall(Task<IReadOnlyList<TimeSpan>> Keyframes, Task Ended);
 
 /// <inheritdoc cref="IMediaProbe" />
-public sealed class MediaProbe : IMediaProbe, IVideoFrameProbe, ISeekLandingProbe, IHeadKeyframeProbe
+public sealed class MediaProbe : IMediaProbe, IVideoFrameProbe, ISeekLandingProbe, IHeadKeyframeProbe, IClipHeadProbe
 {
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
@@ -1045,6 +1045,99 @@ public sealed class MediaProbe : IMediaProbe, IVideoFrameProbe, ISeekLandingProb
         }
 
         return TimeSpan.MaxValue;
+    }
+
+    /// <summary>
+    /// How many packets a clip's head read takes (T-347), all streams together as the file interleaves them: far past the first
+    /// keyframe of the picture and the sound that begins beside it.
+    /// </summary>
+    private const int ClipHeadPackets = 200;
+
+    /// <summary>
+    /// How far before the picture's first packet a sound packet may be and still be where the clip begins (T-347). A trim's sound
+    /// leads its picture by a fraction of a second (0.07 s on ffmpeg's own trims).
+    /// </summary>
+    private static readonly TimeSpan ClipHeadSoundLead = TimeSpan.FromSeconds(1);
+
+    /// <summary>How much later than a clip's earliest packet a sound track may begin and still be playing from it (T-347).</summary>
+    private static readonly TimeSpan ClipHeadSoundGap = TimeSpan.FromMilliseconds(100);
+
+    /// <inheritdoc />
+    public async Task<ClipHead?> GetClipHeadAsync(
+        string path, int videoStreamIndex, IReadOnlyCollection<int> soundTracks, CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(soundTracks);
+
+        if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
+        {
+            return null;
+        }
+
+        var args = FfmpegArgs.ForFfprobe()
+            .Raw(
+                "-v", "error",
+                "-read_intervals", string.Create(CultureInfo.InvariantCulture, $"%+#{ClipHeadPackets}"),
+                "-show_entries", "packet=codec_type,stream_index,pts_time,dts_time",
+                "-print_format", "json")
+            .WithPresentationTimes(path)
+            .Input(path);
+
+        FfprobePacketsRoot? root;
+        try
+        {
+            root = JsonDeserialize<FfprobePacketsRoot>(await _ffprobe.RunJsonAsync(args, ct).ConfigureAwait(false));
+        }
+        catch (Exception ex) when (ex is FfprobeException or JsonException)
+        {
+            return null;
+        }
+
+        TimeSpan? picture = null;
+        TimeSpan? opening = null;
+        var sound = new List<(int? Track, TimeSpan Time)>();
+        foreach (var packet in root?.Packets ?? new List<FfprobePacket>())
+        {
+            // The picture and the sound only: a hidden packet of a chapter, subtitle, data or second picture track (chapter
+            // thumbnails) can sit minutes before them, and a Join that started the clip there held the picture still for all of it.
+            var isPicture = packet.StreamIndex == videoStreamIndex;
+            if ((!isPicture && packet.CodecType != "audio")
+                || (!TryParseSeconds(packet.PtsTime, out var time) && !TryParseSeconds(packet.DtsTime, out time)))
+            {
+                continue;
+            }
+
+            if (!isPicture)
+            {
+                sound.Add((packet.StreamIndex, time));
+                continue;
+            }
+
+            opening ??= time;
+            if (picture is null || time < picture)
+            {
+                picture = time;
+            }
+        }
+
+        if (picture is not { } video || opening is not { } keyframe)
+        {
+            return null;
+        }
+
+        // Sound counts only where it leads the picture by a little, and only from a track that is still playing when the picture
+        // starts. A track that ended or paused before the cut keeps its last packet far back, and that held the picture still
+        // the same way.
+        var playing = sound.Where(s => s.Time >= video).Select(s => s.Track).ToHashSet();
+        var earliest = sound
+            .Where(s => playing.Contains(s.Track) && s.Time >= video - ClipHeadSoundLead && s.Time < video)
+            .Select(s => s.Time)
+            .DefaultIfEmpty(video)
+            .Min();
+
+        var leavesAGap = soundTracks.Any(track =>
+            !playing.Contains(track) || !sound.Any(s => s.Track == track && s.Time <= earliest + ClipHeadSoundGap));
+
+        return new ClipHead(earliest, video, keyframe, leavesAGap);
     }
 
     /// <inheritdoc />

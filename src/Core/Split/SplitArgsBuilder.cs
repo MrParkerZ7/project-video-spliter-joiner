@@ -318,14 +318,22 @@ public static class SplitArgsBuilder
     /// the keyframe before the cut and hides what comes before the cut with an edit list, so <paramref name="copyStart"/>, where a stream copy of
     /// the video starts (T-340), is before the video's own start. A difference under a millisecond is rounding.
     /// </summary>
-    internal static bool HidesItsFirstPictures(MediaInfo info, TimeSpan? copyStart, string extension)
+    internal static bool HidesItsFirstPictures(MediaInfo info, TimeSpan? copyStart, string extension) =>
+        HidesPicturesBeforeItsStart(info, copyStart) && MovExtensions.Contains(extension, StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// The half of <see cref="HidesItsFirstPictures"/> that is about the source alone (T-347): an MP4 or QuickTime file whose picture,
+    /// copied, starts before the picture it shows. A Join asks this one, since what such a clip hides is squeezed into the joint
+    /// whatever the output is called. <paramref name="picture"/> is the video stream <paramref name="copyStart"/> is of, the first
+    /// one when not said.
+    /// </summary>
+    internal static bool HidesPicturesBeforeItsStart(MediaInfo info, TimeSpan? copyStart, StreamInfo? picture = null)
     {
         ArgumentNullException.ThrowIfNull(info);
 
         return IsMovContainer(info.Container)
-            && MovExtensions.Contains(extension, StringComparer.OrdinalIgnoreCase)
             && info.VideoStreams.Count > 0
-            && copyStart < (info.VideoStreams[0].StartTime ?? info.StartTime) - TimeSpan.FromMilliseconds(1);
+            && copyStart < ((picture ?? info.VideoStreams[0]).StartTime ?? info.StartTime) - TimeSpan.FromMilliseconds(1);
     }
 
     /// <summary>True for ffprobe's <c>format_name</c> of an ASF file (<c>asf</c>: <c>.wmv</c>, <c>.asf</c>); null or blank is false.</summary>

@@ -34,6 +34,11 @@ goal; `0.1.0` is the first end-to-end, shippable cut.
   file and kept it in use. It now stops at once, and Bulk Cut never reads more than three files at a time.
 - **A damaged video with an impossible timestamp no longer makes opening it fail with an error.** A file that states a time of
   billions of years now opens, and that one time is ignored.
+- **Joining a trimmed video after another clip no longer glitches at the joint.** An MP4 or MOV cut without re-encoding
+  keeps the footage before the cut and only hides it. Joined after another clip it was reported done, with a stutter at the
+  joint and the sound running late. It now joins cleanly. A joined file shows that hidden footage, and the result now says
+  which clips. One shape is not fixed, and the result says so: a clip with uncompressed (PCM) sound, trimmed more than about
+  a second after a keyframe.
 - **An Exact cut of an MXF file no longer writes timestamp errors.** On an MXF video without B-frames, a cut that starts
   between keyframes was reported done, but the re-encoded first moment carried its picture times out of order. It is now
   encoded without B-frames, like the rest of such a file.
