@@ -422,6 +422,22 @@ public sealed class JoinViewModelTests
         vm.LastResult.Should().BeNull("a refusal writes nothing and sets no result");
     }
 
+    // serves-spec: SPEC-012#I26 - T-356: a refusal over uncompressed sound points at its own ways out, not at a bad clip.
+    [Trait("serves-spec", "SPEC-012")]
+    [Fact]
+    public async Task RunJoin_PcmHiddenStartRefusal_SuggestsTheWaysNamed()
+    {
+        var (vm, engine, _) = Build();
+        engine.CompatToReturn = CompatReport.Ok();
+        await vm.AddFilesAsync(new[] { Clip1, Clip2 });
+        vm.OutputPath = Output;
+        engine.JoinHandler = _ => JoinResult.Refused(Incompatible("pcm_hidden_start", "Clip 2 has uncompressed (PCM) sound"));
+
+        await vm.RunJoinAsync();
+
+        vm.Operation.Error!.Hint.Should().Be("Take one of the ways to join named above, then try again.");
+    }
+
     [Fact]
     public async Task RunJoin_FfmpegFailure_ErrorExposesFullText_AndLogPath()
     {

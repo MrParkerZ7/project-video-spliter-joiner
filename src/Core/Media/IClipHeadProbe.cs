@@ -16,8 +16,9 @@ namespace VideoSplitJoiner.Core.Media;
 /// True when one of the sound tracks asked about does not play from <paramref name="EarliestPacket"/>: it begins more than a
 /// tenth of a second after it, or has ended.
 /// </param>
+/// <param name="SoundEnded">True when one of those tracks has no packet at or after the picture's start.</param>
 public readonly record struct ClipHead(
-    TimeSpan EarliestPacket, TimeSpan FirstPicture, TimeSpan OpeningPicture, bool LeavesAGap = false);
+    TimeSpan EarliestPacket, TimeSpan FirstPicture, TimeSpan OpeningPicture, bool LeavesAGap = false, bool SoundEnded = false);
 
 /// <summary>
 /// The one question a Join asks of a clip's start (T-347), kept apart from <see cref="IMediaProbe"/> like the other packet questions

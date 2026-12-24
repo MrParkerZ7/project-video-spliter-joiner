@@ -191,38 +191,90 @@ public sealed class JoinHiddenStartIntegrationTests : IDisposable
         frames.Should().HaveCount(await PacketCountAsync(whole, "v:0") + await PacketCountAsync(trimmed, "v:0"));
     }
 
-    /// <summary>A 20 s MOV with uncompressed sound and a keyframe every 5 s, and the same trimmed <paramref name="seconds"/> in.</summary>
-    private async Task<(string Whole, string Trimmed)> UncompressedAsync(string seconds)
+    /// <summary>A 20 s file with uncompressed sound and a keyframe every 5 s, and the same trimmed <paramref name="seconds"/> in.</summary>
+    private async Task<(string Whole, string Trimmed)> UncompressedAsync(string seconds, string extension = ".mov")
     {
-        var whole = In($"pcm-{seconds}.mov");
+        var whole = In($"pcm-{seconds}{extension}");
         await MakeAsync(FfmpegArgs.ForFfmpeg().Raw("-y", "-loglevel", "error")
             .Raw("-f", "lavfi", "-i", "testsrc=duration=20:size=320x240:rate=30")
             .Raw("-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=20")
             .Raw("-c:v", "libx264", "-g", "150", "-keyint_min", "150", "-sc_threshold", "0", "-pix_fmt", "yuv420p")
             .Raw("-c:a", "pcm_s16le")
             .Output(whole));
-        var trimmed = In($"pcm-{seconds}-trimmed.mov");
+        var trimmed = In($"pcm-{seconds}-trimmed{extension}");
         await MakeAsync(FfmpegArgs.ForFfmpeg().Raw("-y", "-loglevel", "error", "-ss", seconds).Input(whole)
             .Raw("-map", "0", "-c", "copy", "-avoid_negative_ts", "disabled").Output(trimmed));
         return (whole, trimmed);
     }
 
-    // serves-spec: SPEC-003#I34 - T-347 review, round 3: uncompressed sound cannot hold a silent stretch in a MOV. Where it
-    // begins later than the hidden pictures (a cut 4 s past a keyframe), an inpoint moved all later sound seconds early, so the
-    // clip is left as it was and the result says so.
+    // serves-spec: SPEC-003#I34 - the repro of T-356, written first: uncompressed sound cannot hold a silent stretch in an MP4
+    // or MOV. Where it begins later than the hidden pictures (a cut 4 s past a keyframe), a join into one either moved all later
+    // sound seconds early (with an inpoint) or squeezed the pictures and ran the sound late (without). Such a join is refused.
+    [Trait("serves-spec", "SPEC-003")]
+    [SkippableTheory]
+    [InlineData(".mov")]
+    [InlineData(".mp4")]
+    public async Task Join_OfUncompressedSoundThatBeginsAfterTheHiddenPictures_IntoMovOrMp4_IsRefused(string extension)
+    {
+        RequireBinaries();
+        var (whole, trimmed) = await UncompressedAsync("4", extension);
+        var run = new JoinRunRecorder();
+        var engine = new JoinEngine(run, Probe(), new ErrorLogWriter(In("logs")));
+        var output = In("refused" + extension);
+
+        var result = await engine.JoinAsync(new JoinRequest(new[] { whole, trimmed, whole }, output));
+
+        result.Success.Should().BeFalse();
+        var mismatch = result.Refusal!.Mismatches.Should().ContainSingle().Subject;
+        mismatch.Field.Should().Be("pcm_hidden_start");
+        _output.WriteLine(mismatch.Detail);
+        mismatch.Detail.Should().Contain("Clip 2 ").And.Contain(".mkv").And.Contain("first");
+        run.List.Should().BeEmpty("ffmpeg is not run");
+        Directory.GetFiles(_dir, "refused*").Should().BeEmpty();
+    }
+
+    // serves-spec: SPEC-003#I34 - Matroska holds the silent stretch, so the same clips join into it: no squeezed picture, every
+    // packet kept, no sound over other sound, and the sound ends with the picture.
+    [Trait("serves-spec", "SPEC-003")]
+    [SkippableTheory]
+    [InlineData(".mov")]
+    [InlineData(".mp4")]
+    public async Task Join_OfUncompressedSoundThatBeginsAfterTheHiddenPictures_IntoMkv_IsInStep(string extension)
+    {
+        RequireBinaries();
+        var (whole, trimmed) = await UncompressedAsync("4", extension);
+        var clips = new[] { whole, trimmed, whole };
+
+        var (result, run) = await JoinAsync(clips, ".mkv");
+
+        run.List.Should().Contain("inpoint -");
+        run.StdErr.Should().NotContain("onoton");
+        result.Warning.Should().StartWith("Clip 2 shows footage").And.NotContain("cleanly");
+        var frames = (await SmartCutJointTiming.PacketsAsync(result.OutputPath!, "v:0")).Select(p => p.Pts).OrderBy(t => t).ToList();
+        frames.Should().HaveCount((2 * await PacketCountAsync(whole, "v:0")) + await PacketCountAsync(trimmed, "v:0"));
+        frames.Zip(frames.Skip(1), (a, b) => b - a).Count(step => step < 0.0005).Should().Be(0);
+        frames.Zip(frames.Skip(1), (a, b) => b - a).Max().Should().BeLessThan(0.1);
+        var sound = await SmartCutJointTiming.PacketsAsync(result.OutputPath!, "a:0");
+        sound.Zip(sound.Skip(1), (a, b) => b.Pts - (a.Pts + a.Duration)).Min().Should().BeGreaterThan(-0.005, "no sound lies over other sound");
+        sound.Max(p => p.Pts + p.Duration).Should().BeApproximately(frames[^1] + (1 / 30.0), 0.1, "the sound ends with the picture");
+    }
+
+    // serves-spec: SPEC-003#I34 - the refusal's other way out: with that clip first the join is made and is in step.
     [Trait("serves-spec", "SPEC-003")]
     [SkippableFact]
-    public async Task Join_OfUncompressedSoundThatBeginsAfterTheHiddenPictures_AddsNoInpoint_AndSaysSo()
+    public async Task Join_OfUncompressedSoundThatBeginsAfterTheHiddenPictures_WithThatClipFirst_IsInStep()
     {
         RequireBinaries();
         var (whole, trimmed) = await UncompressedAsync("4");
-        var clips = new[] { whole, trimmed, whole };
 
-        var (result, run) = await JoinAsync(clips, ".mov");
+        var (result, run) = await JoinAsync(new[] { trimmed, whole }, ".mov");
 
-        run.List.Should().Be(JoinArgsBuilder.RenderConcatList(clips));
-        _output.WriteLine(result.Warning);
-        result.Warning.Should().Contain("Clip 2 could not be joined cleanly");
+        run.StdErr.Should().NotContain("onoton");
+        var frames = (await SmartCutJointTiming.PacketsAsync(result.OutputPath!, "v:0")).Select(p => p.Pts).OrderBy(t => t).ToList();
+        frames.Zip(frames.Skip(1), (a, b) => b - a).Count(step => step < 0.0005).Should().Be(0);
+        var sound = await SmartCutJointTiming.PacketsAsync(result.OutputPath!, "a:0");
+        sound.Max(p => p.Pts + p.Duration).Should().BeApproximately(frames[^1] + (1 / 30.0), 0.1);
+        (await SoundPastItsClockAsync(result.OutputPath!)).Should().BeApproximately(0, 0.1);
     }
 
     // serves-spec: SPEC-003#I34 - where the uncompressed sound does begin with the hidden pictures (a cut 0.8 s past a

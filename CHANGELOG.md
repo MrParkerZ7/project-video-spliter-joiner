@@ -77,8 +77,9 @@ goal; `0.1.0` is the first end-to-end, shippable cut.
 - **Joining a trimmed video after another clip no longer glitches at the joint.** An MP4 or MOV cut without re-encoding
   keeps the footage before the cut and only hides it. Joined after another clip it was reported done, with a stutter at the
   joint and the sound running late. It now joins cleanly. A joined file shows that hidden footage, and the result now says
-  which clips. One shape is not fixed, and the result says so: a clip with uncompressed (PCM) sound, trimmed more than about
-  a second after a keyframe.
+  which clips. A clip with uncompressed (PCM) sound, trimmed more than about a second after a keyframe and placed after
+  another, joins cleanly into an `.mkv` file, where the hidden footage before its sound starts plays without sound. Into an MP4 or MOV it cannot, so that join is now refused with what to do
+  instead, where before it wrote a file that stuttered with late sound.
 - **An Exact cut of an MXF file no longer writes timestamp errors.** On an MXF video without B-frames, a cut that starts
   between keyframes was reported done, but the re-encoded first moment carried its picture times out of order. It is now
   encoded without B-frames, like the rest of such a file.

@@ -50,12 +50,15 @@ public sealed class JoinHiddenStartTests : IDisposable
 
         private readonly string _sound;
 
-        public HeadProbe(Func<string, ClipHead?> head, string container = Mp4, StreamInfo[]? video = null, string sound = "aac")
+        private readonly int _extras;
+
+        public HeadProbe(Func<string, ClipHead?> head, string container = Mp4, StreamInfo[]? video = null, string sound = "aac", int extras = 0)
         {
             _head = head;
             _container = container;
             _video = video ?? new[] { Picture(0, 320, 240) };
             _sound = sound;
+            _extras = extras;
         }
 
         public List<int> StreamsAsked { get; } = new();
@@ -66,7 +69,8 @@ public sealed class JoinHiddenStartTests : IDisposable
             Task.FromResult(ProbeResult.Success(new MediaInfo(
                 S(5), _container,
                 _video,
-                new[] { new StreamInfo(1, _sound, "audio", null, null, null, 48000, 2, "1/48000") })));
+                new[] { new StreamInfo(1, _sound, "audio", null, null, null, 48000, 2, "1/48000") },
+                ExtraStreams: _extras)));
 
         public List<int> SoundAsked { get; } = new();
 
@@ -226,24 +230,104 @@ public sealed class JoinHiddenStartTests : IDisposable
         head.Should().Be(new ClipHead(S(-0.868), S(-0.8), S(-0.8)));
     }
 
-    // serves-spec: SPEC-003#I34 - uncompressed sound is asked about, and a clip whose sound would leave a gap is left as it is
-    // and named in a note of its own; compressed sound is not asked about.
-    [Trait("serves-spec", "SPEC-003")]
-    [Fact]
-    public async Task UncompressedSoundThatWouldLeaveAGap_GetsNoInpoint_AndIsSaid()
+    private static readonly ClipHead Gapped = Hiding with { LeavesAGap = true };
+
+    private async Task<JoinResult> RunAsync(HeadProbe probe, int count, string output)
     {
-        var probe = new HeadProbe(
-            name => name == "clip1.mp4" ? Plain : Hiding with { LeavesAGap = true }, sound: "pcm_s16le");
+        var clips = Enumerable.Range(1, count).Select(i => Path.Combine(_dir, $"clip{i}.mp4")).ToArray();
+        foreach (var clip in clips)
+        {
+            File.WriteAllText(clip, "clip");
+        }
 
-        var (result, lines, _) = await JoinAsync(probe, 2);
+        return await new JoinEngine(new ListRecorder(), probe, new ErrorLogWriter(Path.Combine(_dir, "logs")))
+            .JoinAsync(new JoinRequest(clips, Path.Combine(_dir, output)));
+    }
 
-        lines.Should().OnlyContain(l => l.StartsWith("file ", StringComparison.Ordinal));
+    // serves-spec: SPEC-003#I34 - uncompressed sound is asked about, and a later clip whose sound would leave a gap refuses a
+    // join into a container that cannot hold one; compressed sound is not asked about.
+    [Trait("serves-spec", "SPEC-003")]
+    [Theory]
+    [InlineData("joined.mp4")]
+    [InlineData("joined.mov")]
+    [InlineData("joined.avi")]
+    [InlineData("joined.webm")]
+    public async Task UncompressedSoundThatWouldLeaveAGap_IsRefused(string output)
+    {
+        var probe = new HeadProbe(name => name == "clip1.mp4" ? Plain : Gapped, sound: "pcm_s16le");
+
+        var result = await RunAsync(probe, 2, output);
+
+        result.Success.Should().BeFalse();
+        var mismatch = result.Refusal!.Mismatches.Should().ContainSingle().Subject;
+        mismatch.Field.Should().Be("pcm_hidden_start");
+        mismatch.Detail.Should().StartWith("Clip 2 has").And.Contain(".mkv").And.Contain("put that clip first");
+        File.Exists(Path.Combine(_dir, output)).Should().BeFalse();
         probe.SoundAsked.Should().Equal(1, 1);
-        result.Warning.Should().StartWith("Clip 2 shows footage").And.Contain("Clip 2 could not be joined cleanly");
 
         var compressed = new HeadProbe(_ => Plain);
         await JoinAsync(compressed, 2, "aac.mp4");
         compressed.SoundAsked.Should().BeEmpty();
+    }
+
+    // serves-spec: SPEC-003#I34 - a Matroska output holds the silent stretch: the clip gets its inpoint.
+    [Trait("serves-spec", "SPEC-003")]
+    [Theory]
+    [InlineData("joined.mkv")]
+    [InlineData("joined.MKV")]
+    [InlineData("joined.mka")]
+    public async Task UncompressedSoundThatWouldLeaveAGap_IntoMatroska_GetsItsInpoint(string output)
+    {
+        var probe = new HeadProbe(name => name == "clip1.mp4" ? Plain : Gapped, sound: "pcm_s16le");
+
+        var (result, lines, _) = await JoinAsync(probe, 2, output);
+
+        lines.Should().ContainSingle(l => l.StartsWith("inpoint ", StringComparison.Ordinal));
+        result.Warning.Should().StartWith("Clip 2 shows footage").And.NotContain("cleanly");
+    }
+
+    // serves-spec: SPEC-003#I34 - T-356 review: "first" moved an ended sound track's next part seconds early, and Matroska
+    // refuses some uncompressed formats; neither is offered then. A .mk3d name ffmpeg cannot write at all.
+    [Trait("serves-spec", "SPEC-003")]
+    [Theory]
+    [InlineData("pcm_s16le", true, "joined.mp4", true, false)]
+    [InlineData("pcm_s32be", false, "joined.mp4", true, true)]
+    [InlineData("pcm_f32be", false, "joined.mp4", false, true)]
+    [InlineData("pcm_s8", false, "joined.mp4", false, true)]
+    [InlineData("pcm_s16le", false, "joined.mk3d", true, true)]
+    public async Task TheRefusal_LeavesOutAWayThatFailsForTheSound(string sound, bool ended, string output, bool mkv, bool first)
+    {
+        var probe = new HeadProbe(
+            name => name == "clip1.mp4" ? Plain : Gapped with { SoundEnded = ended }, sound: sound);
+
+        var result = await RunAsync(probe, 2, output);
+
+        var detail = result.Refusal!.Mismatches.Single().Detail;
+        detail.Contains(".mkv", StringComparison.Ordinal).Should().Be(mkv);
+        detail.Contains("clip first", StringComparison.Ordinal).Should().Be(first);
+    }
+
+    // serves-spec: SPEC-003#I34 - a way out is offered only where it works: not "first" where a second such clip would still
+    // be a later one, the first clip counted; not ".mkv" where a clip has a track Matroska may not take.
+    [Trait("serves-spec", "SPEC-003")]
+    [Theory]
+    [InlineData(3, 0, "Clips 2 and 3 have", true, false)]
+    [InlineData(2, 0, "Clip 2 has", true, false)]
+    [InlineData(2, 1, "Clip 2 has", false, true)]
+    [InlineData(3, 1, "Clips 2 and 3 have", false, false)]
+    public async Task TheRefusal_OffersOnlyAWayThatWorks(int count, int extras, string start, bool mkv, bool first)
+    {
+        var gappedFirst = count == 2 && extras == 0;
+        var probe = new HeadProbe(
+            name => name == "clip1.mp4" && !gappedFirst ? Plain : Gapped, sound: "pcm_s16le", extras: extras);
+
+        var result = await RunAsync(probe, count, "joined.mp4");
+
+        var detail = result.Refusal!.Mismatches.Single().Detail;
+        detail.Should().StartWith(start);
+        detail.Contains(".mkv", StringComparison.Ordinal).Should().Be(mkv);
+        detail.Contains("clip first", StringComparison.Ordinal).Should().Be(first);
+        detail.Should().Contain("re-encodes");
     }
 
     // serves-spec: SPEC-003#I34 - a track that is asked about leaves a gap when it begins more than a tenth of a second after
@@ -265,6 +349,7 @@ public sealed class JoinHiddenStartTests : IDisposable
         var head = await ReadHeadAsync(() => Packets(packets.ToArray()));
 
         head!.Value.LeavesAGap.Should().Be(gap);
+        head.Value.SoundEnded.Should().Be(later is null);
     }
 
     // serves-spec: SPEC-003#I34 - an open-GOP part has pictures before its keyframe: after the first it gets the inpoint, and it

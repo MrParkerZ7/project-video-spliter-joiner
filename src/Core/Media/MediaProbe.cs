@@ -1234,7 +1234,7 @@ public sealed class MediaProbe : IMediaProbe, IVideoFrameProbe, ISeekLandingProb
         var leavesAGap = soundTracks.Any(track =>
             !playing.Contains(track) || !sound.Any(s => s.Track == track && s.Time <= earliest + ClipHeadSoundGap));
 
-        return new ClipHead(earliest, video, keyframe, leavesAGap);
+        return new ClipHead(earliest, video, keyframe, leavesAGap, soundTracks.Any(track => !playing.Contains(track)));
     }
 
     /// <inheritdoc />

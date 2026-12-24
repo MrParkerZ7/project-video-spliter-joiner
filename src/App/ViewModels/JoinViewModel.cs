@@ -504,9 +504,13 @@ public sealed class JoinViewModel : ObservableObject
                     "The clips could not be joined.",
                     RefusalDetail(r.Refusal),
                     // T-296: a name that is one of the clips is fixed by another name, not by touching a clip.
-                    r.Refusal?.Mismatches.Any(m => m.Field == "output_is_clip") == true
-                        ? "Choose a different output name, then try again."
-                        : "Fix or remove the offending clip, then try again.",
+                    r.Refusal?.Mismatches.FirstOrDefault()?.Field switch
+                    {
+                        "output_is_clip" => "Choose a different output name, then try again.",
+                        // T-356: the detail names the ways out, which depend on the clips.
+                        "pcm_hidden_start" => "Take one of the ways to join named above, then try again.",
+                        _ => "Fix or remove the offending clip, then try again.",
+                    },
                     // When the refusal came from a failed ffmpeg run, carry its saved-log path + full
                     // stderr so the error surface is copyable and the "Open log" affordance lights up.
                     // Pre-flight refusals (incompatible inputs) leave both null.

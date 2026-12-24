@@ -196,7 +196,18 @@ public sealed class JoinEngine : IJoinEngine
 
         try
         {
-            var (inpoints, hiding, unjoined) = await HiddenStartsAsync(req.InputPaths, ct).ConfigureAwait(false);
+            var starts = await HiddenStartsAsync(req.InputPaths, HoldsASilentStretch(outFull), ct).ConfigureAwait(false);
+            var (inpoints, hiding) = (starts.Inpoints, starts.Hiding);
+
+            // T-356: a clip that cannot be joined cleanly into this output refuses the join, before ffmpeg.
+            if (starts.Unjoined.Count > 0)
+            {
+                return JoinResult.Refused(CompatReport.Incompatible(new[]
+                {
+                    new Mismatch("pcm_hidden_start", PcmGapRefusal(starts)),
+                }));
+            }
+
             var listBody = JoinArgsBuilder.RenderConcatList(req.InputPaths, inpoints);
             await File.WriteAllTextAsync(listFile, listBody, ct).ConfigureAwait(false);
 
@@ -270,7 +281,7 @@ public sealed class JoinEngine : IJoinEngine
 
             progress?.Report(1.0);
             status?.Report(new OperationStatus("Done", null, 1.0));
-            var notes = new[] { HiddenStartNote(hiding), UnjoinedNote(unjoined), warning }.Where(n => n is not null).ToList();
+            var notes = new[] { HiddenStartNote(hiding), warning }.Where(n => n is not null).ToList();
             return JoinResult.Ok(name, notes.Count == 0 ? null : string.Join(" ", notes));
         }
         finally
@@ -294,25 +305,30 @@ public sealed class JoinEngine : IJoinEngine
     /// its earliest packet of picture or sound, and every such packet lands after the clip before. The first clip needs no inpoint: nothing
     /// is before it. A clip whose head cannot be read is left as it is, and is not named.
     /// </summary>
-    /// <returns>
-    /// One inpoint per input, null for a clip as it is; the numbers (from 1) of the clips that show what they hide; and of those
-    /// that had to be left as they are although something lies before their start.
-    /// </returns>
-    private async Task<(TimeSpan?[] Inpoints, List<int> Hiding, List<int> Unjoined)> HiddenStartsAsync(
-        IReadOnlyList<string> inputPaths, CancellationToken ct)
+    private async Task<HiddenStarts> HiddenStartsAsync(
+        IReadOnlyList<string> inputPaths, bool holdsASilentStretch, CancellationToken ct)
     {
         var inpoints = new TimeSpan?[inputPaths.Count];
         var hiding = new List<int>();
         var unjoined = new List<int>();
+        var gapped = 0;
+        var extraTracks = false;
+        var soundEnded = false;
+        var matroskaRefuses = false;
         if (_heads is null)
         {
-            return (inpoints, hiding, unjoined);
+            return new HiddenStarts(inpoints, hiding, unjoined, gapped, extraTracks, soundEnded, matroskaRefuses);
         }
 
         for (var i = 0; i < inputPaths.Count; i++)
         {
-            if (await _probe.ProbeAsync(inputPaths[i], ct).ConfigureAwait(false) is not ProbeResult.ProbeSucceeded { Info: var info }
-                || !SplitArgsBuilder.IsMovContainer(info.Container))
+            if (await _probe.ProbeAsync(inputPaths[i], ct).ConfigureAwait(false) is not ProbeResult.ProbeSucceeded { Info: var info })
+            {
+                continue;
+            }
+
+            extraTracks |= info.ExtraStreams > 0;
+            if (!SplitArgsBuilder.IsMovContainer(info.Container))
             {
                 continue;
             }
@@ -334,9 +350,21 @@ public sealed class JoinEngine : IJoinEngine
                 continue;
             }
 
-            if (i > 0 && SplitArgsBuilder.HidesPicturesBeforeItsStart(info, head.FirstPicture, picture))
+            if (SplitArgsBuilder.HidesPicturesBeforeItsStart(info, head.FirstPicture, picture))
             {
                 if (head.LeavesAGap)
+                {
+                    gapped++;
+                    soundEnded |= head.SoundEnded;
+                    matroskaRefuses |= info.AudioStreams.Any(a =>
+                        a.CodecName.StartsWith("pcm_", StringComparison.OrdinalIgnoreCase) && !MatroskaPcm.Contains(a.CodecName));
+                }
+
+                if (i == 0)
+                {
+                    // Nothing is before the first clip.
+                }
+                else if (head.LeavesAGap && !holdsASilentStretch)
                 {
                     unjoined.Add(i + 1);
                 }
@@ -354,25 +382,62 @@ public sealed class JoinEngine : IJoinEngine
             }
         }
 
-        return (inpoints, hiding, unjoined);
+        return new HiddenStarts(inpoints, hiding, unjoined, gapped, extraTracks, soundEnded, matroskaRefuses);
     }
+
+    /// <summary>What <see cref="HiddenStartsAsync"/> found in the clips of a join.</summary>
+    /// <param name="Inpoints">One per input, null for a clip as it is.</param>
+    /// <param name="Hiding">The numbers (from 1) of the clips that show what they hide.</param>
+    /// <param name="Unjoined">The later clips that cannot be joined cleanly into this output (T-356).</param>
+    /// <param name="Gapped">How many clips, the first one counted, would leave a silent stretch after another.</param>
+    /// <param name="ExtraTracks">True when a clip has a track that is neither a picture nor sound.</param>
+    /// <param name="SoundEnded">True when a sound track of such a clip ended before its picture starts.</param>
+    /// <param name="MatroskaRefuses">True when such a clip has uncompressed sound that Matroska does not take.</param>
+    private sealed record HiddenStarts(
+        TimeSpan?[] Inpoints, List<int> Hiding, List<int> Unjoined, int Gapped, bool ExtraTracks, bool SoundEnded,
+        bool MatroskaRefuses);
+
+    /// <summary>The uncompressed formats ffmpeg writes into Matroska; it refuses others, such as pcm_f32be and pcm_s8.</summary>
+    private static readonly HashSet<string> MatroskaPcm = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "pcm_s16le", "pcm_s16be", "pcm_s24le", "pcm_s24be", "pcm_s32le", "pcm_s32be", "pcm_s64le", "pcm_f32le", "pcm_f64le",
+        "pcm_u8", "pcm_alaw", "pcm_mulaw",
+    };
 
     /// <summary>
-    /// What a join says of the clips it could not start before their hidden pictures (T-347): the joint keeps the fault the
-    /// inpoint takes away elsewhere. Null when there is none.
+    /// Why a join is refused (T-356) over the clips whose uncompressed sound starts later than the pictures they hide, and
+    /// only the ways out that work: an <c>.mkv</c> name where no clip has a track Matroska may not take, putting the clip
+    /// first where it is the only such clip (the first clip counted) and none of its sound tracks has ended: the next clip's
+    /// part of an ended track would land seconds early.
     /// </summary>
-    private static string? UnjoinedNote(IReadOnlyList<int> clips)
+    private static string PcmGapRefusal(HiddenStarts starts)
     {
-        if (clips.Count == 0)
+        var clips = starts.Unjoined;
+        var named = clips.Count == 1
+            ? $"Clip {clips[0]} has uncompressed (PCM) sound that does not play from the first of the pictures it hides before its start."
+            : $"Clips {string.Join(", ", clips.Take(clips.Count - 1))} and {clips[^1]} have uncompressed (PCM) sound that does not play from the first of the pictures they hide before their start.";
+
+        var ways = new List<string>();
+        if (!starts.ExtraTracks && !starts.MatroskaRefuses)
         {
-            return null;
+            ways.Add("give the output a name ending in .mkv");
         }
 
-        var named = clips.Count == 1
-            ? $"Clip {clips[0]} could not be joined cleanly: its uncompressed sound starts later than the pictures it hides,"
-            : $"Clips {string.Join(", ", clips.Take(clips.Count - 1))} and {clips[^1]} could not be joined cleanly: their uncompressed sound starts later than the pictures they hide,";
-        return named + " so the picture may stutter at the joint and the sound may run late.";
+        if (starts.Gapped == 1 && !starts.SoundEnded)
+        {
+            ways.Add("put that clip first");
+        }
+
+        ways.Add(clips.Count == 1 ? "trim it again with a tool that re-encodes" : "trim them again with a tool that re-encodes");
+
+        return named
+            + " This output cannot hold the silent stretch between them, so the picture would stutter at the joint and the sound run late."
+            + $" To join: {string.Join(", or ", ways)}.";
     }
+
+    /// <summary>A Matroska file holds a stretch with no sound under its pictures; an MP4, MOV or AVI does not (T-356).</summary>
+    private static bool HoldsASilentStretch(string outputPath) =>
+        Path.GetExtension(outputPath).ToLowerInvariant() is ".mkv" or ".mka";
 
     /// <summary>
     /// What a join says of the clips whose hidden pictures the joined file shows (T-347). Null when there is none.
