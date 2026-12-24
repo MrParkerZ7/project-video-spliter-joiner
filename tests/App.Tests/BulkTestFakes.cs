@@ -139,7 +139,13 @@ internal sealed class BulkFakeProbe : IMediaProbe
         var (video, audio) = StreamsByPath.TryGetValue(path, out var streams)
             ? streams
             : (DefaultVideoStreams, DefaultAudioStreams);
-        var info = new MediaInfo(duration, ContainerByPath.TryGetValue(path, out var container) ? container : "mp4", video, audio, StartTimeByPath.TryGetValue(path, out var startTime) ? startTime : TimeSpan.Zero,
+        var format = ContainerByPath.TryGetValue(path, out var container) ? container : "mp4";
+        if (format.Contains("matroska", StringComparison.OrdinalIgnoreCase))
+        {
+            video = video.Select(v => v with { TimeBase = "1/1000" }).ToList(); // a Matroska file counts in milliseconds
+        }
+
+        var info = new MediaInfo(duration, format, video, audio, StartTimeByPath.TryGetValue(path, out var startTime) ? startTime : TimeSpan.Zero,
             ExtraStreamsByPath.TryGetValue(path, out var extraStreams) ? extraStreams : 0);
         return Task.FromResult(ProbeResult.Success(info));
     }
@@ -635,9 +641,18 @@ internal sealed class FakeSettings : IAppSettings
 /// T-223 / T-253: the Bulk fake probe plus the frame question, scripted (moved here from OpenGopRowTests so the run-while-scanning
 /// tests share it): the answer per keyframe time (true when not listed), and an optional gate.
 /// </summary>
-internal sealed class BulkIdrProbe : IMediaProbe, IVideoFrameProbe
+internal sealed class BulkIdrProbe : IMediaProbe, IVideoFrameProbe, ISeekLandingProbe
 {
     public BulkFakeProbe Inner { get; } = new();
+
+    /// <summary>Where a seek aimed at a time lands (T-352); by default on the aim, as a good seek index does.</summary>
+    public Func<TimeSpan, TimeSpan?> Landing { get; set; } = aim => aim;
+
+    public Task<TimeSpan?> GetSeekLandingAsync(string path, TimeSpan aim, CancellationToken ct = default) => Task.FromResult(Landing(aim));
+
+    public Task<EndTrimBound?> GetEndTrimBoundAsync(
+        string path, TimeSpan keyframe, TimeSpan lastKeyframe, TimeSpan end, CancellationToken ct = default) =>
+        Task.FromResult<EndTrimBound?>(null);
 
     /// <summary>The answer for a keyframe time; a time not listed is an IDR (true).</summary>
     public Dictionary<TimeSpan, bool?> Answers { get; } = new();

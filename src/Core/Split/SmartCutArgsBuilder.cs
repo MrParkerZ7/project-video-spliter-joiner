@@ -172,17 +172,40 @@ public static class SmartCutArgsBuilder
         "frame-exact cutting is not supported yet for .ts, .m2ts and .mts files or other files whose timestamps do not start at zero";
 
     /// <summary>
-    /// Why Exact refuses a Matroska or WebM source (T-190, second pass; measured again by T-344, after the sound stopped being
-    /// re-encoded). T-190's cause is gone: it was the head's own AAC priming (-21 ms), and with the sound copied a Matroska or
-    /// WebM file whose format starts at 0 joins on time. Three things still fail, each measured with the engine's own commands:
-    /// (1) an ffmpeg-made file starts below zero (h264+aac .mkv -0.021 s, vp9+opus .webm -0.007 s) and the offsets of its
-    /// seeks are then wrong: the H.264 + AAC head falls back, and an Opus result's sound is off by a packet; (2) an end trim of
-    /// an H.264 .mkv held three sound packets from before the start and its picture started 53-75 ms late (a VP9 one was
-    /// exact); (3) on a file whose seek index is later than its keyframes a VP9 cut was reported done with its head missing,
-    /// or with 1.7 s of extra sound. So the file types are still named here instead of leaving the user a reason about
-    /// timestamps. No parentheses (the row warning wraps the reason in its own).
+    /// Why Exact refuses a Matroska file with no video (T-352): a <c>.mka</c>, or a <c>.mkv</c> / <c>.webm</c> that holds only
+    /// sound. The joint tests were run on files with a picture; a sound-only Matroska cut was not measured. No parentheses (the
+    /// row warning wraps the reason in its own).
     /// </summary>
-    internal const string MatroskaUnsupportedReason = "frame-exact cutting is not supported yet for .mkv and .webm files";
+    internal const string MatroskaNoVideoReason = "frame-exact cutting is not supported yet for .mka files or other Matroska files with no video";
+
+    /// <summary>
+    /// Why Exact refuses a Matroska file whose timestamps are not counted in milliseconds (T-352; MKVToolNix can write other
+    /// scales): the concat would read the source's times on the head's clock. No parentheses.
+    /// </summary>
+    internal const string TimestampScaleReason = "frame-exact cutting is not supported yet for this file's timestamp scale";
+
+    /// <summary>The H.264 profile every lossless stream has, and a lossy 4:4:4 one too.</summary>
+    private const string LosslessCapableProfile = "High 4:4:4 Predictive";
+
+    /// <summary>
+    /// Why Exact refuses a Matroska source of the High 4:4:4 Predictive profile (T-352): screen recorders write lossless H.264,
+    /// and the copied pictures after a re-encoded head decoded wrong while the cut was reported done. No parentheses.
+    /// </summary>
+    internal const string LosslessReason = "frame-exact cutting is not supported yet for lossless or 4:4:4 H.264 video in .mkv files";
+
+    /// <summary>
+    /// Why Exact refuses a video with transparency (T-352; a VP9 <c>.webm</c> with an alpha layer): the head is re-encoded from
+    /// the decoded picture without it, so everything before the joint came out opaque and the cut was reported done. No
+    /// parentheses.
+    /// </summary>
+    internal const string TransparencyReason = "frame-exact cutting is not supported yet for video with transparency";
+
+    /// <summary>
+    /// Why Exact refuses a file whose name and contents disagree about Matroska (T-190, third pass; T-352): the head and the
+    /// final take their container from the OUTPUT extension, so MP4 content named <c>.mkv</c> got a Matroska head the gate
+    /// never saw (measured: a 622 s file for a 20 s source, reported Done). No parentheses.
+    /// </summary>
+    internal const string NameMismatchReason = "frame-exact cutting is not supported for a file whose name and contents are different types";
 
     /// <summary>
     /// Why Exact refuses a source that holds a subtitle, a data stream (timecode, camera telemetry) or a cover picture
@@ -217,6 +240,9 @@ public static class SmartCutArgsBuilder
     /// <summary>The Matroska/WebM file extensions (<c>.mka</c> is Matroska audio): ffmpeg picks the muxer from them.</summary>
     private static readonly string[] MatroskaExtensions = { ".mkv", ".webm", ".mka" };
 
+    /// <summary>The names a Matroska source and its output may carry (T-352): the muxers Exact's joint was measured with.</summary>
+    private static readonly string[] MatroskaPictureExtensions = { ".mkv", ".webm" };
+
     /// <summary>The transport-stream extensions the Exact note names (<c>VideoFileFilter</c> accepts all three).</summary>
     private static readonly string[] TransportStreamExtensions = { ".ts", ".m2ts", ".mts" };
 
@@ -227,13 +253,14 @@ public static class SmartCutArgsBuilder
     private static readonly string[] AsfExtensions = { ".wmv", ".asf" };
 
     /// <summary>
-    /// Why Exact refuses a file by its NAME alone, or null when the name is fine (T-190, third pass). The engine writes its
-    /// head and its final into the container the OUTPUT extension picks, so a source that ffprobe calls <c>mov,mp4</c> but
-    /// is named <c>.mkv</c> (or any source cut into a <c>.mkv</c> / <c>.webm</c> / <c>.mka</c> output) gets a Matroska head
-    /// and final that the container check never saw: measured on a 20 s source copied to <c>mislabeled.mkv</c>, Start 7.018,
-    /// the final was 622.4 s long, its audio packets 1.024 s apart, and the cut was reported Done. The same MP4 content cut
-    /// into a <c>.ts</c> or <c>.m2ts</c> output came out three frames early with 547 ms of audio overlap. So the names the
-    /// Exact note lists count as well as the container: Matroska/WebM names get <see cref="MatroskaUnsupportedReason"/>,
+    /// Why Exact refuses a file that is not Matroska by its NAME alone, or null when the name is fine (T-190, third pass). The
+    /// engine writes its head and its final into the container the OUTPUT extension picks, so a source that ffprobe calls
+    /// <c>mov,mp4</c> but is named <c>.mkv</c> (or any such source cut into a <c>.mkv</c> / <c>.webm</c> / <c>.mka</c> output)
+    /// gets a Matroska head and final that the container check never saw: measured on a 20 s source copied to
+    /// <c>mislabeled.mkv</c>, Start 7.018, the final was 622.4 s long, its audio packets 1.024 s apart, and the cut was
+    /// reported Done. The same MP4 content cut into a <c>.ts</c> or <c>.m2ts</c> output came out three frames early with
+    /// 547 ms of audio overlap. So the names count as well as the container: Matroska/WebM names get
+    /// <see cref="NameMismatchReason"/> (a Matroska source has its own name rule, <see cref="MatroskaReason"/>),
     /// <c>.avi</c> gets <see cref="AviUnsupportedReason"/> (T-202), <c>.wmv</c> and <c>.asf</c> get
     /// <see cref="WmvUnsupportedReason"/> (T-337), and transport-stream names get
     /// <see cref="NonZeroStartTimeReason"/> (the sentence that names them). Case-insensitive; a null or extension-less path
@@ -249,7 +276,7 @@ public static class SmartCutArgsBuilder
 
         if (MatroskaExtensions.Contains(ext, StringComparer.OrdinalIgnoreCase))
         {
-            return MatroskaUnsupportedReason;
+            return NameMismatchReason;
         }
 
         if (string.Equals(ext, AviExtension, StringComparison.OrdinalIgnoreCase))
@@ -263,6 +290,58 @@ public static class SmartCutArgsBuilder
         }
 
         return TransportStreamExtensions.Contains(ext, StringComparer.OrdinalIgnoreCase) ? NonZeroStartTimeReason : null;
+    }
+
+    /// <summary>
+    /// Why Exact refuses a Matroska source, or null (T-352). Exact cuts it when it holds one video track and both names say
+    /// <c>.mkv</c> or <c>.webm</c> (an extension-less path is fine, as elsewhere); its format may start below or above zero,
+    /// since every seek is counted from that start (<see cref="MediaInfo.ToSeekOffset"/>). Whether the file's seek index can
+    /// be trusted is not something a probe says: the engine asks the demuxer before it writes
+    /// (<see cref="SmartCutEngine.SeekIndexReason"/>).
+    /// </summary>
+    private static string? MatroskaReason(MediaInfo info, string? sourcePath, string? outputPath)
+    {
+        if (!info.HasVideo)
+        {
+            return MatroskaNoVideoReason;
+        }
+
+        if (info.VideoStreams.Any(v => v.HasAlpha))
+        {
+            return TransparencyReason;
+        }
+
+        // A lossless H.264 stream decodes through the head's lossy parameter sets as garbage (0 of 178 copied pictures right),
+        // and ffprobe names it like a lossy 4:4:4 one.
+        if (string.Equals(info.VideoStreams[0].Profile, LosslessCapableProfile, StringComparison.OrdinalIgnoreCase))
+        {
+            return LosslessReason;
+        }
+
+        // The head is written with ffmpeg's 1 ms clock, and the concat does not convert the source's times to it: on a finer
+        // clock the whole copied part was lost and the cut reported done.
+        if (!string.Equals(info.VideoStreams[0].TimeBase, "1/1000", StringComparison.Ordinal))
+        {
+            return TimestampScaleReason;
+        }
+
+        // Refused for an end trim too: its one input seek starts each video track at that track's own next keyframe, so a second
+        // track whose keyframes are elsewhere lost half a second.
+        if (HasManyVideoTracks(info))
+        {
+            return ManyVideoTracksReason;
+        }
+
+        foreach (var path in new[] { sourcePath, outputPath })
+        {
+            var ext = string.IsNullOrWhiteSpace(path) ? string.Empty : Path.GetExtension(path);
+            if (ext.Length > 0 && !MatroskaPictureExtensions.Contains(ext, StringComparer.OrdinalIgnoreCase))
+            {
+                return NameMismatchReason;
+            }
+        }
+
+        return null;
     }
 
     /// <summary>
@@ -304,17 +383,17 @@ public static class SmartCutArgsBuilder
         audioCodec = null;
         reason = null;
 
-        // ffprobe names both .mkv and .webm "matroska,webm". Such a file is refused at the end (MatroskaUnsupportedReason), after
-        // the codecs: a codec Exact cannot reproduce is reported as itself.
-        var matroska = info.Container.Contains("matroska", StringComparison.OrdinalIgnoreCase);
+        // ffprobe names both .mkv and .webm "matroska,webm". Such a file has its own name rule (MatroskaReason), asked after the
+        // codecs: a codec Exact cannot reproduce is reported as itself.
+        var matroska = SplitArgsBuilder.IsMatroskaContainer(info.Container);
 
         // The time base (T-190). Keyframe times and the concat demuxer's inpoint are absolute source timestamps, but the
         // head's -ss is an offset from the format start_time: with a start_time that is not zero (MPEG-TS and AVCHD start
         // near 1.4 s, a negative one is real too) the head and the kept part would overlap by it. Checked on the absolute
         // value, first, because it holds for every codec. The video stream's own start is NOT read: a file whose video
         // starts one AAC frame after its audio (the app's own Join output) joins correctly (SPEC-001 I68). A Matroska/WebM
-        // file is left to the container reason below, which names its file type: an ffmpeg-made one starts below zero
-        // (-21 ms) and would otherwise be told about timestamps.
+        // file is not asked (T-352): every seek of its cut is counted from the format start, and an ffmpeg-made one starts
+        // below zero (-21 ms).
         if (!matroska && info.StartTime.Duration() > StartTimeTolerance)
         {
             reason = NonZeroStartTimeReason;
@@ -367,10 +446,10 @@ public static class SmartCutArgsBuilder
             return false;
         }
 
-        // The container (T-190, second pass; AVI, T-202; ASF, T-337) and the file names (third pass). See MatroskaUnsupportedReason,
-        // AviUnsupportedReason, WmvUnsupportedReason and UnsupportedFileNameReason.
+        // The container (T-190, second pass; AVI, T-202; ASF, T-337; Matroska, T-352) and the file names (third pass). See
+        // MatroskaReason, AviUnsupportedReason, WmvUnsupportedReason and UnsupportedFileNameReason.
         var containerReason = matroska
-            ? MatroskaUnsupportedReason
+            ? MatroskaReason(info, sourcePath, outputPath)
             : string.Equals(info.Container, "avi", StringComparison.OrdinalIgnoreCase)
                 ? AviUnsupportedReason
                 : SplitArgsBuilder.IsAsfContainer(info.Container) ? WmvUnsupportedReason
@@ -457,7 +536,8 @@ public static class SmartCutArgsBuilder
 
         // INPUT seek (T-191): the demuxer jumps to the keyframe before `start`, the decoder drops frames until `start`
         // (accurate_seek is ffmpeg's default), and the output starts at EXACTLY `start` - decoding one GOP at most.
-        args.Raw("-ss", SplitPlanner.ToFfmpegSeconds(start))
+        // ffmpeg counts -ss from the format start_time (T-352): an ffmpeg-made Matroska file starts below zero.
+        args.Raw("-ss", SplitPlanner.ToFfmpegSeconds(info.ToSeekOffset(start)))
             .Input(inputPath)
             .Raw("-t", SplitPlanner.ToFfmpegSeconds(duration))
             .Raw("-map", "0");
@@ -536,25 +616,95 @@ public static class SmartCutArgsBuilder
             .Raw("-f", "concat")
             .Raw("-safe", "0")
             .Input(listFilePath)
-            .Raw("-ss", SplitPlanner.ToFfmpegSeconds(start));
+            .Raw("-ss", SplitPlanner.ToFfmpegSeconds(info.ToSeekOffset(start))); // from the format start_time (T-352)
         if (length is { } l)
         {
             args.Raw("-t", SplitPlanner.ToFfmpegSeconds(l));
         }
 
         args.Input(sourcePath);
-
-        foreach (var stream in info.VideoStreams.Concat(info.AudioStreams).OrderBy(s => s.Index))
-        {
-            var input = stream.IsAudio ? 1 : 0;
-            args.Raw("-map", string.Create(System.Globalization.CultureInfo.InvariantCulture, $"{input}:{stream.Index}"));
-        }
+        MapByIndex(args, info);
 
         return args
             .Raw("-c", "copy")
             .Raw("-copypriorss", "0")
             .Raw("-map_chapters", "-1")
             .Output(outputPath);
+    }
+
+    /// <summary>
+    /// The joint of a Matroska or WebM source (T-352). As <see cref="JointCopy"/>, but the list it reads has NO <c>outpoint</c>
+    /// (<see cref="RenderJointList"/> with no end) and the end is the OUTPUT's <c>-t</c>:
+    ///
+    /// <code>
+    /// -y -f concat -safe 0 -i &lt;list&gt; -ss &lt;start&gt; [-t &lt;length&gt;] -i &lt;source&gt; -map 0:0 -map 1:1 … -c copy -copypriorss 0
+    ///   [-t &lt;length&gt;] [-bsf:v noise=drop=gte((pts-startpts)*tb\,X)] -map_chapters 1 -map_metadata 1 &lt;output&gt;
+    /// </code>
+    ///
+    /// <para>The concat demuxer ends its source leg at the first packet of ANY stream at or past <c>outpoint</c>, the sound it
+    /// reads and nobody maps included, and a Matroska file is read in the order it was written: where sound is stored ahead of
+    /// the picture of the same time (the order MKVToolNix writes), the pictures before the end were never read and the cut was
+    /// reported done without them (measured: 0.5 s lost). The output's <c>-t</c> ends each stream on its own.</para>
+    ///
+    /// <para><paramref name="nextKeyframe"/> is the first keyframe shown at or after the end, when it starts a closed GOP: every
+    /// picture shown from it on is dropped, since <c>-t</c> goes by decoding times ffmpeg has to invent for Matroska, and on a
+    /// burst-style file the next burst's first packets passed them. The chapters and the title come from the source, moved to
+    /// the start of the cut.</para>
+    /// </summary>
+    public static FfmpegArgs MatroskaJointCopy(
+        string listFilePath,
+        string sourcePath,
+        TimeSpan start,
+        TimeSpan? length,
+        MediaInfo info,
+        string outputPath,
+        TimeSpan? nextKeyframe = null)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(listFilePath);
+        ArgumentException.ThrowIfNullOrWhiteSpace(sourcePath);
+        ArgumentException.ThrowIfNullOrWhiteSpace(outputPath);
+        ArgumentNullException.ThrowIfNull(info);
+
+        var args = FfmpegArgs.ForFfmpeg()
+            .Raw("-y")
+            .Raw("-f", "concat")
+            .Raw("-safe", "0")
+            .Input(listFilePath)
+            .Raw("-ss", SplitPlanner.ToFfmpegSeconds(info.ToSeekOffset(start)));
+        if (length is { } l)
+        {
+            args.Raw("-t", SplitPlanner.ToFfmpegSeconds(l));
+        }
+
+        args.Input(sourcePath);
+        MapByIndex(args, info);
+        args.Raw("-c", "copy").Raw("-copypriorss", "0");
+        if (length is { } outputLength)
+        {
+            args.Raw("-t", SplitPlanner.ToFfmpegSeconds(outputLength));
+        }
+
+        if (nextKeyframe is { } next)
+        {
+            args.Raw("-bsf:v", string.Create(
+                System.Globalization.CultureInfo.InvariantCulture,
+                $"noise=drop=gte((pts-startpts)*tb\\,{(next - start - NextGopMargin).TotalSeconds:0.000000})"));
+        }
+
+        return args
+            .Raw("-map_chapters", "1")
+            .Raw("-map_metadata", "1")
+            .Output(outputPath);
+    }
+
+    /// <summary>One <c>-map</c> per picture and sound stream, by index: the picture from input 0, the sound from input 1.</summary>
+    private static void MapByIndex(FfmpegArgs args, MediaInfo info)
+    {
+        foreach (var stream in info.VideoStreams.Concat(info.AudioStreams).OrderBy(s => s.Index))
+        {
+            var input = stream.IsAudio ? 1 : 0;
+            args.Raw("-map", string.Create(System.Globalization.CultureInfo.InvariantCulture, $"{input}:{stream.Index}"));
+        }
     }
 
     /// <summary>
@@ -578,18 +728,29 @@ public static class SmartCutArgsBuilder
     /// <see cref="JoinArgsBuilder.ConcatCopy"/>), so it still satisfies <see cref="JoinArgsBuilder.SatisfiesCopyInvariant"/>.</para>
     /// </summary>
     public static string RenderJointList(
-        string headPath, TimeSpan headDuration, string sourcePath, TimeSpan headEnd, TimeSpan? end)
+        string headPath, TimeSpan headDuration, string sourcePath, TimeSpan headEnd, TimeSpan? end, bool headFromZero = false)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(headPath);
         ArgumentException.ThrowIfNullOrWhiteSpace(sourcePath);
 
-        var lines = new List<string>(5)
+        var lines = new List<string>(6)
         {
             $"file {JoinArgsBuilder.QuoteConcatPath(Path.GetFullPath(headPath))}",
+        };
+
+        // T-352: a Matroska head of one to three pictures starts, as a format, at its first SOUND packet, which the concat takes
+        // off the whole head: the copied part then came up to 68 ms late. Its own zero is where its picture starts.
+        if (headFromZero)
+        {
+            lines.Add("inpoint 0");
+        }
+
+        lines.AddRange(new[]
+        {
             $"duration {SplitPlanner.ToFfmpegSeconds(headDuration)}",
             $"file {JoinArgsBuilder.QuoteConcatPath(Path.GetFullPath(sourcePath))}",
             $"inpoint {SplitPlanner.ToFfmpegSeconds(headEnd)}",
-        };
+        });
 
         if (end is { } e)
         {
@@ -663,7 +824,13 @@ public static class SmartCutArgsBuilder
     /// before it. <c>-t</c> runs from the written seek point to the same end, so it is <paramref name="duration"/> plus what the seek point
     /// was moved back by.</para>
     /// </summary>
-    public static FfmpegArgs EndTrimSeek(string sourcePath, TimeSpan seek, TimeSpan duration, TimeSpan? dropFrom, string outputPath)
+    public static FfmpegArgs EndTrimSeek(
+        string sourcePath,
+        TimeSpan seek,
+        TimeSpan duration,
+        TimeSpan? dropFrom,
+        string outputPath,
+        TimeSpan? nextKeyframe = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(sourcePath);
         ArgumentException.ThrowIfNullOrWhiteSpace(outputPath);
@@ -686,6 +853,12 @@ public static class SmartCutArgsBuilder
         {
             args.Raw("-bsf:v", EndTrimDropFilter(x));
         }
+        else if (nextKeyframe is { } next)
+        {
+            // T-352: ffmpeg has to invent a Matroska file's decoding times, and on a burst-style file the next GOP's first
+            // packets passed -t by them. Everything shown from the next keyframe on is dropped by its presentation time.
+            args.Raw("-bsf:v", NextGopDropFilter(next - written - NextGopMargin));
+        }
 
         return args.Output(outputPath);
     }
@@ -697,6 +870,13 @@ public static class SmartCutArgsBuilder
     public static readonly TimeSpan EndTrimSeekLead = TimeSpan.FromMilliseconds(2);
 
     private const long TicksPerMicrosecond = TimeSpan.TicksPerMillisecond / 1000;
+
+    /// <summary>How far before the next keyframe's presentation time <see cref="NextGopDropFilter"/> starts dropping: past rounding, under a frame.</summary>
+    private static readonly TimeSpan NextGopMargin = TimeSpan.FromMilliseconds(2);
+
+    /// <summary>The <c>noise</c> bitstream filter that drops every picture shown at or after <paramref name="from"/> (T-352), in the output's own times.</summary>
+    internal static string NextGopDropFilter(TimeSpan from) =>
+        string.Create(System.Globalization.CultureInfo.InvariantCulture, $"noise=drop=gte(pts*tb\\,{from.TotalSeconds:0.000000})");
 
     /// <summary>The <c>noise</c> bitstream filter of <see cref="EndTrimSeek"/>: <c>noise=drop=gte((dts-startdts)*tb\,X)</c>, X to six decimals.</summary>
     internal static string EndTrimDropFilter(TimeSpan dropFrom) =>

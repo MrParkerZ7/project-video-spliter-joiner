@@ -530,9 +530,9 @@ public sealed class VideoFrameProbeTests : IDisposable
         var noAnswer = new FrameProbe(H264Aac(), Grid2s(), firstFrame: null, headPackets: null);
         var runnerA = new RecordingFakeRunner();
         var a = await new SmartCutEngine(runnerA, noAnswer).CutAsync(input, S(7.018), null, Path.Combine(_dir, "a.mp4"));
-        a.EffectiveStart.Should().Be(S(7.018));
         Arg(runnerA.Commands[0], "-ss").Should().Be("7.018");
-        a.FellBack.Should().BeFalse("a head whose frames cannot be counted is not called empty");
+        a.FellBack.Should().BeTrue("a head whose frames cannot be read never passes (T-352)");
+        a.FallbackReason.Should().Be(SmartCutEngine.HeadNotFrameExactReason);
 
         var audioOnly = new FrameProbe(H264Aac(video: false), Grid2s(), firstFrame: S(7.033333));
         var b = await new SmartCutEngine(new RecordingFakeRunner(), audioOnly).CutAsync(input, S(7.018), null, Path.Combine(_dir, "b.mp4"));
@@ -546,11 +546,11 @@ public sealed class VideoFrameProbeTests : IDisposable
     [Fact]
     public async Task SmartCutEngine_OnARefusedSource_AsksNoFrameQuestion()
     {
-        var input = Placeholder("clip.mkv");
-        var probe = new FrameProbe(H264Aac("matroska,webm"), Grid2s(), firstFrame: S(7.033333));
+        var input = Placeholder("clip.avi");
+        var probe = new FrameProbe(H264Aac("avi"), Grid2s(), firstFrame: S(7.033333));
         var runner = new RecordingFakeRunner();
 
-        var result = await new SmartCutEngine(runner, probe).CutAsync(input, S(7.018), null, Path.Combine(_dir, "cut.mkv"));
+        var result = await new SmartCutEngine(runner, probe).CutAsync(input, S(7.018), null, Path.Combine(_dir, "cut.avi"));
 
         result.FellBack.Should().BeTrue();
         probe.SnapAsked.Should().BeEmpty();
@@ -835,23 +835,38 @@ public sealed class VideoFrameProbeTests : IDisposable
         result.FellBack.Should().BeFalse();
     }
 
-    // serves-spec: SPEC-001#I46 - what the probe cannot say is not held against the head: no answer for the source (an AVI whose
-    // frame times cannot be told) or for the head leaves the cut as it was.
+    // serves-spec: SPEC-001#I46 - a SOURCE whose frame times cannot be told (an AVI's) is not held against a head that can be read.
     [Trait("serves-spec", "SPEC-001")]
-    [Theory]
-    [InlineData(15, null)]   // the source cannot be read
-    [InlineData(null, 15)]   // the head cannot be read
-    [InlineData(null, null)]
-    public async Task SmartCutEngine_DoesNotCallAHeadWrong_ThatTheProbeCannotCount(int? headFrames, int? sourceFrames)
+    [Fact]
+    public async Task SmartCutEngine_DoesNotCallAHeadWrong_WhenOnlyTheSourceCannotBeRead()
     {
         var input = Placeholder("clip.mp4");
         var output = Path.Combine(_dir, "cut.mp4");
-        var probe = new FrameProbe(H264Aac(), Grid2s(), firstFrame: null, headPackets: headFrames, sourceFrames: sourceFrames);
+        var probe = new FrameProbe(H264Aac(), Grid2s(), firstFrame: null, headPackets: 15, sourceFrames: null);
 
         var result = await new SmartCutEngine(new RecordingFakeRunner(), probe).CutAsync(input, S(7.5), null, output);
 
         result.FellBack.Should().BeFalse();
         File.Exists(output).Should().BeTrue();
+    }
+
+    // serves-spec: SPEC-001#I46 - a head that cannot be read never passes (T-352): a head with no video packet at all answers
+    // null, and it was passed off as a good one, so a cut was reported done with its head missing.
+    [Trait("serves-spec", "SPEC-001")]
+    [Theory]
+    [InlineData(15)]
+    [InlineData(null)]
+    public async Task SmartCutEngine_AHeadThatCannotBeRead_FallsBack(int? sourceFrames)
+    {
+        var input = Placeholder("clip.mp4");
+        var output = Path.Combine(_dir, "cut.mp4");
+        var probe = new FrameProbe(H264Aac(), Grid2s(), firstFrame: null, headPackets: null, sourceFrames: sourceFrames);
+
+        var result = await new SmartCutEngine(new RecordingFakeRunner(), probe).CutAsync(input, S(7.5), null, output);
+
+        result.FellBack.Should().BeTrue();
+        result.FallbackReason.Should().Be(SmartCutEngine.HeadNotFrameExactReason);
+        File.Exists(output).Should().BeFalse();
     }
 
     // serves-spec: SPEC-001#I46 - a head with NO frame keeps its own reason (the picture is gone), and the source is not read for it.
@@ -1037,15 +1052,15 @@ public sealed class VideoFrameProbeTests : IDisposable
 
     // ---- The container gate ---------------------------------------------------------------------------------------------
 
-    // serves-spec: SPEC-001#I45 / SPEC-001#I46 - Matroska and WebM (ffprobe names both "matroska,webm") fall back with a reason
-    // that names the files, before the time base and the codecs: the head file there starts at -21 ms and shifts against
-    // the copied part.
+    // serves-spec: SPEC-001#I45 / SPEC-001#I46 - Matroska and WebM (ffprobe names both "matroska,webm") are cut (T-352), whatever
+    // their format start: an ffmpeg-made one starts below zero, and every seek is counted from that start.
     [Trait("serves-spec", "SPEC-001")]
     [Theory]
     [InlineData("matroska,webm", 0.0)]
     [InlineData("matroska,webm", -0.021)]
+    [InlineData("matroska,webm", 1.4)]
     [InlineData("Matroska,WebM", 0.0)]
-    public void TryResolveEncoders_RefusesMatroskaAndWebm_WithAReasonThatNamesThem(string container, double startTime)
+    public void TryResolveEncoders_AdmitsMatroskaAndWebm_WhateverTheFormatStart(string container, double startTime)
     {
         var info = new MediaInfo(
             S(30), container,
@@ -1053,11 +1068,52 @@ public sealed class VideoFrameProbeTests : IDisposable
             new[] { new StreamInfo(1, "aac", "audio", null, null, null, 48000, 2, "1/1000") },
             S(startTime));
 
-        SmartCutArgsBuilder.TryResolveEncoders(info, out var video, out var audio, out var why).Should().BeFalse();
+        SmartCutArgsBuilder.TryResolveEncoders(info, out var video, out var audio, out var why, "a.MKV", "out.webm").Should().BeTrue(why);
+
+        video.Should().Be("libx264");
+        audio.Should().Be("aac");
+    }
+
+    // serves-spec: SPEC-001#I45 — a Matroska file whose clock is not the head's milliseconds: the concat would read the source's
+    // times on the head's clock and lose the copied part (T-352, measured at a 0.1 ms timestamp scale).
+    [Trait("serves-spec", "SPEC-001")]
+    [Theory]
+    [InlineData("1/10000")]
+    [InlineData("1/90000")]
+    [InlineData(null)]
+    public void TryResolveEncoders_RefusesAMatroskaFileWithAnotherTimestampScale(string? timeBase)
+    {
+        var info = new MediaInfo(
+            S(30), "matroska,webm",
+            new[] { new StreamInfo(0, "h264", "video", 1920, 1080, "yuv420p", null, null, timeBase) },
+            new[] { new StreamInfo(1, "aac", "audio", null, null, null, 48000, 2, timeBase) });
+
+        SmartCutArgsBuilder.TryResolveEncoders(info, out var video, out _, out var why).Should().BeFalse();
 
         video.Should().BeNull();
+        why.Should().Be("frame-exact cutting is not supported yet for this file's timestamp scale");
+    }
+
+    // serves-spec: SPEC-001#I45 / SPEC-001#I46 - a Matroska file with no picture, and one whose name or output name says another
+    // type, fall back with a reason that says which.
+    [Trait("serves-spec", "SPEC-001")]
+    [Theory]
+    [InlineData(false, null, null, "frame-exact cutting is not supported yet for .mka files or other Matroska files with no video")]
+    [InlineData(true, "a.mp4", null, "frame-exact cutting is not supported for a file whose name and contents are different types")]
+    [InlineData(true, "a.mkv", "out.mp4", "frame-exact cutting is not supported for a file whose name and contents are different types")]
+    [InlineData(true, "a.mka", "out.mka", "frame-exact cutting is not supported for a file whose name and contents are different types")]
+    public void TryResolveEncoders_RefusesAMatroskaFileItWasNotMeasuredOn(bool video, string? source, string? output, string reason)
+    {
+        var info = new MediaInfo(
+            S(30), "matroska,webm",
+            video ? new[] { new StreamInfo(0, "h264", "video", 1920, 1080, "yuv420p", null, null, "1/1000") } : Array.Empty<StreamInfo>(),
+            new[] { new StreamInfo(1, "aac", "audio", null, null, null, 48000, 2, "1/1000") });
+
+        SmartCutArgsBuilder.TryResolveEncoders(info, out var encoder, out var audio, out var why, source, output).Should().BeFalse();
+
+        encoder.Should().BeNull();
         audio.Should().BeNull();
-        why.Should().Be("frame-exact cutting is not supported yet for .mkv and .webm files");
+        why.Should().Be(reason);
         why.Should().NotContainAny(new[] { "(", ")" }, "the row warning wraps the reason in parentheses already");
     }
 
@@ -1082,13 +1138,14 @@ public sealed class VideoFrameProbeTests : IDisposable
 
     // serves-spec: SPEC-001#I45 / SPEC-001#I46 - the gate reads FILE NAMES as well as the container (T-190, third pass): the head
     // and final take their container from the OUTPUT extension, so MP4 content named .mkv is refused by its name, and any source
-    // cut into a .mkv/.webm/.mka output is refused by the output's. Matroska names get the Matroska sentence, transport-stream
-    // names the sentence that names them; case does not matter; no name, an empty name and an extension-less name are fine.
+    // that is not Matroska cut into a .mkv/.webm/.mka output is refused by the output's. Matroska names on such a file get the
+    // mismatch sentence (T-352), transport-stream names the sentence that names them; case does not matter; no name, an empty
+    // name and an extension-less name are fine.
     [Trait("serves-spec", "SPEC-001")]
     [Theory]
-    [InlineData("a.mkv", "frame-exact cutting is not supported yet for .mkv and .webm files")]
-    [InlineData("a.WEBM", "frame-exact cutting is not supported yet for .mkv and .webm files")]
-    [InlineData(@"C:\clips\a.b.Mka", "frame-exact cutting is not supported yet for .mkv and .webm files")]
+    [InlineData("a.mkv", "frame-exact cutting is not supported for a file whose name and contents are different types")]
+    [InlineData("a.WEBM", "frame-exact cutting is not supported for a file whose name and contents are different types")]
+    [InlineData(@"C:\clips\a.b.Mka", "frame-exact cutting is not supported for a file whose name and contents are different types")]
     [InlineData("a.ts", "frame-exact cutting is not supported yet for .ts, .m2ts and .mts files or other files whose timestamps do not start at zero")]
     [InlineData("a.M2TS", "frame-exact cutting is not supported yet for .ts, .m2ts and .mts files or other files whose timestamps do not start at zero")]
     [InlineData("a.mts", "frame-exact cutting is not supported yet for .ts, .m2ts and .mts files or other files whose timestamps do not start at zero")]

@@ -535,7 +535,7 @@ public sealed class ExactFallbackRowTests : IDisposable
         vm.ExactCut = true;
 
         vm.PrecisionNote.Should().Be(
-            "Exact — cuts land where you set them (re-encodes ~1s per cut; HEVC, VP8, MPEG-2, Xvid, DivX, .mkv, .webm, .avi, .ts, .m2ts and .mts video still snap to keyframes)");
+            "Exact — cuts land where you set them (re-encodes ~1s per cut; HEVC, VP8, MPEG-2, Xvid, DivX, .avi, .ts, .m2ts and .mts video still snap to keyframes)");
         VideoFileFilter.AcceptVideoFiles(new[] { "clip.mkv", "clip.webm", "clip.avi", "clip.ts", "clip.m2ts", "clip.mts" }).Should().HaveCount(6,
             "the extensions the note names are ones the picker and the drop accept");
     }
@@ -566,12 +566,13 @@ public sealed class ExactFallbackRowTests : IDisposable
     // serves-spec: SPEC-011#I164 / SPEC-001#I45 — the row's gate reads the source's FILE NAME as well as its probed container
     // (T-190, third pass): the engine writes its head and final into the container the OUTPUT extension picks, and a Bulk row's
     // output keeps its source's extension. MP4 content named .mkv (the probe says mov,mp4) is therefore refused before Run, in
-    // the run's own words, exactly as the engine refuses it. Case does not matter; an .mp4 name is untouched.
+    // the run's own words, exactly as the engine refuses it: its name and contents are different types (T-352). Case does not
+    // matter; an .mp4 name is untouched.
     [Trait("serves-spec", "SPEC-011")]
     [Theory]
-    [InlineData("camera.mkv", "frame-exact cutting is not supported yet for .mkv and .webm files")]
-    [InlineData("CAMERA.MKV", "frame-exact cutting is not supported yet for .mkv and .webm files")]
-    [InlineData("clip.webm", "frame-exact cutting is not supported yet for .mkv and .webm files")]
+    [InlineData("camera.mkv", "frame-exact cutting is not supported for a file whose name and contents are different types")]
+    [InlineData("CAMERA.MKV", "frame-exact cutting is not supported for a file whose name and contents are different types")]
+    [InlineData("clip.webm", "frame-exact cutting is not supported for a file whose name and contents are different types")]
     [InlineData("tape.m2ts", "frame-exact cutting is not supported yet for .ts, .m2ts and .mts files or other files whose timestamps do not start at zero")]
     [InlineData("capture.avi", "frame-exact cutting is not supported yet for .avi files")]
     [InlineData("CAPTURE.AVI", "frame-exact cutting is not supported yet for .avi files")]
@@ -595,6 +596,27 @@ public sealed class ExactFallbackRowTests : IDisposable
             row.ExactCutApplies.Should().BeFalse("the run falls back for this file, so the row behaves as Lossless");
             row.Warning.Should().Contain($"{BulkTrimEngine.ExactFallbackPrefix} ({expectedReason}) - cut snapped to the nearest keyframe");
         }
+    }
+
+    // serves-spec: SPEC-011#I164 / SPEC-001#I45 — a real Matroska or WebM row is cut exactly (T-352), whatever its format start:
+    // an ffmpeg-made file starts below zero. Before Run it behaves as an Exact row.
+    [Trait("serves-spec", "SPEC-011")]
+    [Theory]
+    [InlineData("camera.mkv")]
+    [InlineData("clip.WEBM")]
+    public async Task AMatroskaRow_InExact_IsAnExactRow(string fileName)
+    {
+        var (vm, probe, _, _) = Build();
+        vm.ExactCut = true;
+        var path = MakeVideo(fileName);
+        probe.SetContainer(path, "matroska,webm");
+        probe.SetStartTime(path, S(-0.007));
+
+        var row = await AddAsync(vm, probe, path, "h264");
+
+        row.ExactUnavailableReason.Should().BeNull();
+        row.ExactCutApplies.Should().BeTrue();
+        (row.Warning ?? string.Empty).Should().NotContain(BulkTrimEngine.ExactFallbackPrefix);
     }
 
     // serves-spec: SPEC-001#I43 / SPEC-004#I40 — the composition root builds the Exact engine over the SHARED `MediaProbe`, the

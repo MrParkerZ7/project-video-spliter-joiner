@@ -730,11 +730,55 @@ public sealed class SmartCutEndTrimIntegrationTests : IClassFixture<LosslessBoun
         run.ExitCode.Should().Be(0, run.StdErrText);
     }
 
-    // serves-spec: SPEC-001#I71 - a burst source the encoder gate refuses (Matroska, MPEG-TS) never reaches the end trim: FellBack with
-    // the gate's reason, the end snapped, zero runs (unchanged by T-280).
+    // serves-spec: SPEC-001#I71 / I75 - T-352: the Matroska burst source. Its end trim holds the burst's own frames and nothing of
+    // the next one, whose first packets passed -t by the decoding times ffmpeg invents for Matroska (a 1 s cut read 10 s long).
     [Trait("serves-spec", "SPEC-001")]
     [SkippableTheory]
-    [InlineData("burst300mkv")]
+    [InlineData(10.5, 15)]
+    [InlineData(11.5, 30)]
+    [InlineData(19.9, 30)]
+    public async Task AnEndTrim_OfAMatroskaBurstSource_HoldsNothingOfTheNextBurst(double end, int inRange)
+    {
+        RequireBinaries();
+        var src = await _fx.GetAsync("burst300mkv");
+        var probe = Probe();
+        var k = (await probe.GetKeyframesAsync(src)).First(t => t > S(9.9));
+        var dest = Path.Combine(_dir, "t352", $"burst-{end}.mkv");
+
+        var result = await new SmartCutEngine(new FfmpegRunner(Locator()), probe).CutAsync(src, k, S(end), dest);
+
+        result.FellBack.Should().BeFalse(result.FallbackReason);
+        var frames = (await probe.GetVideoFrameTimesAsync(dest, TimeSpan.Zero, S(30)))!;
+        frames.Count.Should().BeInRange(inRange, inRange + 2, "the burst's frames of the range, and at most has_b_frames past it (T-220)");
+        frames[^1].Should().BeLessThan(S(2), "nothing of the burst at 20 s");
+        var wanted = await SmartCutJointTiming.SourceAudioHashesAsync(src, 0, k.TotalSeconds, end);
+        (await SmartCutJointTiming.AudioPacketHashesAsync(dest, 0)).Select(p => p.Hash).Should().Equal(wanted, "the sound is the source's own packets of the range");
+        (await SmartCutJointIntegrity.DecodeAsync(dest)).Lines.Should().BeEmpty();
+    }
+
+    // serves-spec: SPEC-001#I68 - T-352: the same for a Matroska burst source's kept middle, whose joint is a concat: its end is
+    // in the idle stretch, so nothing of the next burst is there.
+    [Trait("serves-spec", "SPEC-001")]
+    [SkippableFact]
+    public async Task AKeptMiddle_OfAMatroskaBurstSource_HoldsNothingOfTheNextBurst()
+    {
+        RequireBinaries();
+        var src = await _fx.GetAsync("burst300mkv");
+        var probe = Probe();
+        var dest = Path.Combine(_dir, "t352", "middle.mkv");
+
+        var result = await new SmartCutEngine(new FfmpegRunner(Locator()), probe).CutAsync(src, S(0.3), S(19.9), dest);
+
+        result.FellBack.Should().BeFalse(result.FallbackReason);
+        var frames = (await probe.GetVideoFrameTimesAsync(dest, TimeSpan.Zero, S(30)))!;
+        frames[^1].Should().BeLessThan(S(12), "the last picture is the second burst's, about 10.6 s into the cut");
+        (await SmartCutJointIntegrity.DecodeAsync(dest)).Lines.Should().BeEmpty();
+    }
+
+    // serves-spec: SPEC-001#I71 - a burst source the encoder gate refuses (MPEG-TS) never reaches the end trim: FellBack with
+    // the gate's reason, the end snapped, zero runs (unchanged by T-280). The Matroska one is cut since T-352.
+    [Trait("serves-spec", "SPEC-001")]
+    [SkippableTheory]
     [InlineData("burst300ts")]
     public async Task ABurstSourceTheGateRefuses_FallsBack_WithNoRun(string shape)
     {
@@ -747,7 +791,7 @@ public sealed class SmartCutEndTrimIntegrationTests : IClassFixture<LosslessBoun
         var result = await new SmartCutEngine(runner, Probe()).CutAsync(src, k, k + S(1.5), Path.Combine(_dir, "t280", "refused" + Path.GetExtension(src)));
 
         result.FellBack.Should().BeTrue();
-        result.FallbackReason.Should().BeOneOf(SmartCutArgsBuilder.MatroskaUnsupportedReason, SmartCutArgsBuilder.NonZeroStartTimeReason);
+        result.FallbackReason.Should().Be(SmartCutArgsBuilder.NonZeroStartTimeReason);
         result.EndSnapped.Should().BeTrue();
         runner.Commands.Should().BeEmpty();
     }

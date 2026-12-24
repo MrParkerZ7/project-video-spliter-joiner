@@ -170,6 +170,7 @@ public sealed class BulkItemViewModel : ObservableObject
         }
 
         Operation = new OperationViewModel();
+        _kindDelay = thumbnailDelay ?? ((wait, ct) => Task.Delay(wait, ct));
 
         IntroEnd = new CutMarkerViewModel(_probe, () => Keyframes, defaultIntro ?? TimeSpan.Zero, snapPending: true);
         IntroEnd.PropertyChanged += OnHandleChanged;
@@ -616,6 +617,8 @@ public sealed class BulkItemViewModel : ObservableObject
 
         // T-345: whether a cut that re-encodes is refused for this source depends on where the intro is, so only the fact is kept here.
         _manyVideoTracks = SmartCutArgsBuilder.HasManyVideoTracks(info);
+        _matroskaSource = info.Container.Contains("matroska", StringComparison.OrdinalIgnoreCase) ? info : null;
+        _matroskaReasons.Clear(); // T-352: a re-probe may be of another file under the same name
 
         // T-196: the start time belongs to the file, not to the Exact verdict: a re-probe that changes it (the file was replaced) moves
         // every chip's seek offset, even when the verdict is the same.
@@ -690,6 +693,14 @@ public sealed class BulkItemViewModel : ObservableObject
         {
             CancelKindQuery();
             SetKeyframeKindReason(SmartCutArgsBuilder.ManyVideoTracksReason);
+            return;
+        }
+
+        // T-352: a Matroska file is also asked about its seek index and its next GOP, whatever its codec and for an end trim
+        // too: the engine's own checks, so the row says before Run what the run would say.
+        if (_matroskaSource is { } matroska && _probe is IVideoFrameProbe matroskaFrames && _probe is ISeekLandingProbe landing)
+        {
+            RefreshMatroskaReason(landing, matroskaFrames, matroska, plan);
             return;
         }
 
@@ -773,11 +784,86 @@ public sealed class BulkItemViewModel : ObservableObject
         }
     }
 
+    /// <summary>
+    /// T-352: the Matroska row's question, <see cref="SmartCutEngine.MatroskaFallbackReasonAsync"/>, latest-wins like the
+    /// keyframe one and debounced like a cut-point picture, so a drag asks once it rests. An answer is kept per cut.
+    /// </summary>
+    private void RefreshMatroskaReason(ISeekLandingProbe landing, IVideoFrameProbe frames, MediaInfo info, SmartCutPlan plan)
+    {
+        var key = (
+            plan.Strategy,
+            plan.Start, // the frame snap the run makes depends on the exact start
+            plan.HeadEnd,
+            plan.End is { } e ? Keyframes.FirstOrDefault(k => k >= e) : (TimeSpan?)null,
+            plan.End is { } end && !SmartCutPlanner.IsOnKeyframe(end, Keyframes) && !(Duration is { } length && end >= length));
+
+        if (_matroskaReasons.TryGetValue(key, out var known))
+        {
+            CancelKindQuery();
+            SetKeyframeKindReason(known);
+            return;
+        }
+
+        if (_matroskaAskedFor == key)
+        {
+            return; // the answer for this cut is on its way
+        }
+
+        CancelKindQuery();
+        var cts = _kindCts = new CancellationTokenSource();
+        _matroskaAskedFor = key;
+        _kindAskedFor = plan.Start; // in flight (IsVerdictPending)
+        _ = AskMatroskaReasonAsync(landing, frames, info, plan, key, cts);
+    }
+
+    private async Task AskMatroskaReasonAsync(
+        ISeekLandingProbe landing,
+        IVideoFrameProbe frames,
+        MediaInfo info,
+        SmartCutPlan plan,
+        (SmartCutStrategy, TimeSpan, TimeSpan?, TimeSpan?, bool) key,
+        CancellationTokenSource cts)
+    {
+        try
+        {
+            string? reason;
+            try
+            {
+                await _kindDelay(KindDebounce, cts.Token).ConfigureAwait(true);
+                reason = await SmartCutEngine.MatroskaFallbackReasonAsync(
+                    landing, frames, Path, info, Keyframes, plan.Start, plan.End, cts.Token).ConfigureAwait(true);
+            }
+            catch (OperationCanceledException)
+            {
+                return;
+            }
+            catch
+            {
+                reason = SmartCutEngine.SeekIndexReason; // a probe that throws cannot say: the engine falls back on that too
+            }
+
+            if (!ReferenceEquals(_kindCts, cts))
+            {
+                return; // superseded by a newer cut, a precision flip or a removal
+            }
+
+            _kindAskedFor = null;
+            _matroskaAskedFor = null;
+            _matroskaReasons[key] = reason;
+            RefreshKeyframeKind();
+        }
+        finally
+        {
+            PublishKindInFlight();
+        }
+    }
+
     private void CancelKindQuery()
     {
         _kindCts?.Cancel();
         _kindCts = null;
         _kindAskedFor = null;
+        _matroskaAskedFor = null;
         _kindUnknownFor = null;
     }
 
@@ -860,6 +946,16 @@ public sealed class BulkItemViewModel : ObservableObject
     private string? _keyframeKindReason;
     private bool _isH264;
     private bool _manyVideoTracks;
+
+    /// <summary>How long a Matroska row's cut rests before its checks are asked (T-352): each is a few ffprobe reads.</summary>
+    private static readonly TimeSpan KindDebounce = TimeSpan.FromMilliseconds(150);
+
+    private readonly Func<TimeSpan, CancellationToken, Task> _kindDelay;
+
+    // T-352: the probed source, kept only for a Matroska file, and what its checks answered.
+    private MediaInfo? _matroskaSource;
+    private (SmartCutStrategy, TimeSpan, TimeSpan?, TimeSpan?, bool)? _matroskaAskedFor;
+    private readonly Dictionary<(SmartCutStrategy, TimeSpan, TimeSpan?, TimeSpan?, bool), string?> _matroskaReasons = new();
 
     // T-196: the format start time its probe reported (about 1.4 s on an MPEG-TS, zero on an ordinary MP4); the chip's seek offset is
     // a keyframe time minus it. Zero until the row is probed (SetSourceMedia).

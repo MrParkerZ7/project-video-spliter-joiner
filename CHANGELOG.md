@@ -14,6 +14,14 @@ goal; `0.1.0` is the first end-to-end, shippable cut.
   are not kept, and a backup file does not carry the history.
 
 ### Changed
+- **An Exact cut now works on `.mkv` and `.webm` files.** Every one of them used to be cut on the nearest keyframe instead.
+  A file is still cut that way, and its row says why, when its seek index does not match its video, when its video has
+  transparency or is lossless or 4:4:4 H.264, when it has two video tracks or no video, or when its name does not match what
+  is inside it (an MP4 renamed `.mkv`). The cut keeps the file's title and the chapters of the part you keep. Before it is
+  kept, the part after the re-encoded start is compared with the original; if they differ, the lossless cut is made
+  instead and the row says so.
+- **An Exact cut is never reported done when its re-encoded start cannot be read;** it falls back to the lossless cut and
+  says so.
 - **An Exact cut now works on more kinds of sound.** A video whose sound is 24-bit or 32-bit PCM (common from cameras),
   big-endian, 8-bit or G.711 PCM, ALAC, DTS, MP2 or IMA ADPCM was turned down with a message about a missing encoder,
   although no sound is encoded; it is now cut exactly. A sound format that cannot be copied safely is named on the row, and

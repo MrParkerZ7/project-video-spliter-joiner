@@ -68,7 +68,7 @@ public interface IMediaProbe
 public sealed record KeyframeScanCall(Task<IReadOnlyList<TimeSpan>> Keyframes, Task Ended);
 
 /// <inheritdoc cref="IMediaProbe" />
-public sealed class MediaProbe : IMediaProbe, IVideoFrameProbe, ISeekLandingProbe, IHeadKeyframeProbe, IClipHeadProbe
+public sealed class MediaProbe : IMediaProbe, IVideoFrameProbe, ISeekLandingProbe, IHeadKeyframeProbe, IClipHeadProbe, ISoundPacketProbe
 {
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
@@ -912,6 +912,54 @@ public sealed class MediaProbe : IMediaProbe, IVideoFrameProbe, ISeekLandingProb
         return inWindow.AsReadOnly();
     }
 
+    /// <inheritdoc />
+    public async Task<IReadOnlyList<TimeSpan>?> GetSoundPacketTimesAsync(
+        string path, int streamIndex, TimeSpan from, TimeSpan to, CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(path) || !File.Exists(path) || from < TimeSpan.Zero || streamIndex < 0)
+        {
+            return null;
+        }
+
+        var interval = string.Create(CultureInfo.InvariantCulture, $"{from.TotalSeconds:0.######}%{to.TotalSeconds:0.######}");
+        var args = FfmpegArgs.ForFfprobe()
+            .Raw(
+                "-v", "error",
+                "-select_streams", streamIndex.ToString(CultureInfo.InvariantCulture),
+                "-read_intervals", interval,
+                "-show_entries", "packet=pts_time",
+                "-print_format", "json")
+            .WithPresentationTimes(path)
+            .Input(path);
+
+        FfprobePacketsRoot? root;
+        try
+        {
+            root = JsonDeserialize<FfprobePacketsRoot>(await _ffprobe.RunJsonAsync(args, ct).ConfigureAwait(false));
+        }
+        catch (Exception ex) when (ex is FfprobeException or JsonException)
+        {
+            return null;
+        }
+
+        var times = new List<TimeSpan>();
+        foreach (var packet in root?.Packets ?? new List<FfprobePacket>())
+        {
+            if (!TryParseSeconds(packet.PtsTime, out var time))
+            {
+                return null;
+            }
+
+            if (time >= from - FrameTimeTolerance && time < to)
+            {
+                times.Add(time);
+            }
+        }
+
+        times.Sort();
+        return times.AsReadOnly();
+    }
+
     /// <summary>How many leading bytes of a keyframe packet are read for its NAL units (parameter sets and SEI come before the slice).</summary>
     private const int KeyframeBytesRead = 16 * 1024;
 
@@ -1517,7 +1565,9 @@ public sealed class MediaProbe : IMediaProbe, IVideoFrameProbe, ISeekLandingProb
             RFrameRate: ParseFrameRate(s.RFrameRate),
             StartTime: startTime,
             VideoDelay: s.HasBFrames,
-            IsCoverPicture: s.Disposition is { AttachedPic: 1 });
+            IsCoverPicture: s.Disposition is { AttachedPic: 1 },
+            HasAlpha: s.Tags?.Any(t => string.Equals(t.Key, "alpha_mode", StringComparison.OrdinalIgnoreCase) && t.Value == "1") == true,
+            Profile: s.Profile);
     }
 
     /// <summary>

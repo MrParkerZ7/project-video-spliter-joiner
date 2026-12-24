@@ -108,8 +108,11 @@ A .NET 8 WPF app that splits and joins video **without re-encoding**. See [READM
   `JoinEngine`: it re-encodes the picture of at most one GOP — the head fragment (requested start → next keyframe), or the
   whole range if it lies inside one GOP (no keyframe between start and end) — and stream-copies the rest; sound is never
   re-encoded (T-331): every track is the source's own packets of the kept range, the concat giving only the picture; a
-  start already on a keyframe, a source whose codecs it cannot reproduce (HEVC), a Matroska/WebM source (by container or by
-  file name, source or output), or a source whose timestamps do not start at zero (MPEG-TS), falls back to the lossless cut; the kept part is read from the source by the concat
+  start already on a keyframe, a source whose codecs it cannot reproduce (HEVC), a file whose name and contents disagree
+  about Matroska, or a source other than Matroska/WebM whose timestamps do not start at zero (MPEG-TS), falls back to the lossless cut; every `-ss` counts from
+  the format start (`MediaInfo.ToSeekOffset`), and on Matroska/WebM each seek is first asked of the demuxer, since a late seek
+  index hands it pictures from before a keyframe (T-352), and a Matroska joint's copied part is compared with the source
+  before the file is kept (`CopiedPartMatchesAsync`: its first decoded pictures and its last second); the kept part is read from the source by the concat
   itself (two ffmpeg runs), and the cut starts on the first video frame at or after the requested time (T-190). The head
   seeks to its keyframe BEFORE it decodes (`-ss` before `-i`, T-191), and each run reports into its own slice of the row's
   fraction (`SmartCutCost`, the one cost function the Bulk Cut batch weight shares): never add the seek back after `-i`. The head is checked against the source (frame count and first frame) and a mismatch falls back
@@ -118,7 +121,8 @@ A .NET 8 WPF app that splits and joins video **without re-encoding**. See [READM
   H.264 file) the copied part is not self-contained, so the cut falls back before anything is written, and the Bulk row asks the
   same question before Run (T-223). Never treat the packet scan's `K` flag as "safe to cut here" for H.264.
   A start on a keyframe with the end inside a GOP is not handed to the lossless cut (it would snap the end): it is an end
-  trim, one stream-copy concat of the source from the keyframe to the end, with no head and no frame question (T-224).
+  trim, one stream-copy run of the source from the keyframe to the end, with no head and no frame question (T-224) - a
+  concat, or one input seek on MP4/MOV (T-280) and on Matroska (T-352).
   Do not add a re-encode branch to `SplitEngine`/`JoinEngine` or another re-encode path.
 - **No auto-detect.** The black/white/scene auto-detect feature was removed (no `Core/Detect`,
   no `SplitPointDetector`, no candidate UI). Do not reintroduce a detect layer or candidate ticks;

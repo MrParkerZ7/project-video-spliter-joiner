@@ -63,9 +63,15 @@ public interface ISmartCutEngine
 /// <c>[head, the source itself with inpoint/outpoint]</c> (<see cref="SmartCutArgsBuilder.RenderJointList"/>), taking the
 /// sound from the source beside it (<see cref="SmartCutArgsBuilder.JointCopy"/>). The kept
 /// part is never copied into a file of its own first, so it is written once, and the joint lands on its boundary frame
-/// with no audio overlap. A source whose format <c>start_time</c> is not zero, or that is Matroska/WebM, is a FALLBACK
-/// (<see cref="SmartCutArgsBuilder.TryResolveEncoders"/>): its keyframe times and the head's <c>-ss</c> offsets would not
-/// coincide, or the head's own timestamps would shift against the copied part.</para>
+/// with no audio overlap. A source whose format <c>start_time</c> is not zero and that is not Matroska/WebM is a FALLBACK
+/// (<see cref="SmartCutArgsBuilder.TryResolveEncoders"/>).</para>
+///
+/// <para><b>Matroska and WebM (T-352, SPEC-001 I45/I46).</b> They are cut like the rest, whatever their format start is: every
+/// input seek is counted from it (<see cref="MediaInfo.ToSeekOffset"/>), the concat's points stay source timestamps, and an
+/// end trim takes its sound from the source (<see cref="SmartCutArgsBuilder.JointCopy"/>), since the concat hands over sound
+/// from before its inpoint. A seek index that points past its keyframes hands the demuxer pictures from before a keyframe,
+/// so before anything is written each seek the cut will make is asked of the demuxer (<see cref="ISeekLandingProbe"/>): one
+/// that does not land on a keyframe where it should is a fall back (<see cref="SeekIndexReason"/>).</para>
 ///
 /// <para><b>The start is snapped to a frame (T-190, SPEC-001 I43).</b> The cut starts at the first source video frame at or
 /// after the requested time (within a few frame intervals: a video gap is a fall back, <see cref="MaxSnapShift"/>), found
@@ -111,6 +117,7 @@ public sealed class SmartCutEngine : ISmartCutEngine
     private readonly IMediaProbe _probe;
     private readonly IVideoFrameProbe? _frames;
     private readonly ISeekLandingProbe? _landing;
+    private readonly ISoundPacketProbe? _sound;
 
     public SmartCutEngine(IFfmpegRunner runner, IMediaProbe probe)
     {
@@ -118,6 +125,7 @@ public sealed class SmartCutEngine : ISmartCutEngine
         _probe = probe ?? throw new ArgumentNullException(nameof(probe));
         _frames = probe as IVideoFrameProbe; // MediaProbe is one; a probe that is not leaves the frame snap and the head check off
         _landing = probe as ISeekLandingProbe; // T-237: and the end trim's inpoint at the keyframe, unverified, as before
+        _sound = probe as ISoundPacketProbe; // T-352: and a Matroska result's sound, unchecked
     }
 
     /// <summary>
@@ -160,7 +168,7 @@ public sealed class SmartCutEngine : ISmartCutEngine
 
         // T-224: a start on a keyframe is a PureCopy whatever the end is, and the lossless cut ends at a keyframe - so with an end
         // inside a GOP it would snap the end the user set. That one case is not handed back: it is the joint without its head.
-        var endTrim = plan.Strategy == SmartCutStrategy.PureCopy && EndIsInsideAGop(plan.End, keyframes, ok.Info.Duration);
+        var endTrim = plan.Strategy == SmartCutStrategy.PureCopy && EndIsInsideAGop(plan.End, keyframes, LatestEnd(ok.Info));
 
         // Already on a keyframe, and so is the end (or there is none): the lossless path yields exactly this - hand back to it
         // rather than re-encoding for no reason.
@@ -180,6 +188,15 @@ public sealed class SmartCutEngine : ISmartCutEngine
             return new SmartCutResult(null, plan.Strategy, FellBack: true, why, TimeSpan.Zero, EndSnapped: endTrim);
         }
 
+        // T-352: a Matroska file is found by its seek index, which can point past its keyframes. Asked of the demuxer before
+        // anything is read through it (the frame snap below is such a read), so the row names the index, not what it broke.
+        var indexed = SplitArgsBuilder.IsMatroskaContainer(ok.Info.Container) ? _landing : null;
+        var requested = start;
+        if (indexed is not null && !await SeekLandsByAsync(indexed, inputPath, start, keyframes, ct).ConfigureAwait(false))
+        {
+            return new SmartCutResult(null, plan.Strategy, FellBack: true, SeekIndexReason, TimeSpan.Zero, EndSnapped: endTrim);
+        }
+
         // T-190: start ON a frame. The first source video frame at or after the request (a frame within a millisecond before
         // it counts as at it) becomes the start BEFORE the head is built, so the head's frame grid is the copied part's.
         // The plan is made again from it: a start within a frame of a keyframe becomes PureCopy (the lossless cut is exact
@@ -196,9 +213,7 @@ public sealed class SmartCutEngine : ISmartCutEngine
             // drop the audio in between, so the request is handed back to the lossless cut with the reason instead.
             if (firstFrame - start > MaxSnapShift(ok.Info))
             {
-                return new SmartCutResult(null, plan.Strategy, FellBack: true,
-                    "the video has no frame within a few frames after the requested time",
-                    TimeSpan.Zero);
+                return new SmartCutResult(null, plan.Strategy, FellBack: true, NoFrameNearReason, TimeSpan.Zero);
             }
 
             start = firstFrame;
@@ -206,7 +221,7 @@ public sealed class SmartCutEngine : ISmartCutEngine
             if (plan.Strategy == SmartCutStrategy.PureCopy)
             {
                 // The snapped start sits on a keyframe: with the end inside a GOP that is an end trim too (T-224).
-                endTrim = EndIsInsideAGop(plan.End, keyframes, ok.Info.Duration);
+                endTrim = EndIsInsideAGop(plan.End, keyframes, LatestEnd(ok.Info));
                 if (!endTrim)
                 {
                     return new SmartCutResult(null, plan.Strategy, FellBack: true,
@@ -214,6 +229,14 @@ public sealed class SmartCutEngine : ISmartCutEngine
                         TimeSpan.Zero);
                 }
             }
+        }
+
+        // T-352: the final plan of a Matroska cut: its seeks, and what an end trim or an open-ended re-encode needs.
+        if (indexed is not null
+            && await MatroskaPlanReasonAsync(indexed, _frames, inputPath, ok.Info, keyframes, plan, endTrim, requested, ct)
+                .ConfigureAwait(false) is { } whyNotHere)
+        {
+            return new SmartCutResult(null, plan.Strategy, FellBack: true, whyNotHere, TimeSpan.Zero, EndSnapped: endTrim);
         }
 
         // T-345: a cut that re-encodes (a head, or a whole range inside one GOP) does it to every video track with the first one's
@@ -232,7 +255,7 @@ public sealed class SmartCutEngine : ISmartCutEngine
         // no head and no joint: its file is the source's own packets from the keyframe, as the lossless cut's is.
         if (plan.Strategy == SmartCutStrategy.HeadReencode
             && _frames is not null
-            && IsH264(ok.Info)
+            && IsH264(ok.Info) // a Matroska file is asked here too, after its index
             && await IsIdrAsync(_frames, inputPath, plan.HeadEnd!.Value, ct).ConfigureAwait(false) is not true)
         {
             return new SmartCutResult(null, plan.Strategy, FellBack: true, NotAnIdrKeyframeReason, TimeSpan.Zero);
@@ -286,14 +309,15 @@ public sealed class SmartCutEngine : ISmartCutEngine
             // --- 1. The re-encoded head fragment (the decode starts at the keyframe before the start: one GOP at most). ---
             var headEnd = plan.Strategy == SmartCutStrategy.HeadReencode
                 ? plan.HeadEnd!.Value
-                : plan.End ?? ok.Info.Duration;
+                : plan.End ?? (SplitArgsBuilder.IsMatroskaContainer(ok.Info.Container) ? plan.Start + OpenEnd : ok.Info.Duration);
+            var headLength = (plan.HeadEnd ?? plan.End ?? ok.Info.Duration) - plan.Start; // what the progress is counted over
 
             var headArgs = SmartCutArgsBuilder.HeadReencode(
                 inputPath, plan.Start, headEnd, ok.Info, vEnc!, headPath);
 
             // ffmpeg's time= counts the head's OUTPUT time, 0 .. HeadEnd - Start.
             var headRun = await _runner.RunAsync(
-                headArgs, headEnd - plan.Start, rowProgress.Slice(0d, headShare), ct).ConfigureAwait(false);
+                headArgs, headLength, rowProgress.Slice(0d, headShare), ct).ConfigureAwait(false);
             if (headRun.ExitCode != 0 || !File.Exists(headPath))
             {
                 // T-331: the output's file type cannot hold one of the source's tracks (E-AC-3 in an .m4v): ffmpeg wrote nothing,
@@ -321,6 +345,12 @@ public sealed class SmartCutEngine : ISmartCutEngine
             // --- 2. No copyable tail (request sits in the final GOP) -> the head IS the output. ---
             if (plan.Strategy == SmartCutStrategy.FullReencode)
             {
+                if (SplitArgsBuilder.IsMatroskaContainer(ok.Info.Container)
+                    && !await SoundStartsOnTimeAsync(inputPath, headPath, plan.Start, ok.Info, ct).ConfigureAwait(false))
+                {
+                    return new SmartCutResult(null, plan.Strategy, FellBack: true, SoundStartReason, TimeSpan.Zero);
+                }
+
                 MoveIntoPlace(headPath, outputPath);
                 rowProgress.Complete();
                 return new SmartCutResult(outputPath, plan.Strategy, false, null, plan.ReencodedDuration, plan.Start);
@@ -338,19 +368,28 @@ public sealed class SmartCutEngine : ISmartCutEngine
             //        the kept range (T-331), all stream copy. The kept bytes are written once, into the final. ---
             var headEndTime = plan.HeadEnd!.Value;
             var listPath = Path.Combine(tempDir, "concat.txt");
+            // T-352: a Matroska list has no outpoint; its end is the output's -t (MatroskaJointCopy says why).
+            var matroska = SplitArgsBuilder.IsMatroskaContainer(ok.Info.Container);
             await File.WriteAllTextAsync(
                 listPath,
-                SmartCutArgsBuilder.RenderJointList(headPath, headEndTime - plan.Start, inputPath, headEndTime, plan.End),
+                SmartCutArgsBuilder.RenderJointList(
+                    headPath, headEndTime - plan.Start, inputPath, headEndTime, matroska ? null : plan.End, headFromZero: matroska),
                 ct).ConfigureAwait(false);
+            var drop = matroska && plan.End is { } cutEnd
+                ? await NextGopStartAsync(_frames, inputPath, ok.Info, keyframes, cutEnd, ct).ConfigureAwait(false)
+                : null;
 
             // ffmpeg's time= counts the concat's output time from the START of the head, so the whole kept range is the total
             // and the head's own part of it (already reported by the head's slice) is where the concat's slice begins.
             var kept = (plan.End ?? ok.Info.Duration) - plan.Start;
             var headFraction = kept > TimeSpan.Zero ? (headEndTime - plan.Start).TotalSeconds / kept.TotalSeconds : 0d;
 
-            var concatArgs = ok.Info.HasAudio
-                ? SmartCutArgsBuilder.JointCopy(listPath, inputPath, plan.Start, plan.End - plan.Start, ok.Info, finalTemp)
-                : JoinArgsBuilder.ConcatCopy(listPath, finalTemp);
+            var concatArgs = matroska
+                ? SmartCutArgsBuilder.MatroskaJointCopy(
+                    listPath, inputPath, plan.Start, plan.End - plan.Start, ok.Info, finalTemp, drop)
+                : ok.Info.HasAudio
+                    ? SmartCutArgsBuilder.JointCopy(listPath, inputPath, plan.Start, plan.End - plan.Start, ok.Info, finalTemp)
+                    : JoinArgsBuilder.ConcatCopy(listPath, finalTemp);
             if (!JoinArgsBuilder.SatisfiesCopyInvariant(concatArgs.ToList()))
             {
                 throw new SplitException(
@@ -363,6 +402,20 @@ public sealed class SmartCutEngine : ISmartCutEngine
             {
                 throw new SplitException(
                     $"Exact cut failed while joining the fragments of '{Path.GetFileName(inputPath)}'.");
+            }
+
+            // T-352: on Matroska the copied part is checked too, as the head is: a file that looks done and is not was found three
+            // ways (sound stored ahead, another timestamp scale, lossless H.264), and each passed a check of the head alone.
+            if (matroska && _frames is not null && ok.Info.HasVideo
+                && !await CopiedPartMatchesAsync(_frames, inputPath, headPath, finalTemp, tempDir, plan, headEndTime, ok.Info, keyframes, ct)
+                    .ConfigureAwait(false))
+            {
+                return new SmartCutResult(null, plan.Strategy, FellBack: true, HeadNotFrameExactReason, TimeSpan.Zero);
+            }
+
+            if (matroska && !await SoundStartsOnTimeAsync(inputPath, finalTemp, plan.Start, ok.Info, ct).ConfigureAwait(false))
+            {
+                return new SmartCutResult(null, plan.Strategy, FellBack: true, SoundStartReason, TimeSpan.Zero);
             }
 
             rowProgress.Reach(1d);
@@ -384,10 +437,169 @@ public sealed class SmartCutEngine : ISmartCutEngine
     /// end of the file is exact: the lossless pass drops a cut only when it is at or past the duration, so an end a few
     /// milliseconds short of it still snaps to a keyframe there.
     /// </summary>
+    private static TimeSpan LatestEnd(MediaInfo info) =>
+        info.Duration > TimeSpan.Zero && SplitArgsBuilder.IsMatroskaContainer(info.Container) && info.StartTime > TimeSpan.Zero
+            ? info.StartTime + info.Duration // a Matroska Duration may be a length, counted from a start above zero (T-352)
+            : info.Duration;
+
     private static bool EndIsInsideAGop(TimeSpan? end, IReadOnlyList<TimeSpan> keyframes, TimeSpan duration) =>
         end is { } e
-        && e < duration
+        && (duration <= TimeSpan.Zero || e < duration) // a file that records no length (T-352): the end asked for is inside it
         && !SmartCutPlanner.IsOnKeyframe(e, keyframes);
+
+    /// <summary>
+    /// Why this Matroska or WebM cut cannot be made exactly, or null (T-352, SPEC-001 I46): the checks the engine makes before
+    /// it writes, on a plan made from <paramref name="start"/>. The Bulk Cut row asks them too, so that before Run it says what
+    /// the run would say. Null for a cut that is the lossless one anyway.
+    /// </summary>
+    public static async Task<string?> MatroskaFallbackReasonAsync(
+        ISeekLandingProbe landing,
+        IVideoFrameProbe frames,
+        string path,
+        MediaInfo info,
+        IReadOnlyList<TimeSpan> keyframes,
+        TimeSpan start,
+        TimeSpan? end,
+        CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(landing);
+        ArgumentNullException.ThrowIfNull(frames);
+        ArgumentNullException.ThrowIfNull(info);
+        ArgumentNullException.ThrowIfNull(keyframes);
+
+        var plan = SmartCutPlanner.Plan(start, end, keyframes);
+        var endTrim = plan.Strategy == SmartCutStrategy.PureCopy && EndIsInsideAGop(plan.End, keyframes, LatestEnd(info));
+        if (plan.Strategy == SmartCutStrategy.PureCopy && !endTrim)
+        {
+            return null;
+        }
+
+        if (!await SeekLandsByAsync(landing, path, plan.Start, keyframes, ct).ConfigureAwait(false))
+        {
+            return SeekIndexReason;
+        }
+
+        // The frame snap the run makes (I43): a start just short of a keyframe becomes it, and the cut another shape.
+        var asked = plan.Start;
+        if (!endTrim
+            && await frames.FirstVideoFrameAtOrAfterAsync(path, asked, ct).ConfigureAwait(false) is { } first
+            && first != asked
+            && (end is not { } last || first < last))
+        {
+            if (first - asked > MaxSnapShift(info))
+            {
+                return NoFrameNearReason;
+            }
+
+            plan = SmartCutPlanner.Plan(first, end, keyframes);
+            endTrim = plan.Strategy == SmartCutStrategy.PureCopy && EndIsInsideAGop(plan.End, keyframes, LatestEnd(info));
+            if (plan.Strategy == SmartCutStrategy.PureCopy && !endTrim)
+            {
+                return null;
+            }
+        }
+
+        if (await MatroskaPlanReasonAsync(landing, frames, path, info, keyframes, plan, endTrim, asked, ct).ConfigureAwait(false)
+            is { } reason)
+        {
+            return reason;
+        }
+
+        // The keyframe the head ends on (T-223), which the engine asks of every container.
+        return plan.Strategy == SmartCutStrategy.HeadReencode
+            && IsH264(info)
+            && await IsIdrAsync(frames, path, plan.HeadEnd!.Value, ct).ConfigureAwait(false) is not true
+                ? NotAnIdrKeyframeReason
+                : null;
+    }
+
+    /// <summary>
+    /// The checks of a Matroska plan after its start is final: a start the snap moved is asked again, the keyframe the copied
+    /// part (or the end trim) starts at must be where a seek to it lands, and an end trim's next GOP must be closed.
+    /// <paramref name="askedStart"/> is the start a seek was already asked about.
+    /// </summary>
+    private static async Task<string?> MatroskaPlanReasonAsync(
+        ISeekLandingProbe landing,
+        IVideoFrameProbe? frames,
+        string path,
+        MediaInfo info,
+        IReadOnlyList<TimeSpan> keyframes,
+        SmartCutPlan plan,
+        bool endTrim,
+        TimeSpan askedStart,
+        CancellationToken ct)
+    {
+        if ((plan.Start != askedStart && !await SeekLandsByAsync(landing, path, plan.Start, keyframes, ct).ConfigureAwait(false))
+            || (endTrim && !await SeekLandsOnAsync(landing, path, NearestKeyframe(plan, keyframes), ct).ConfigureAwait(false))
+            || (plan.Strategy == SmartCutStrategy.HeadReencode
+                && !await SeekLandsOnAsync(landing, path, plan.HeadEnd!.Value, ct).ConfigureAwait(false)))
+        {
+            return SeekIndexReason;
+        }
+
+        // A Matroska end trim drops everything shown from the next keyframe on. Behind a keyframe that is not an IDR (an open
+        // GOP) pictures shown before it need it, so such a file is not trimmed there.
+        if (endTrim && frames is not null && await NextGopStartAsync(frames, path, info, keyframes, plan.End!.Value, ct).ConfigureAwait(false) is null
+            && KeyframeAtOrAfter(plan.End!.Value, keyframes) is not null)
+        {
+            return NotAnIdrKeyframeReason;
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// The keyframe from which a Matroska cut ending at <paramref name="end"/> may drop every picture: the first one shown at
+    /// or after the end, when it starts a closed GOP (an H.264 one must be an IDR). Null when there is none, or it is not.
+    /// </summary>
+    private static async Task<TimeSpan?> NextGopStartAsync(
+        IVideoFrameProbe? frames, string path, MediaInfo info, IReadOnlyList<TimeSpan> keyframes, TimeSpan end, CancellationToken ct)
+    {
+        if (KeyframeAtOrAfter(end, keyframes) is not { } following)
+        {
+            return null;
+        }
+
+        return frames is not null && IsH264(info) && await IsIdrAsync(frames, path, following, ct).ConfigureAwait(false) is not true
+            ? null
+            : following;
+    }
+
+    /// <summary>The first keyframe of the list shown at or after <paramref name="time"/>, or null when the list holds none.</summary>
+    private static TimeSpan? KeyframeAtOrAfter(TimeSpan time, IReadOnlyList<TimeSpan> keyframes)
+    {
+        foreach (var keyframe in keyframes)
+        {
+            if (keyframe >= time)
+            {
+                return keyframe;
+            }
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// True when a seek aimed at <paramref name="time"/> lands on a keyframe shown no later than it (or on the file's first
+    /// keyframe, when <paramref name="time"/> is before that): what an input seek needs to decode from, and what the reads of
+    /// frame times need to see every frame from there on (T-352). A probe that cannot say, or a first packet that is not a
+    /// keyframe, is not true.
+    /// </summary>
+    private static async Task<bool> SeekLandsByAsync(
+        ISeekLandingProbe probe, string path, TimeSpan time, IReadOnlyList<TimeSpan> keyframes, CancellationToken ct)
+    {
+        var latest = keyframes.Count > 0 && keyframes[0] > time ? keyframes[0] : time;
+        return await SeekAim.LandingAsync(probe, path, time, ct).ConfigureAwait(false) is { } landed
+            && landed <= latest + SeekAim.LandingTolerance;
+    }
+
+    /// <summary>
+    /// True when a seek aimed at <paramref name="keyframe"/> lands on it (T-352). The Bulk Cut row asks it too, so that before Run
+    /// it names a bad seek index and not the keyframe question the same index left unanswered.
+    /// </summary>
+    public static async Task<bool> SeekLandsOnAsync(ISeekLandingProbe probe, string path, TimeSpan keyframe, CancellationToken ct) =>
+        await SeekAim.LandingAsync(probe, path, keyframe, ct).ConfigureAwait(false) is { } landed
+        && (landed - keyframe).Duration() <= SeekAim.LandingTolerance;
 
     /// <summary>
     /// A cut that starts on a keyframe and ends inside a GOP (T-224, SPEC-001 I71): the Exact joint without its head, a stream copy of the
@@ -428,11 +640,17 @@ public sealed class SmartCutEngine : ISmartCutEngine
         var rowProgress = new RowProgress(progress);
 
         var bound = landsOnKeyframe ? await AskEndTrimBoundAsync(inputPath, info, inpoint, keyframes, end, ct).ConfigureAwait(false) : null;
-        if (bound is not null)
+
+        // T-352: a Matroska end trim is one input seek too, with no bound. The concat of an H.264 one held three sound packets from
+        // before the start and showed the picture 53 to 75 ms late.
+        var matroska = SplitArgsBuilder.IsMatroskaContainer(info.Container);
+        if (bound is not null || matroska)
         {
             // T-280: -ss the keyframe minus the format start (I16), 2 ms early and floored to the microsecond (the builder's lead, review
             // rounds 1 and 2), -t to the same end (I17), the latch from the probe. The progress total and the reported start stay the keyframe's.
-            var seek = SmartCutArgsBuilder.EndTrimSeek(inputPath, info.ToSeekOffset(inpoint), end - inpoint, bound.DropFrom, finalTemp);
+            var next = matroska && KeyframeAtOrAfter(end, keyframes) is { } following ? info.ToSeekOffset(following) : (TimeSpan?)null;
+            var seek = SmartCutArgsBuilder.EndTrimSeek(
+                inputPath, info.ToSeekOffset(inpoint), end - inpoint, bound?.DropFrom, finalTemp, next);
             if (!SplitArgsBuilder.SatisfiesCopyInvariant(seek.ToList()))
             {
                 throw new SplitException(
@@ -440,8 +658,13 @@ public sealed class SmartCutEngine : ISmartCutEngine
             }
 
             await RunEndTrimAsync(seek, inputPath, end - inpoint, rowProgress, ct).ConfigureAwait(false);
-            if (await HasPictureAsync(finalTemp, ct).ConfigureAwait(false))
+            if (await HasPictureAsync(finalTemp, unreadableIsEmpty: matroska, ct).ConfigureAwait(false))
             {
+                if (matroska && !await SoundStartsOnTimeAsync(inputPath, finalTemp, inpoint, info, ct).ConfigureAwait(false))
+                {
+                    return new SmartCutResult(null, plan.Strategy, FellBack: true, SoundStartReason, TimeSpan.Zero, EndSnapped: true);
+                }
+
                 rowProgress.Reach(1d);
                 MoveIntoPlace(finalTemp, outputPath);
                 rowProgress.Complete();
@@ -452,6 +675,11 @@ public sealed class SmartCutEngine : ISmartCutEngine
             // anything else that leaves the video out): never moved into place. It is swept, and the cut is today's concat below, like any
             // cut off the route.
             File.Delete(finalTemp);
+            if (matroska)
+            {
+                // T-352: the concat is not the way back for a Matroska file (its picture starts late).
+                return new SmartCutResult(null, plan.Strategy, FellBack: true, SeekNotExactReason, TimeSpan.Zero, EndSnapped: true);
+            }
         }
 
         // T-237: the list's inpoint is where a seek lands on the keyframe, asked of the demuxer before (ResolveEndTrimInpointAsync): the
@@ -459,6 +687,7 @@ public sealed class SmartCutEngine : ISmartCutEngine
         // inpoint makes to the file's timestamps moves nothing else. The progress total and the reported start stay the keyframe's.
         var listPath = Path.Combine(tempDir, "concat.txt");
         await File.WriteAllTextAsync(listPath, SmartCutArgsBuilder.RenderEndTrimList(inputPath, listInpoint, end), ct).ConfigureAwait(false);
+
         await RunEndTrimAsync(JoinArgsBuilder.ConcatCopy(listPath, finalTemp), inputPath, end - inpoint, rowProgress, ct).ConfigureAwait(false);
 
         rowProgress.Reach(1d);
@@ -493,7 +722,7 @@ public sealed class SmartCutEngine : ISmartCutEngine
     /// no video stream (only the sound was kept) and one whose video stream holds no packet are not; frame times the probe cannot read are
     /// not called missing, the stream being there. Two ffprobe reads of the output's header and its first packets.
     /// </summary>
-    private async Task<bool> HasPictureAsync(string output, CancellationToken ct)
+    private async Task<bool> HasPictureAsync(string output, bool unreadableIsEmpty, CancellationToken ct)
     {
         if (await _probe.ProbeAsync(output, ct).ConfigureAwait(false) is not ProbeResult.ProbeSucceeded { Info.HasVideo: true })
         {
@@ -506,7 +735,8 @@ public sealed class SmartCutEngine : ISmartCutEngine
         }
 
         var frames = await _frames.GetVideoFrameTimesAsync(output, TimeSpan.Zero, PictureCheckWindow, ct).ConfigureAwait(false);
-        return frames is null || frames.Count > 0;
+        // T-352: a Matroska file with a video track and no packet in it answers null, so there null is no picture.
+        return frames is null ? !unreadableIsEmpty : frames.Count > 0;
     }
 
     /// <summary>The keyframe an end trim starts on: the nearest one in the plan's list (within the planner's 10 ms of the request).</summary>
@@ -605,6 +835,22 @@ public sealed class SmartCutEngine : ISmartCutEngine
     internal const string TrackNotHeldReason = "frame-exact cutting is not supported for a track this file type cannot hold";
 
     /// <summary>
+    /// Why a Matroska or WebM cut is not made when a seek does not land where the cut needs it (T-352, SPEC-001 I46): the file's
+    /// seek index points past its keyframes. No parentheses and no internal terms beyond the index (the row warning wraps the
+    /// reason in its own parentheses and the user reads it).
+    /// </summary>
+    public const string SeekIndexReason = "frame-exact cutting is not supported for a file whose seek index does not match its video";
+
+    /// <summary>
+    /// The length of a re-encode with no end on a Matroska source (T-352): far past any file, so it runs to the last picture.
+    /// A Matroska Duration may be a length rather than the end time, or be missing, and a re-encode up to it lost the tail.
+    /// </summary>
+    private static readonly TimeSpan OpenEnd = TimeSpan.FromDays(1);
+
+    /// <summary>Why a start with no video frame near it is not used (T-190). No parentheses.</summary>
+    internal const string NoFrameNearReason = "the video has no frame within a few frames after the requested time";
+
+    /// <summary>
     /// Why a head with no video frame is not used (T-190): the concat would take its streams from an audio-only file and drop
     /// the source's video, and the file would be Done and have no picture. No parentheses (the row warning wraps the reason).
     /// </summary>
@@ -646,7 +892,8 @@ public sealed class SmartCutEngine : ISmartCutEngine
 
     /// <summary>
     /// The end-to-end check of the head the engine wrote (T-191, SPEC-001 I46): its frames against the source's. Null when the head
-    /// passes or the probe cannot say; otherwise the reason it is not used.
+    /// passes, or when the SOURCE's frames cannot be told; otherwise the reason it is not used. A head that cannot be read never
+    /// passes (T-352): a head with no video packet at all reads as that.
     ///
     /// <para>The input seek lands on the key frame before the Start by its DECODING time and decodes from there. Where that key
     /// frame has leading pictures - B-frames displayed before it that need the GOP before it (an open GOP, MPEG-4 part 2 with
@@ -664,7 +911,7 @@ public sealed class SmartCutEngine : ISmartCutEngine
         var head = await frames.GetVideoFrameTimesAsync(headPath, TimeSpan.Zero, headEnd - start + HeadReadSlack, ct).ConfigureAwait(false);
         if (head is null)
         {
-            return null; // the head's frames cannot be told apart: not called wrong
+            return HeadNotFrameExactReason; // a head that cannot be read is not passed (T-352)
         }
 
         if (head.Count == 0)
@@ -684,6 +931,185 @@ public sealed class SmartCutEngine : ISmartCutEngine
 
         var source = await frames.GetVideoFrameTimesAsync(sourcePath, start, headEnd, ct).ConfigureAwait(false);
         return source is not null && source.Count != head.Count ? HeadNotFrameExactReason : null;
+    }
+
+    /// <summary>Why a Matroska result whose sound does not begin where it should is not used (T-352). No parentheses.</summary>
+    internal const string SoundStartReason = "frame-exact cutting cannot keep the sound from the start for this file";
+
+    /// <summary>How far before the start the source's sound is read from, to find packets stored ahead of their picture.</summary>
+    private static readonly TimeSpan SoundReadBack = TimeSpan.FromSeconds(5);
+
+    /// <summary>
+    /// True when every sound track of a written Matroska file begins where the source's does (T-352): its first packet, counted
+    /// from the file's first picture, is within a packet and a half of the source's first packet at or after
+    /// <paramref name="start"/>, counted from the start. A Matroska seek lands on the picture's cluster, and sound stored ahead
+    /// of the picture sits before it: up to 1.3 s was left out of a cut reported done. True when the probe cannot be asked
+    /// about sound (a test's fake); false when it can and either file cannot be read.
+    /// </summary>
+    private async Task<bool> SoundStartsOnTimeAsync(string sourcePath, string outputPath, TimeSpan start, MediaInfo info, CancellationToken ct)
+    {
+        if (_sound is null || _frames is null || !info.HasAudio)
+        {
+            return true;
+        }
+
+        var picture = await _frames.GetVideoFrameTimesAsync(outputPath, TimeSpan.Zero, TimeSpan.FromSeconds(1), ct).ConfigureAwait(false);
+        if (picture is not { Count: > 0 })
+        {
+            return false;
+        }
+
+        var from = start > SoundReadBack ? start - SoundReadBack : TimeSpan.Zero;
+        for (var i = 0; i < info.AudioStreams.Count; i++)
+        {
+            var index = info.AudioStreams[i].Index;
+            var source = await _sound.GetSoundPacketTimesAsync(sourcePath, index, from, start + TimeSpan.FromSeconds(2), ct).ConfigureAwait(false);
+            if (source is null)
+            {
+                return false;
+            }
+
+            var wanted = source.Where(t => t >= start - TimeSpan.FromMilliseconds(1)).Take(2).ToList();
+            if (wanted.Count == 0)
+            {
+                continue; // the track has no sound here
+            }
+
+            // The written file keeps the source's stream layout, so the track has the source's index.
+            var written = await _sound.GetSoundPacketTimesAsync(outputPath, index, TimeSpan.Zero, SoundReadBack, ct).ConfigureAwait(false);
+            if (written is not { Count: > 0 })
+            {
+                return false;
+            }
+
+            var packet = wanted.Count > 1 ? wanted[1] - wanted[0] : TimeSpan.FromMilliseconds(40);
+            var late = written[0] - picture[0] - (wanted[0] - start);
+            if (late > (packet * 1.5) + TimeSpan.FromMilliseconds(2))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /// <summary>How many pictures after the joint are decoded and compared with the source's (<see cref="CopiedPartMatchesAsync"/>).</summary>
+    private const int JointFramesCompared = 5;
+
+    /// <summary>
+    /// The check of a written Matroska joint (T-352, SPEC-001 I46). Two questions, each of the final file against the source:
+    ///
+    /// <para><b>The pictures after the joint decode to the source's.</b> The final is decoded from its start, through the head,
+    /// since a head's parameters can spoil what follows it only for a reader that came through them; the source is decoded
+    /// from the keyframe the copied part starts at.</para>
+    ///
+    /// <para><b>The end is there, and on time.</b> Every picture of the source's last second before the end (from the last
+    /// keyframe on for a cut with no end) has a picture in the final at the same time counted from the start.</para>
+    ///
+    /// <para>False also when either file cannot be read: what cannot be checked is not reported done.</para>
+    /// </summary>
+    private async Task<bool> CopiedPartMatchesAsync(
+        IVideoFrameProbe frames,
+        string sourcePath,
+        string headPath,
+        string finalPath,
+        string tempDir,
+        SmartCutPlan plan,
+        TimeSpan headEnd,
+        MediaInfo info,
+        IReadOnlyList<TimeSpan> keyframes,
+        CancellationToken ct)
+    {
+        // The copied pictures keep their own times, rounded to Matroska's millisecond, so half a frame of a sparse file's
+        // average rate would be far too loose.
+        var rate = info.VideoStreams[0].FrameRate;
+        var tolerance = rate is { } fps && double.IsFinite(fps) && fps > 0
+            ? TimeSpan.FromSeconds(Math.Clamp(0.5 / fps, 0.002, 0.01))
+            : TimeSpan.FromSeconds(0.01);
+
+        // The end. It is read from a second before the end, or from the last keyframe before it when that is earlier, so a
+        // picture that stops well before the end still has something to be compared.
+        var until = plan.End ?? headEnd + OpenEnd;
+        var lastKeyframe = keyframes.Where(k => k < until).DefaultIfEmpty(headEnd).Max();
+        var from = plan.End is { } end && end - TimeSpan.FromSeconds(1) < lastKeyframe ? end - TimeSpan.FromSeconds(1) : lastKeyframe;
+        from = from > headEnd ? from : headEnd;
+        var wanted = await frames.GetVideoFrameTimesAsync(sourcePath, from, until, ct).ConfigureAwait(false);
+        var first = await frames.GetVideoFrameTimesAsync(finalPath, TimeSpan.Zero, TimeSpan.FromSeconds(1), ct).ConfigureAwait(false);
+        if (wanted is null || first is not { Count: > 0 })
+        {
+            return false;
+        }
+
+        var back = from - plan.Start - TimeSpan.FromSeconds(1);
+        var got = await frames.GetVideoFrameTimesAsync(
+            finalPath, back > TimeSpan.Zero ? back : TimeSpan.Zero, OpenEnd, ct).ConfigureAwait(false);
+        if (got is null)
+        {
+            return false;
+        }
+
+        var at = 0;
+        foreach (var picture in wanted)
+        {
+            var time = first[0] + (picture - plan.Start);
+            while (at < got.Count && got[at] < time - tolerance)
+            {
+                at++;
+            }
+
+            if (at >= got.Count || got[at] > time + tolerance)
+            {
+                return false;
+            }
+        }
+
+        // The pictures after the joint.
+        var head = await frames.GetVideoFrameTimesAsync(headPath, TimeSpan.Zero, OpenEnd, ct).ConfigureAwait(false);
+        var copied = await frames.GetVideoFrameTimesAsync(
+            sourcePath, headEnd, plan.End is { } last && last < headEnd + TimeSpan.FromSeconds(1) ? last : headEnd + TimeSpan.FromSeconds(1), ct)
+            .ConfigureAwait(false);
+        if (head is null || copied is null)
+        {
+            return false;
+        }
+
+        var count = Math.Min(JointFramesCompared, copied.Count);
+        if (count == 0)
+        {
+            return true; // nothing is copied before the end
+        }
+
+        var seek = info.ToSeekOffset(headEnd) - TimeSpan.FromMilliseconds(1);
+        var source = await PictureHashesAsync(
+            sourcePath, seek > TimeSpan.Zero ? seek : TimeSpan.Zero, count, Path.Combine(tempDir, "source.md5"), ct).ConfigureAwait(false);
+        var written = await PictureHashesAsync(
+            finalPath, null, head.Count + count, Path.Combine(tempDir, "final.md5"), ct).ConfigureAwait(false);
+        return source.Count == count && written.Count == head.Count + count && written.Skip(head.Count).SequenceEqual(source);
+    }
+
+    /// <summary>The md5 of each of the first <paramref name="count"/> pictures of the first video stream, from <paramref name="seek"/>.</summary>
+    private async Task<IReadOnlyList<string>> PictureHashesAsync(
+        string path, TimeSpan? seek, int count, string listPath, CancellationToken ct)
+    {
+        var args = FfmpegArgs.ForFfmpeg().Raw("-y", "-v", "error", "-noautorotate");
+        if (seek is { } from)
+        {
+            args.Raw("-ss", SplitPlanner.ToFfmpegSeconds(from));
+        }
+
+        args.Input(path)
+            .Raw("-map", "0:v:0", "-frames:v", count.ToString(System.Globalization.CultureInfo.InvariantCulture))
+            .Raw("-fps_mode", "passthrough", "-f", "framemd5");
+        var run = await _runner.RunAsync(args.Output(listPath), null, null, ct).ConfigureAwait(false);
+        if (run.ExitCode != 0 || !File.Exists(listPath))
+        {
+            return Array.Empty<string>();
+        }
+
+        return (await File.ReadAllLinesAsync(listPath, ct).ConfigureAwait(false))
+            .Where(line => line.Length > 0 && line[0] != '#')
+            .Select(line => line[(line.LastIndexOf(',') + 1)..].Trim())
+            .ToList();
     }
 
     /// <summary>How far past its length the head is read for its frames (<see cref="CheckHeadAsync"/>).</summary>

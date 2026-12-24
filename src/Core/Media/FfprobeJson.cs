@@ -36,6 +36,10 @@ internal sealed class FfprobeStream
     [JsonPropertyName("codec_name")]
     public string? CodecName { get; set; }
 
+    // T-352: an H.264 lossless stream reports the High 4:4:4 Predictive profile.
+    [JsonPropertyName("profile")]
+    public string? Profile { get; set; }
+
     [JsonPropertyName("codec_type")]
     public string? CodecType { get; set; }
 
@@ -78,6 +82,10 @@ internal sealed class FfprobeStream
 
     [JsonPropertyName("start_time")]
     public string? StartTime { get; set; }
+
+    // T-352: a VP9 .webm with transparency carries the tag alpha_mode 1.
+    [JsonPropertyName("tags")]
+    public Dictionary<string, string>? Tags { get; set; }
 }
 
 internal sealed class FfprobeDisposition

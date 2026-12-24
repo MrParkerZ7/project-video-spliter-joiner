@@ -39,7 +39,9 @@ public sealed class SmartCutJointTimingIntegrationTests : IDisposable
     private const string StartTimeReason =
         "frame-exact cutting is not supported yet for .ts, .m2ts and .mts files or other files whose timestamps do not start at zero";
 
-    private const string MatroskaReason = "frame-exact cutting is not supported yet for .mkv and .webm files";
+    private const string NameMismatchReason = "frame-exact cutting is not supported for a file whose name and contents are different types";
+
+    private const string SeekIndexReason = "frame-exact cutting is not supported for a file whose seek index does not match its video";
 
     private readonly ITestOutputHelper _output;
     private readonly string _dir;
@@ -131,7 +133,9 @@ public sealed class SmartCutJointTimingIntegrationTests : IDisposable
 
         // Audio runs on across the joint.
         m.AudioNotIncreasing.Should().Be(0, "audio timestamps increase strictly across the joint");
-        Math.Abs(m.AudioWorstGap).Should().BeLessThanOrEqualTo(ExactTolerance, "no audio gap or overlap across the joint longer than 1 ms");
+        // Matroska counts time in whole milliseconds, so two packets that run on read as up to 1 ms apart or over (T-352).
+        var gapTolerance = Path.GetExtension(cut.Dest) is ".mkv" or ".webm" ? ExactTolerance + 1e-6 : ExactTolerance;
+        Math.Abs(m.AudioWorstGap).Should().BeLessThanOrEqualTo(gapTolerance, "no audio gap or overlap across the joint longer than 1 ms");
 
         // A full -v error decode prints no line, the null muxer's own included.
         m.DecodeLines.Should().Be(0, "a full decode of the final prints no line (the shipped engine printed non monotonically increasing dts lines)");
@@ -158,8 +162,10 @@ public sealed class SmartCutJointTimingIntegrationTests : IDisposable
                 "audio-minus-video equals the source's within one AAC frame, lower by the overrun at most");
         }
 
-        // Run shape: head, then one concat that reads the source itself; no tail file is ever written.
-        cut.Runner.Commands.Should().HaveCount(2, "a head re-encode is the head encode and one concat");
+        // Run shape: head, then one concat that reads the source itself; no tail file is ever written. A Matroska joint is then
+        // checked (T-352): two short decodes, of the source and of the written file.
+        var matroska = Path.GetExtension(cut.Dest) is ".mkv" or ".webm";
+        cut.Runner.Commands.Should().HaveCount(matroska ? 4 : 2, "a head re-encode is the head encode and one concat");
         cut.Runner.TempDirListings.SelectMany(l => l).Should().NotContain(n => n.StartsWith("tail.", StringComparison.Ordinal),
             "the kept part is read from the source by the concat, never copied into a tail first");
         cut.Runner.ConcatLists.Should().ContainSingle();
@@ -689,45 +695,376 @@ public sealed class SmartCutJointTimingIntegrationTests : IDisposable
         await AssertJointAsync(cut, "video-late mp4");
     }
 
-    // serves-spec: SPEC-001#I45 / SPEC-001#I46 / SPEC-001#I68 - Matroska and WebM fall back, whatever their format start_time.
-    // T-190 measured a joint 21 ms early with an AAC overlap; T-344 measured it again with the head's sound copied, and on a file
-    // whose format starts at 0 the joint is on time. It stays refused for what still fails: a format that starts below zero (every
-    // ffmpeg-made file: the H.264 + AAC head falls back, an Opus result is a sound packet off), an H.264 end trim (three sound
-    // packets from before the start, the picture 53-75 ms late), and a seek index later than the keyframes (a VP9 cut reported
-    // done with its head missing, or with 1.7 s of extra sound).
+    // ---- T-352: Matroska and WebM -------------------------------------------------------------------------------------
+
+    // serves-spec: SPEC-001#I68 — a Matroska file whose sound is stored ahead of its picture (MKVToolNix's order, and further).
+    // The concat's outpoint ended the source leg at the first SOUND packet past the end, before the pictures stored after it:
+    // up to half a second was missing from a cut reported done, with a silent decode. Every picture of the range is there.
     [Trait("serves-spec", "SPEC-001")]
     [SkippableTheory]
-    [InlineData("remuxed-from-mp4")]
-    [InlineData("encoded-as-mkv")]
-    public async Task AnExactCut_OnAMatroskaSource_FallsBackWithTheContainerReason_AndRunsNothing(string shape)
+    [InlineData(0, 8.34)]
+    [InlineData(0, 8.51)]
+    [InlineData(500, 8.34)]
+    [InlineData(500, 9.3)]
+    public async Task AnExactCut_OfAMatroskaFileThatStoresItsSoundAhead_KeepsEveryPictureBeforeTheEnd(int leadMs, double end)
     {
         RequireBinaries();
-        string source;
-        if (shape == "encoded-as-mkv")
+        var plain = await MakeCodecSourceAsync(_dir, "plain.mkv", "-c:v libx264 -preset veryfast -bf 3 -sc_threshold 0", "yuv420p", "aac");
+        var src = Path.Combine(_dir, "ahead.mkv");
+        var bytes = File.ReadAllBytes(plain);
+        MatroskaInterleave.SoundAhead(bytes, leadMs).Should().BeGreaterThan(0, "the fixture's blocks have to move for the case to be one");
+        File.WriteAllBytes(src, bytes);
+
+        var cut = await CutAsync(src, 3.3, end, "ahead-cut.mkv");
+
+        cut.Result.FellBack.Should().BeFalse(cut.Result.FallbackReason);
+        var probe = Probe();
+        var wanted = (await probe.GetVideoFrameTimesAsync(src, S(cut.EffectiveStart), S(end)))!;
+        var got = (await probe.GetVideoFrameTimesAsync(cut.Dest, TimeSpan.Zero, S(end + 3)))!;
+        var missing = wanted.Where(w => !got.Any(g => Math.Abs((g - (w - S(cut.EffectiveStart))).TotalSeconds) < 0.005)).ToList();
+        missing.Should().BeEmpty("every picture of [Start, End) is in the result");
+        got.Count.Should().BeInRange(wanted.Count, wanted.Count + await HasBFramesAsync(src), "and at most has_b_frames past the end (T-220)");
+        await AssertSoundIsTheSourcesAsync(cut, track: 0);
+        (await SmartCutJointIntegrity.DecodeAsync(cut.Dest)).Lines.Should().BeEmpty();
+    }
+
+    // serves-spec: SPEC-001#I68 — a start one to three frames before a keyframe: the head holds so few pictures that its format
+    // starts at its first SOUND packet, and the concat took that off the head, so the whole copied part came late against the
+    // sound (68 ms with FLAC).
+    [Trait("serves-spec", "SPEC-001")]
+    [SkippableTheory]
+    [InlineData("flac", 7.9)]
+    [InlineData("flac", 7.967)]
+    [InlineData("aac", 7.933)]
+    public async Task AnExactCut_OfAMatroskaFile_StartingJustBeforeAKeyframe_KeepsTheCopiedPartInTime(string audio, double start)
+    {
+        RequireBinaries();
+        var src = await MakeCodecSourceAsync(_dir, "k.mkv", "-c:v libx264 -preset veryfast -bf 2 -sc_threshold 0", "yuv420p", audio);
+        var end = await FirstFrameAtOrAfterAsync(src, 11.0) + 0.025;
+
+        await AssertJointAsync(await CutAsync(src, start, end, "just-before.mkv"), $"{audio} from {start}");
+    }
+
+    // serves-spec: SPEC-001#I68 / SPEC-001#I71 — a Matroska cut keeps the source's title and the chapters of its range, moved to
+    // its start, as the lossless cut does.
+    [Trait("serves-spec", "SPEC-001")]
+    [SkippableTheory]
+    [InlineData(3.3, null)]
+    [InlineData(3.3, 9.3)]
+    [InlineData(4.0, 7.3)]
+    public async Task AnExactCut_OfAMatroskaFile_KeepsItsChaptersAndTitle(double start, double? end)
+    {
+        RequireBinaries();
+        var plain = await MakeSourceAsync(_dir, "a.mkv", 12, 60);
+        var metadata = Path.Combine(_dir, "meta.txt");
+        await File.WriteAllTextAsync(
+            metadata,
+            ";FFMETADATA1\ntitle=Holiday\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=5000\ntitle=one\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=5000\nEND=12000\ntitle=two\n");
+        var src = Path.Combine(_dir, "chapters.mkv");
+        var run = await new FfmpegRunner(Locator()).RunAsync(FfmpegArgs.ForFfmpeg()
+            .Raw("-y", "-loglevel", "error").Input(plain).Input(metadata)
+            .Raw("-map", "0", "-map_metadata", "1", "-map_chapters", "1", "-c", "copy").Output(src));
+        run.ExitCode.Should().Be(0, "the fixture with chapters must be produced first: " + run.StdErrText);
+
+        var cut = await CutAsync(src, start, end, "chapters-cut.mkv");
+
+        cut.Result.FellBack.Should().BeFalse(cut.Result.FallbackReason);
+        var json = await new FfprobeRunner(Locator()).RunJsonAsync(FfmpegArgs.ForFfprobe()
+            .Raw("-v", "error", "-show_chapters", "-show_entries", "format_tags=title", "-print_format", "json").Input(cut.Dest));
+        using var doc = System.Text.Json.JsonDocument.Parse(json);
+        var chapters = doc.RootElement.GetProperty("chapters").EnumerateArray().ToList();
+        chapters.Select(c => c.GetProperty("tags").GetProperty("title").GetString()).Should().Equal("one", "two");
+        double.Parse(chapters[1].GetProperty("start_time").GetString()!, CultureInfo.InvariantCulture)
+            .Should().BeApproximately(5 - start, 0.05, "the second chapter starts where it did in the source, counted from the cut's start");
+        doc.RootElement.GetProperty("format").GetProperty("tags").GetProperty("title").GetString().Should().Be("Holiday");
+    }
+
+    // serves-spec: SPEC-001#I46 — sound stored far ahead of its picture, with a cluster per keyframe: a seek to the keyframe
+    // lands past the sound of the next moments, so a start shortly after it came out with up to 1.3 s of sound missing and was
+    // reported done. Such a result falls back, on a joint, on a range inside one GOP and on an end trim.
+    [Trait("serves-spec", "SPEC-001")]
+    [SkippableTheory]
+    [InlineData(6.2, 11.3)]
+    [InlineData(6.2, null)]
+    [InlineData(6.2, 7.5)]
+    public async Task AnExactCut_WhoseSoundIsStoredInAnEarlierCluster_IsNeverReportedDoneWithoutIt(double start, double? end)
+    {
+        RequireBinaries();
+        var plain = await MakeSourceAsync(_dir, "plain.mkv", 20, 60);
+        var src = Path.Combine(_dir, "ahead.mkv");
+        File.WriteAllBytes(src, MatroskaInterleave.ClusterPerKeyframe(File.ReadAllBytes(plain), 500));
+        (await SmartCutJointIntegrity.DecodeAsync(src)).Lines.Should().BeEmpty("the fixture itself is sound");
+
+        var cut = await CutAsync(src, start, end, "ahead-cut.mkv");
+
+        cut.Result.FellBack.Should().BeTrue("the sound from the start was stored before the cluster a seek lands on");
+        cut.Result.FallbackReason.Should().Be("frame-exact cutting cannot keep the sound from the start for this file");
+        File.Exists(cut.Dest).Should().BeFalse();
+    }
+
+    // serves-spec: SPEC-001#I46 / SPEC-001#I71 — an end trim of the same file keeps its sound: its one seek aims just before the
+    // keyframe, so it reads from the cluster before.
+    [Trait("serves-spec", "SPEC-001")]
+    [SkippableFact]
+    public async Task AnEndTrim_OfAFileWhoseSoundIsStoredInAnEarlierCluster_HoldsAllOfIt()
+    {
+        RequireBinaries();
+        var plain = await MakeSourceAsync(_dir, "plain.mkv", 20, 60);
+        var src = Path.Combine(_dir, "ahead.mkv");
+        File.WriteAllBytes(src, MatroskaInterleave.ClusterPerKeyframe(File.ReadAllBytes(plain), 500));
+
+        var cut = await CutAsync(src, 6.0, 7.5, "ahead-trim.mkv");
+
+        await AssertNoJointCutAsync(cut, SmartCutStrategy.PureCopy, "end trim, sound ahead");
+    }
+
+    // serves-spec: SPEC-001#I46 — the same rebuilt file with its sound where its picture is: cut exactly, so the check above
+    // is about where the sound is and not about the rebuild.
+    [Trait("serves-spec", "SPEC-001")]
+    [SkippableFact]
+    public async Task AnExactCut_OfARebuiltFileWithItsSoundInPlace_IsExact()
+    {
+        RequireBinaries();
+        var plain = await MakeSourceAsync(_dir, "plain.mkv", 20, 60);
+        var src = Path.Combine(_dir, "level.mkv");
+        File.WriteAllBytes(src, MatroskaInterleave.ClusterPerKeyframe(File.ReadAllBytes(plain), 0));
+
+        // A start near its keyframe and an end 25 ms past a frame: the frame-hash check counts in the file's rounded milliseconds.
+        await AssertJointAsync(await CutAsync(src, 7.0, 11.325, "level-cut.mkv"), "rebuilt, sound in place");
+    }
+
+    // serves-spec: SPEC-001#I45 — a lossless H.264 file (a screen recorder's): the copied pictures after a re-encoded head
+    // decoded wrong, every one, while the cut was reported done. It falls back.
+    [Trait("serves-spec", "SPEC-001")]
+    [SkippableFact]
+    public async Task AnExactCut_OfALosslessH264MatroskaFile_FallsBack_WithNoRun()
+    {
+        RequireBinaries();
+        var src = await MakeCodecSourceAsync(_dir, "screen.mkv", "-c:v libx264 -preset ultrafast -qp 0 -sc_threshold 0", "yuv420p", "aac");
+
+        var cut = await CutAsync(src, 3.0, null, "screen-cut.mkv");
+
+        cut.Result.FellBack.Should().BeTrue();
+        cut.Result.FallbackReason.Should().Be("frame-exact cutting is not supported yet for lossless or 4:4:4 H.264 video in .mkv files");
+        cut.Runner.Commands.Should().BeEmpty();
+    }
+
+    // serves-spec: SPEC-001#I45 / SPEC-001#I46 — a cut to the end from inside the last GOP keeps every picture, on a file that
+    // records no length (a live recording) and on one whose Duration is a length counted from a start above zero: a re-encode
+    // that stopped at the Duration lost the tail and was reported done.
+    [Trait("serves-spec", "SPEC-001")]
+    [SkippableTheory]
+    [InlineData("no-length")]
+    [InlineData("length-not-end")]
+    public async Task AnExactCut_ToTheEnd_OfAMatroskaFile_KeepsTheTail(string shape)
+    {
+        RequireBinaries();
+        var plain = await MakeSourceAsync(_dir, "a.mkv", 12, 60);
+        string src;
+        double start;
+        if (shape == "no-length")
         {
-            source = await MakeSourceAsync(_dir, "direct.mkv", 12, 60);
+            src = await RemuxWithAsync("live.mkv", plain, "-live", "1");
+            start = 10.5;
         }
         else
         {
-            var baseSrc = await MakeSourceAsync(_dir, "base.mp4", 30, 60);
-            source = await RemuxAsync(_dir, "late.mkv", await MakeLateVideoSourceAsync(_dir, "late.mp4", baseSrc));
+            src = await RemuxWithAsync("later.mkv", plain, "-output_ts_offset", "1.4");
+            WriteDuration(src, -1.4); // the Duration as a writer that counts it from the first timestamp writes it
+            start = 11.9;
         }
 
-        _output.WriteLine($"{shape}: format.start_time {await FormatStartAsync(source):0.000000} s, video start_time {await StreamStartAsync(source, "v:0"):0.000000} s");
+        var cut = await CutAsync(src, start, null, "tail.mkv");
 
-        var cut = await CutAsync(source, 3.3, null, "exact.mkv");
+        cut.Result.FellBack.Should().BeFalse(cut.Result.FallbackReason);
+        var wanted = (await Probe().GetVideoFrameTimesAsync(src, S(cut.EffectiveStart), S(100)))!;
+        var got = (await Probe().GetVideoFrameTimesAsync(cut.Dest, TimeSpan.Zero, S(100)))!;
+        got.Count.Should().Be(wanted.Count, "every picture from the start to the end of the file is in the result");
+    }
+
+    /// <summary>Add <paramref name="seconds"/> to the Matroska Info's Duration (an 8-byte float in milliseconds), in place.</summary>
+    private static void WriteDuration(string path, double seconds)
+    {
+        var bytes = File.ReadAllBytes(path);
+        var at = bytes.AsSpan().IndexOf(new byte[] { 0x44, 0x89, 0x88 });
+        at.Should().BeGreaterThan(0, "ffmpeg writes the Duration as an 8-byte float");
+        var value = System.Buffers.Binary.BinaryPrimitives.ReadDoubleBigEndian(bytes.AsSpan(at + 3, 8));
+        System.Buffers.Binary.BinaryPrimitives.WriteDoubleBigEndian(bytes.AsSpan(at + 3, 8), value + (seconds * 1000));
+        File.WriteAllBytes(path, bytes);
+    }
+
+    // serves-spec: SPEC-001#I45 — a VP9 .webm with transparency: the re-encoded head has no alpha layer, so everything before
+    // the joint came out opaque in a cut reported done. It falls back.
+    [Trait("serves-spec", "SPEC-001")]
+    [SkippableFact]
+    public async Task AnExactCut_OfATransparentWebm_FallsBack_WithNoRun()
+    {
+        RequireBinaries();
+        var src = await MakeCodecSourceAsync(_dir, "alpha.webm", "-c:v libvpx-vp9 -b:v 1M -cpu-used 4", "yuva420p", "libopus");
+
+        var cut = await CutAsync(src, 3.3, null, "alpha-cut.webm");
 
         cut.Result.FellBack.Should().BeTrue();
-        cut.Result.FallbackReason.Should().Be(MatroskaReason, "the reason names the files the user sees (.mkv and .webm), not timestamps");
-        cut.Runner.Commands.Should().BeEmpty("a source Exact cannot cut costs no ffmpeg run");
-        File.Exists(cut.Dest).Should().BeFalse("a fall-back writes nothing; the caller runs the lossless cut");
+        cut.Result.FallbackReason.Should().Be("frame-exact cutting is not supported yet for video with transparency");
+        cut.Runner.Commands.Should().BeEmpty();
+    }
+
+    /// <summary>A Matroska or WebM source of the T-352 shapes, in <see cref="_dir"/>.</summary>
+    private async Task<string> MakeMatroskaAsync(string shape)
+    {
+        switch (shape)
+        {
+            case "h264-aac":   // format.start_time -0.021: the AAC priming, as every ffmpeg-made file carries it
+                return await MakeSourceAsync(_dir, "a.mkv", 12, 60);
+            case "h264-opus":
+                return await MakeCodecSourceAsync(_dir, "o.mkv", "-c:v libx264 -preset veryfast -bf 2 -sc_threshold 0", "yuv420p", "libopus");
+            case "vp9-opus":
+                return await MakeCodecSourceAsync(_dir, "v.webm", "-c:v libvpx-vp9 -b:v 1M -cpu-used 4", "yuv420p", "libopus");
+            case "h264-pcm":   // format.start_time 0
+                return await MakeSoundSourceAsync(_dir, "p.mkv", "pcm_s16le");
+            case "late-video": // the picture starts 21 ms after the sound, as a joined file's does
+            {
+                var source = await MakeSourceAsync(_dir, "a.mkv", 12, 60);
+                var late = Path.Combine(_dir, "late.mkv");
+                var run = await new FfmpegRunner(Locator()).RunAsync(FfmpegArgs.ForFfmpeg()
+                    .Raw("-y", "-loglevel", "error", "-itsoffset", "0.021").Input(source).Input(source)
+                    .Raw("-map", "0:v:0", "-map", "1:a:0", "-c", "copy").Output(late));
+                run.ExitCode.Should().Be(0, "the late-video fixture must be produced first: " + run.StdErrText);
+                return late;
+            }
+
+            case "no-index":   // written as a live stream: no seek index, and no length recorded
+                return await RemuxWithAsync("live.mkv", await MakeSourceAsync(_dir, "a.mkv", 12, 60), "-live", "1");
+            case "early-index":
+            {
+                var source = await MakeSourceAsync(_dir, "a.mkv", 12, 60);
+                return ShiftCues(source, "early.mkv", -300);
+            }
+
+            case "positive-start":
+                return await RemuxWithAsync("later.mkv", await MakeSourceAsync(_dir, "a.mkv", 12, 60), "-output_ts_offset", "1.4");
+            default:
+                throw new ArgumentOutOfRangeException(nameof(shape), shape, "no such shape");
+        }
+    }
+
+    private async Task<string> RemuxWithAsync(string name, string source, params string[] options)
+    {
+        var path = Path.Combine(_dir, name);
+        var run = await new FfmpegRunner(Locator()).RunAsync(FfmpegArgs.ForFfmpeg()
+            .Raw("-y", "-loglevel", "error").Input(source).Raw("-map", "0", "-c", "copy").Raw(options).Output(path));
+        run.ExitCode.Should().Be(0, "the remuxed fixture must be produced first: " + run.StdErrText);
+        return path;
+    }
+
+    private string ShiftCues(string source, string name, int ms)
+    {
+        var path = Path.Combine(_dir, name);
+        var bytes = File.ReadAllBytes(source);
+        MatroskaCues.Shift(bytes, ms).Should().BeGreaterThan(0, "the fixture has cues to move");
+        File.WriteAllBytes(path, bytes);
+        return path;
+    }
+
+    // serves-spec: SPEC-001#I43 / SPEC-001#I45 / SPEC-001#I68 / SPEC-001#I71 — Matroska and WebM are cut exactly on every shape
+    // Exact has, whatever the format start: below zero (every ffmpeg-made file), zero, or above. The times are source
+    // timestamps: the positive-start file's run from 1.4 s.
+    [Trait("serves-spec", "SPEC-001")]
+    [SkippableTheory]
+    [InlineData("h264-aac", 0)]
+    [InlineData("h264-opus", 0)]
+    [InlineData("vp9-opus", 0)]
+    [InlineData("h264-pcm", 0)]
+    [InlineData("late-video", 0)]
+    [InlineData("no-index", 0)]
+    [InlineData("early-index", 0)]
+    [InlineData("positive-start", 1.4)]
+    public async Task AnExactCut_OfAMatroskaOrWebmFile_PassesOnEveryCutShape(string shape, double offset)
+    {
+        RequireBinaries();
+        var src = await MakeMatroskaAsync(shape);
+        var ext = Path.GetExtension(src);
+        _output.WriteLine($"{shape}: format.start_time {await FormatStartAsync(src):0.000000} s");
+
+        await AssertJointAsync(await CutAsync(src, offset + 3.3, null, "head" + ext), shape);
+        // The end is placed 25 ms after a frame: the frame-hash check takes a frame within half a frame of the end as past it.
+        var middleEnd = await FirstFrameAtOrAfterAsync(src, offset + 9.3) + 0.025;
+        await AssertJointAsync(await CutAsync(src, offset + 3.3, middleEnd, "middle" + ext), shape + " kept middle");
+        await AssertNoJointCutAsync(await CutAsync(src, offset + 3.3, offset + 3.9, "gop" + ext), SmartCutStrategy.FullReencode, shape + " inside one GOP");
+        var keyframe = (await Probe().GetKeyframesAsync(src)).First(k => k >= S(offset + 3.5)).TotalSeconds;
+        var trim = await CutAsync(src, keyframe, offset + 7.3, "trim" + ext);
+        await AssertNoJointCutAsync(trim, SmartCutStrategy.PureCopy, shape + " end trim");
+        (await StreamStartAsync(trim.Dest, "v:0")).Should().BeLessThan(0.005, "the picture starts with the file, not after the sound");
+    }
+
+    // serves-spec: SPEC-001#I46 — a seek index that points past its keyframes hands the demuxer pictures from before a keyframe:
+    // a VP9 cut was reported done with its head missing, a range inside one GOP had no picture and an end trim carried 1.7 s of
+    // extra sound. Each shape falls back with the index named, and nothing runs.
+    [Trait("serves-spec", "SPEC-001")]
+    [SkippableTheory]
+    [InlineData("h264-aac")]
+    [InlineData("vp9-opus")]
+    public async Task AnExactCut_OfAMatroskaFileWhoseSeekIndexIsLate_FallsBack_WithNoRun(string shape)
+    {
+        RequireBinaries();
+        var good = await MakeMatroskaAsync(shape);
+        var ext = Path.GetExtension(good);
+        var src = ShiftCues(good, "late-index" + ext, 300);
+
+        foreach (var (start, end) in new (double, double?)[] { (3.3, null), (3.3, 9.3), (3.3, 3.9), (4.03, 7.3) })
+        {
+            var cut = await CutAsync(src, start, end, $"late-{start}-{end}{ext}");
+
+            cut.Result.FellBack.Should().BeTrue($"[{start}, {end}) on a late index");
+            cut.Result.FallbackReason.Should().Be(SeekIndexReason);
+            cut.Runner.Commands.Should().BeEmpty("nothing is read through an index that is wrong");
+            File.Exists(cut.Dest).Should().BeFalse();
+        }
+    }
+
+    // serves-spec: SPEC-001#I46 — an index that points BEFORE its keyframes is right for most seeks and wrong for one aimed just
+    // short of a keyframe, which it takes to that keyframe: that cut falls back with the same reason.
+    [Trait("serves-spec", "SPEC-001")]
+    [SkippableFact]
+    public async Task AnExactCut_OfAnEarlyIndexFile_StartingJustShortOfAKeyframe_FallsBack()
+    {
+        RequireBinaries();
+        var src = await MakeMatroskaAsync("early-index");
+
+        var cut = await CutAsync(src, 3.8, null, "short.mkv");
+
+        cut.Result.FellBack.Should().BeTrue();
+        cut.Result.FallbackReason.Should().Be(SeekIndexReason);
+        cut.Runner.Commands.Should().BeEmpty();
+    }
+
+    // serves-spec: SPEC-001#I46 / SPEC-001#I71 — a second video track whose keyframes are elsewhere would start late in the end
+    // trim's one seek, so a Matroska file with two video tracks is refused for every shape.
+    [Trait("serves-spec", "SPEC-001")]
+    [SkippableFact]
+    public async Task AnExactCut_OfAMatroskaFileWithTwoVideoTracks_FallsBack_AlsoForAnEndTrim()
+    {
+        RequireBinaries();
+        var one = await MakeSourceAsync(_dir, "a.mkv", 12, 60);
+        var src = Path.Combine(_dir, "two.mkv");
+        var run = await new FfmpegRunner(Locator()).RunAsync(FfmpegArgs.ForFfmpeg()
+            .Raw("-y", "-loglevel", "error").Input(one).Input(one).Raw("-map", "0:v:0", "-map", "1:v:0", "-map", "0:a:0", "-c", "copy").Output(src));
+        run.ExitCode.Should().Be(0, "the two-track fixture must be produced first: " + run.StdErrText);
+
+        var cut = await CutAsync(src, 4.03, 7.3, "trim.mkv");
+
+        cut.Result.FellBack.Should().BeTrue();
+        cut.Result.FallbackReason.Should().Be(SmartCutArgsBuilder.ManyVideoTracksReason);
+        cut.Result.EndSnapped.Should().BeTrue();
+        cut.Runner.Commands.Should().BeEmpty();
     }
 
     // serves-spec: SPEC-001#I45 / SPEC-001#I46 - the gate is the FILE NAME as well as the container (T-190, third pass). The head
     // and the final take their container from the OUTPUT extension, so MP4 content (ffprobe: mov,mp4) named .mkv, or any source
     // cut into a .mkv/.webm/.mka output, got a Matroska head and final while the container gate saw an MP4 and let it through.
     // Measured at the second review on a 20 s source copied to mislabeled.mkv, Start 7.018: the final was 622.4 s long, its audio
-    // packets 1.024 s apart, and the cut was reported Done. Now the source's name and the output's name both count.
+    // packets 1.024 s apart, and the cut was reported Done. Now the source's name and the output's name both count (T-352: a
+    // real Matroska file is cut; a name that disagrees with the contents is what is refused).
     [Trait("serves-spec", "SPEC-001")]
     [SkippableTheory]
     [InlineData("mislabeled.mkv", "exact.mkv")]
@@ -757,8 +1094,8 @@ public sealed class SmartCutJointTimingIntegrationTests : IDisposable
             _output.WriteLine($"NOT refused: reported Done, output {length:0.0} s long for a 20 s source, {cut.Runner.Commands.Count} runs");
         }
 
-        cut.Result.FellBack.Should().BeTrue("a Matroska/WebM name on the source or the output makes the head and the final Matroska, whose joint is wrong");
-        cut.Result.FallbackReason.Should().Be(MatroskaReason);
+        cut.Result.FellBack.Should().BeTrue("a Matroska/WebM name on MP4 content makes the head and the final Matroska, a shape no joint test was run on");
+        cut.Result.FallbackReason.Should().Be(NameMismatchReason);
         cut.Runner.Commands.Should().BeEmpty("a source Exact cannot cut costs no ffmpeg run");
         File.Exists(cut.Dest).Should().BeFalse("a fall-back writes nothing; the caller runs the lossless cut");
     }
@@ -786,7 +1123,7 @@ public sealed class SmartCutJointTimingIntegrationTests : IDisposable
     }
 
     // serves-spec: SPEC-002#I50 / SPEC-002#I51 / SPEC-001#I45 - the whole Bulk row on MP4 content named .mkv (a mislabeled
-    // file): the row's output keeps the .mkv name, so Exact falls back with the Matroska sentence and the lossless cut it
+    // file): the row's output keeps the .mkv name, so Exact falls back with the mismatch sentence and the lossless cut it
     // runs decodes clean. Shipped, this was the case that wrote a 622 s file for a 20 s source and reported Done.
     [Trait("serves-spec", "SPEC-002")]
     [SkippableFact]
@@ -808,7 +1145,7 @@ public sealed class SmartCutJointTimingIntegrationTests : IDisposable
 
         var row = result.Items.Single();
         row.Outcome.Should().Be(ItemOutcome.Done, row.Error?.Message);
-        row.Warnings.Should().Contain(w => w.StartsWith(BulkTrimEngine.ExactFallbackPrefix, StringComparison.Ordinal) && w.Contains(MatroskaReason, StringComparison.Ordinal));
+        row.Warnings.Should().Contain(w => w.StartsWith(BulkTrimEngine.ExactFallbackPrefix, StringComparison.Ordinal) && w.Contains(NameMismatchReason, StringComparison.Ordinal));
         var written = await probe.ProbeAsync(row.OutputPath!);
         var length = ((ProbeResult.ProbeSucceeded)written).Info.Duration.TotalSeconds;
         _output.WriteLine($"mislabeled .mkv Exact row, fell back: output {length:0.0} s for a 20 s source, 7.018 s start");
@@ -817,14 +1154,21 @@ public sealed class SmartCutJointTimingIntegrationTests : IDisposable
         errors.Should().Be(0);
     }
 
-    // serves-spec: SPEC-002#I50 / SPEC-002#I51 / SPEC-001#I45 - the whole Bulk row on a real .mkv: Exact falls back with the
-    // stated reason and the lossless cut it runs decodes clean.
+    // serves-spec: SPEC-002#I50 / SPEC-002#I51 / SPEC-001#I45 - the whole Bulk row on a real .mkv: an Exact cut, with no fall
+    // back, that decodes clean (T-352).
     [Trait("serves-spec", "SPEC-002")]
-    [SkippableFact]
-    public async Task AnExactBulkRow_OnAMatroskaSource_WritesTheLosslessCut_WithTheReason_ThatDecodesClean()
+    [SkippableTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AnExactBulkRow_OnAMatroskaSource_IsCutExactly_UnlessItsSeekIndexIsLate(bool lateIndex)
     {
         RequireBinaries();
         var src = await MakeSourceAsync(_dir, "camera.mkv", 12, 60);
+        if (lateIndex)
+        {
+            src = ShiftCues(src, "late.mkv", 300);
+        }
+
         var runner = new FfmpegRunner(Locator());
         var probe = Probe();
         var split = new SplitEngine(runner, probe, new ErrorLogWriter(Path.Combine(_dir, "logs"))); // never %LOCALAPPDATA%
@@ -837,10 +1181,19 @@ public sealed class SmartCutJointTimingIntegrationTests : IDisposable
 
         var row = result.Items.Single();
         row.Outcome.Should().Be(ItemOutcome.Done, row.Error?.Message);
-        row.Warnings.Should().Contain(w => w.StartsWith(BulkTrimEngine.ExactFallbackPrefix, StringComparison.Ordinal) && w.Contains(MatroskaReason, StringComparison.Ordinal));
+        var fellBack = row.Warnings.Where(w => w.StartsWith(BulkTrimEngine.ExactFallbackPrefix, StringComparison.Ordinal)).ToList();
+        if (lateIndex)
+        {
+            fellBack.Should().ContainSingle().Which.Should().Contain(SeekIndexReason);
+        }
+        else
+        {
+            fellBack.Should().BeEmpty("a .mkv with a good index is cut exactly");
+        }
+
         File.Exists(row.OutputPath).Should().BeTrue();
         var (errors, lines) = await SmartCutJointIntegrity.DecodeAsync(row.OutputPath!);
-        _output.WriteLine($"Matroska Exact row, fell back: output decodes with {errors} decoder/demuxer error line(s), {lines.Count} line(s) in all");
-        errors.Should().Be(0, "the lossless cut is the source's own packets from a keyframe on");
+        _output.WriteLine($"Matroska Exact row, late index {lateIndex}: output decodes with {errors} decoder/demuxer error line(s), {lines.Count} line(s) in all");
+        errors.Should().Be(0);
     }
 }

@@ -19,7 +19,7 @@ public sealed class SmartCutExtraStreamsGateTests
         string video = "h264", string audio = "aac", string container = "mov,mp4,m4a,3gp,3g2,mj2", double startSeconds = 0, int extraStreams = 0) => new(
         TimeSpan.FromSeconds(30),
         container,
-        new[] { new StreamInfo(0, video, "video", 1920, 1080, "yuv420p", null, null, "1/30") },
+        new[] { new StreamInfo(0, video, "video", 1920, 1080, "yuv420p", null, null, container.Contains("matroska") ? "1/1000" : "1/30") },
         new[] { new StreamInfo(1, audio, "audio", null, null, null, 48000, 2, "1/48000") },
         TimeSpan.FromSeconds(startSeconds),
         extraStreams);
@@ -55,8 +55,8 @@ public sealed class SmartCutExtraStreamsGateTests
     }
 
     // serves-spec: SPEC-001#I71 - the boundary: the older reasons are reported as themselves when they also apply, so the extra
-    // streams sentence is never the first thing a user is told about a file that has another, more basic problem. The Matroska row
-    // is the ticket's "a subtitle in MKV (already refused by name)".
+    // streams sentence is never the first thing a user is told about a file that has another, more basic problem. A subtitle in
+    // an MKV is told as the extra stream: the file type itself is cut since T-352.
     [Trait("serves-spec", "SPEC-001")]
     [Fact]
     public void TryResolveEncoders_AnOlderReason_StillWinsOverTheExtraStreams()
@@ -68,7 +68,7 @@ public sealed class SmartCutExtraStreamsGateTests
         startTime.Should().Be(SmartCutArgsBuilder.NonZeroStartTimeReason);
 
         SmartCutArgsBuilder.TryResolveEncoders(Info(container: "matroska,webm", extraStreams: 1), out _, out _, out var mkv).Should().BeFalse();
-        mkv.Should().Be(SmartCutArgsBuilder.MatroskaUnsupportedReason);
+        mkv.Should().Be(SmartCutArgsBuilder.ExtraStreamsReason);
 
         SmartCutArgsBuilder.TryResolveEncoders(Info(extraStreams: 1), out _, out _, out var name, sourcePath: "a.mts").Should().BeFalse();
         name.Should().Be(SmartCutArgsBuilder.NonZeroStartTimeReason, "a transport-stream name is refused by name, as before");

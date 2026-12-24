@@ -98,6 +98,75 @@ public sealed class OpenGopRowTests : IDisposable
             .Should().Be(S(4), "the chip shows the frame the run cuts at");
     }
 
+    // serves-spec: SPEC-011#I164 / SPEC-001#I46 - a Matroska row asks the run's own checks before Run (T-352), whatever its
+    // codec and for an end trim too: a seek index that does not land where the cut needs it, a next GOP that is open, and the
+    // keyframe the head ends on. It keeps the Exact cut only when the run would.
+    [Trait("serves-spec", "SPEC-011")]
+    [Theory]
+    [InlineData("h264", 3.4, null, "good", null)]
+    [InlineData("vp9", 3.4, null, "good", null)]
+    [InlineData("h264", 3.4, null, "index", "index")]
+    [InlineData("vp9", 3.4, null, "index", "index")]
+    [InlineData("h264", 4.0, 7.3, "index", "index")]     // an end trim
+    [InlineData("h264", 3.4, null, "head", "keyframe")]  // the keyframe the head ends on is not an IDR
+    [InlineData("h264", 4.0, 7.3, "next", "keyframe")]   // the end trim's next GOP is open
+    [InlineData("vp9", 4.0, 7.3, "next", null)]          // VP9 has no open GOP
+    public async Task AMatroskaRow_SaysBeforeRunWhatTheRunWouldSay(string codec, double intro, double? outro, string fault, string? expected)
+    {
+        var (vm, probe, _) = Build();
+        vm.ExactCut = true;
+        if (fault == "index")
+        {
+            probe.Landing = _ => null; // the first packet after the seek is no keyframe
+        }
+        else if (fault is "head" or "next")
+        {
+            probe.Answers[fault == "head" ? S(4) : S(8)] = false;
+        }
+
+        var path = MakeVideo("camera.mkv");
+        probe.Inner.SetContainer(path, "matroska,webm");
+        var row = await AddAsync(vm, probe, path, codec);
+
+        row.IntroEnd.Requested = S(intro);
+        if (outro is { } end)
+        {
+            row.AddOutro(S(end));
+        }
+
+        await SettleAsync(row);
+
+        row.KeyframeKindReason.Should().Be(expected switch
+        {
+            "index" => SmartCutEngine.SeekIndexReason,
+            "keyframe" => Reason,
+            _ => null,
+        });
+        row.ExactCutApplies.Should().Be(expected is null);
+    }
+
+    // serves-spec: SPEC-011#I164 - two intros in one GOP can get two answers, since the run's frame snap depends on the exact
+    // start: the row asks each, and never shows one intro's answer for another.
+    [Trait("serves-spec", "SPEC-011")]
+    [Fact]
+    public async Task AMatroskaRow_AsksAgainForAnotherIntroInTheSameGop()
+    {
+        var (vm, probe, _) = Build();
+        vm.ExactCut = true;
+        probe.Landing = aim => aim == S(3.4) ? null : aim;
+        var path = MakeVideo("camera.mkv");
+        probe.Inner.SetContainer(path, "matroska,webm");
+        var row = await AddAsync(vm, probe, path);
+
+        row.IntroEnd.Requested = S(2.6);
+        await SettleAsync(row);
+        row.KeyframeKindReason.Should().BeNull();
+
+        row.IntroEnd.Requested = S(3.4);
+        await SettleAsync(row);
+        row.KeyframeKindReason.Should().Be(SmartCutEngine.SeekIndexReason);
+    }
+
     // serves-spec: SPEC-011#I164 - an IDR keyframe: the row is the Exact row it always was.
     [Trait("serves-spec", "SPEC-011")]
     [Fact]
