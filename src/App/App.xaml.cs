@@ -3,6 +3,7 @@ using System.IO;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Threading;
+using VideoSplitJoiner.App.Media;
 using VideoSplitJoiner.App.ViewModels;
 using VideoSplitJoiner.App.Views;
 using VideoSplitJoiner.Core.Errors;
@@ -137,6 +138,9 @@ public partial class App : Application
     {
         try
         {
+            // T-329: before any library loads, so a folder name outside the system's code page still works.
+            UnicodeFfmpegResolver.Use();
+
             var dir = ResolveFfmpegSharedDirectory();
             if (dir is not null)
             {

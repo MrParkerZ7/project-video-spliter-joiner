@@ -29,6 +29,8 @@ goal; `0.1.0` is the first end-to-end, shippable cut.
   restore.
 
 ### Fixed
+- **The preview works when the app is in a folder with a Thai, emoji or other unusual name.** Where Windows' language
+  settings could not write that name, the preview stayed empty although cutting worked.
 - **The preview picture at the very start of an FLV, AVI or WMV video is the right one.** On such a video with reordered (B)
   frames, hovering the first second of the timeline showed a frame from two seconds in, a broken picture or nothing, and so
   could a cut-point or profile picture taken in the first 0.13 s.
