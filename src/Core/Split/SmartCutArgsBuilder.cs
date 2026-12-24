@@ -185,7 +185,7 @@ public static class SmartCutArgsBuilder
     internal const string TimestampScaleReason = "frame-exact cutting is not supported yet for this file's timestamp scale";
 
     /// <summary>The H.264 profile every lossless stream has, and a lossy 4:4:4 one too.</summary>
-    private const string LosslessCapableProfile = "High 4:4:4 Predictive";
+    internal const string LosslessCapableProfile = "High 4:4:4 Predictive";
 
     /// <summary>
     /// Why Exact refuses a Matroska source of the High 4:4:4 Predictive profile (T-352): screen recorders write lossless H.264,
@@ -539,7 +539,8 @@ public static class SmartCutArgsBuilder
         TimeSpan end,
         MediaInfo info,
         string videoEncoder,
-        string outputPath)
+        string outputPath,
+        bool lossless = false)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(inputPath);
         ArgumentException.ThrowIfNullOrWhiteSpace(outputPath);
@@ -577,7 +578,19 @@ public static class SmartCutArgsBuilder
             // does not. Every other encoder keeps its defaults.
             if (string.Equals(videoEncoder, "libx264", StringComparison.Ordinal))
             {
-                args.Raw("-preset", X264HeadPreset, "-crf", X264HeadCrf.ToString(System.Globalization.CultureInfo.InvariantCulture));
+                args.Raw("-preset", X264HeadPreset);
+
+                // T-365: a lossless source's head is lossless too (-qp 0, which sets the same transform bypass the source's
+                // parameters do). Behind a lossy head every copied picture decoded wrong, with no error line.
+                if (lossless)
+                {
+                    args.Raw("-qp", "0");
+                }
+                else
+                {
+                    args.Raw("-crf", X264HeadCrf.ToString(System.Globalization.CultureInfo.InvariantCulture));
+                }
+
                 if (NeedsHeadWithoutBFrames(info, outputPath))
                 {
                     args.Raw("-bf", "0");

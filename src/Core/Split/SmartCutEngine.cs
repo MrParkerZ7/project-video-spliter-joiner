@@ -1,3 +1,4 @@
+using System.Text.RegularExpressions;
 using VideoSplitJoiner.Core.Ffmpeg;
 using VideoSplitJoiner.Core.Io;
 using VideoSplitJoiner.Core.Join;
@@ -312,8 +313,14 @@ public sealed class SmartCutEngine : ISmartCutEngine
                 : plan.End ?? (SplitArgsBuilder.IsMatroskaContainer(ok.Info.Container) ? plan.Start + OpenEnd : ok.Info.Duration);
             var headLength = (plan.HeadEnd ?? plan.End ?? ok.Info.Duration) - plan.Start; // what the progress is counted over
 
+            // T-365: of the profile that lossless H.264 has, is this file lossless? Null = could not be read. A Matroska file of
+            // that profile is refused before this.
+            var mayBeLossless = IsH264(ok.Info)
+                && string.Equals(ok.Info.VideoStreams[0].Profile, SmartCutArgsBuilder.LosslessCapableProfile, StringComparison.OrdinalIgnoreCase);
+            var lossless = mayBeLossless ? await ReadTransformBypassAsync(inputPath, ct).ConfigureAwait(false) : false;
+
             var headArgs = SmartCutArgsBuilder.HeadReencode(
-                inputPath, plan.Start, headEnd, ok.Info, vEnc!, headPath);
+                inputPath, plan.Start, headEnd, ok.Info, vEnc!, headPath, lossless == true);
 
             // ffmpeg's time= counts the head's OUTPUT time, 0 .. HeadEnd - Start.
             var headRun = await _runner.RunAsync(
@@ -407,7 +414,9 @@ public sealed class SmartCutEngine : ISmartCutEngine
 
             // T-352: on Matroska the copied part is checked too, as the head is: a file that looks done and is not was found three
             // ways (sound stored ahead, another timestamp scale, lossless H.264), and each passed a check of the head alone.
-            if (matroska && _frames is not null && ok.Info.HasVideo
+            // T-365: so is the copied part of a lossless file, and of one that could not be told: a wrong head there spoils every
+            // copied picture with no error line.
+            if ((matroska || lossless != false) && _frames is not null && ok.Info.HasVideo
                 && !await CopiedPartMatchesAsync(_frames, inputPath, headPath, finalTemp, tempDir, plan, headEndTime, ok.Info, keyframes, ct)
                     .ConfigureAwait(false))
             {
@@ -890,6 +899,24 @@ public sealed class SmartCutEngine : ISmartCutEngine
             return null;
         }
     }
+
+    /// <summary>
+    /// Whether the first video stream's H.264 parameters set the lossless transform bypass
+    /// (<c>qpprime_y_zero_transform_bypass_flag</c>), read with ffmpeg's <c>trace_headers</c> filter over one packet: what
+    /// tells a lossless file from a lossy 4:4:4 one, which ffprobe names alike (T-365). Null when it could not be read.
+    /// </summary>
+    private async Task<bool?> ReadTransformBypassAsync(string path, CancellationToken ct)
+    {
+        var args = FfmpegArgs.ForFfmpeg()
+            .Input(path)
+            .Raw("-map", "0:v:0", "-c", "copy", "-bsf:v", "trace_headers", "-frames:v", "1", "-f", "null")
+            .Output("-");
+        var run = await _runner.RunAsync(args, ct: ct).ConfigureAwait(false);
+        var flags = TransformBypassFlag.Matches(run.StdErrText);
+        return run.ExitCode != 0 || flags.Count == 0 ? null : flags.Any(m => m.Groups[1].Value == "1");
+    }
+
+    private static readonly Regex TransformBypassFlag = new(@"qpprime_y_zero_transform_bypass_flag\s+\d+\s*=\s*(\d)", RegexOptions.CultureInvariant);
 
     /// <summary>True for an H.264 first video stream (the codec the IDR question is about).</summary>
     private static bool IsH264(MediaInfo info) =>

@@ -8,6 +8,8 @@ goal; `0.1.0` is the first end-to-end, shippable cut.
 ## [Unreleased]
 
 ### Fixed
+- **An Exact cut of a lossless H.264 `.mp4` or `.mov` (what screen recorders write) comes out right.** Everything after the first moments
+  was garbled, and the cut was still reported done.
 - **An Exact cut of an `.mp4` or `.mov` from a camera or an editor comes out whole.** When the video kept its time on another clock than
   ffmpeg's own (90 kHz, 30000 or QuickTime's 600 are common), everything after the first moments was stretched or squeezed, and the cut was
   still reported done.
