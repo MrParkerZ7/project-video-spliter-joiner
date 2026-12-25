@@ -8,6 +8,10 @@ goal; `0.1.0` is the first end-to-end, shippable cut.
 ## [Unreleased]
 
 ### Fixed
+- **A split warns when it may lose pictures.** Some videos cannot be cut without losing pictures: two video streams, intra refresh, and
+  an open-GOP video split into a file that cannot keep the picture at a cut in both parts (`.ts`, `.avi`, `.wmv`, `.mxf` and others).
+  Such a split was reported done with no word about it. It now finishes with a warning that some pictures beside a cut may be missing. A
+  file with two video streams gets it for any cut.
 - **A lossless part keeps its subtitles and every sound track.** On an `.mp4` whose sound starts more than a second late (a `.ts`
   turned into `.mp4`), part 1 showed its first subtitle at the very start. On an `.mkv` with two sound tracks stored apart, a part
   could lose a moment of one of them. Both are fixed.
@@ -26,7 +30,7 @@ goal; `0.1.0` is the first end-to-end, shippable cut.
   video that also starts late cannot hide its cut beginning; the result says how much shows.
 - **Splitting an open-GOP `.mp4`, `.mov` or `.mkv` into all its parts keeps every picture.** On such a video (many H.265 files, some
   H.264), the last few pictures before a cut could be in no part, and the split was still reported done. The picture at such a cut is
-  now in both parts. A file with two video streams, or one encoded with intra refresh, is not yet covered.
+  now in both parts.
 - **A lossless part of a `.ts` or `.m2ts` starts where you cut.** On many such files (open-GOP H.264 or H.265), every part after the
   first, and every Bulk Cut row, could begin a few seconds late, or come out with sound only, and was still reported done.
 - **A lossless part of an `.avi` or `.flv` starts where you cut.** On most such files with B-frames, every part after the first, and

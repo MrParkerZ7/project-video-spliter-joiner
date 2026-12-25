@@ -188,6 +188,163 @@ internal static class H264Packet
         return H264PictureKind.Unknown;
     }
 
+    private const int Sei = 6;
+    private const int RecoveryPoint = 6; // the SEI payload type
+
+    /// <summary>
+    /// The <c>recovery_frame_cnt</c> of the recovery point SEI that stands before the first picture of a packet (T-378), or null when
+    /// there is none or it cannot be read. x264 <c>open-gop=1</c> writes 0 (the picture itself is whole); intra refresh writes more: the
+    /// pictures after a part that starts there are not whole until that many have passed. The framing is told as for
+    /// <see cref="FirstPictureKind"/>.
+    /// </summary>
+    internal static int? RecoveryFrameCount(ReadOnlySpan<byte> data, int nalLengthSize, long packetSize)
+    {
+        if (data.Length == 0 || packetSize < data.Length || nalLengthSize is < 0 or > 4)
+        {
+            return null;
+        }
+
+        var pos = 0;
+        if (nalLengthSize == 0)
+        {
+            pos = StartCodeEnd(data, 0, requireAtStart: true);
+        }
+
+        while (pos >= 0 && pos < data.Length)
+        {
+            int unit, next;
+            if (nalLengthSize == 0)
+            {
+                next = StartCodeEnd(data, pos + 1, requireAtStart: false);
+                unit = (next < 0 ? data.Length : next - 3) - pos;
+            }
+            else
+            {
+                if (pos + nalLengthSize >= data.Length)
+                {
+                    return null;
+                }
+
+                long length = 0;
+                for (var i = 0; i < nalLengthSize; i++)
+                {
+                    length = (length << 8) | data[pos + i];
+                }
+
+                pos += nalLengthSize;
+                if (length < 2 || pos + length > data.Length)
+                {
+                    return null;
+                }
+
+                unit = (int)length;
+                next = pos + unit;
+            }
+
+            var header = data[pos];
+            if (PictureOf(header) is not null || !IsSkippable(header))
+            {
+                return null;
+            }
+
+            if ((header & 0x1F) == Sei && RecoveryIn(Unescape(data.Slice(pos + 1, unit - 1))) is { } count)
+            {
+                return count;
+            }
+
+            pos = next;
+        }
+
+        return null;
+    }
+
+    /// <summary>The bytes of a NAL unit's payload without its emulation prevention bytes (the 3 of <c>00 00 03</c>).</summary>
+    private static byte[] Unescape(ReadOnlySpan<byte> payload)
+    {
+        var bytes = new List<byte>(payload.Length);
+        var zeros = 0;
+        foreach (var value in payload)
+        {
+            if (zeros >= 2 && value == 3)
+            {
+                zeros = 0;
+                continue;
+            }
+
+            zeros = value == 0 ? zeros + 1 : 0;
+            bytes.Add(value);
+        }
+
+        return bytes.ToArray();
+    }
+
+    /// <summary>The recovery_frame_cnt of the first recovery point message of an SEI unit, or null.</summary>
+    private static int? RecoveryIn(byte[] sei)
+    {
+        var pos = 0;
+        while (pos + 1 < sei.Length)
+        {
+            var type = SeiNumber(sei, ref pos);
+            var size = SeiNumber(sei, ref pos);
+            if (type < 0 || size < 0 || pos + size > sei.Length)
+            {
+                return null;
+            }
+
+            if (type == RecoveryPoint)
+            {
+                return ExpGolomb(sei.AsSpan(pos, size));
+            }
+
+            pos += size;
+        }
+
+        return null;
+    }
+
+    /// <summary>An SEI payload type or size: every <c>FF</c> adds 255, the first other byte ends it; -1 past the end.</summary>
+    private static int SeiNumber(byte[] sei, ref int pos)
+    {
+        var number = 0;
+        while (pos < sei.Length)
+        {
+            var value = sei[pos++];
+            number += value;
+            if (value != 0xFF)
+            {
+                return number;
+            }
+        }
+
+        return -1;
+    }
+
+    /// <summary>The first unsigned Exp-Golomb number (<c>ue(v)</c>) of <paramref name="bits"/>, or null when it does not fit.</summary>
+    private static int? ExpGolomb(ReadOnlySpan<byte> bits)
+    {
+        static int Bit(ReadOnlySpan<byte> from, int i) => (from[i / 8] >> (7 - (i % 8))) & 1;
+
+        var total = bits.Length * 8;
+        var zeros = 0;
+        while (zeros < total && Bit(bits, zeros) == 0)
+        {
+            zeros++;
+        }
+
+        if (zeros > 24 || (2 * zeros) + 1 > total)
+        {
+            return null;
+        }
+
+        var value = 0;
+        for (var i = 0; i < zeros; i++)
+        {
+            value = (value << 1) | Bit(bits, zeros + 1 + i);
+        }
+
+        return (1 << zeros) - 1 + value;
+    }
+
     /// <summary>The index just past the next <c>00 00 01</c> at or after <paramref name="from"/>, or -1. At the start, only zeros may come before it.</summary>
     private static int StartCodeEnd(ReadOnlySpan<byte> data, int from, bool requireAtStart)
     {

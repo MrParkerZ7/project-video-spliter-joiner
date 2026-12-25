@@ -377,7 +377,7 @@ public sealed class SeekAimTests : IDisposable
         ValueAfter(runner.Runs[1].Tokens, "-ss").Should().Be("6");
         runner.Runs[1].Tokens.Should().NotContain("-to");
         probe.Asked.Should().Equal(new[] { S(3), S(6) }, "one question per part that does not start at the first keyframe");
-        result.Warnings.Should().BeEmpty();
+        result.Warnings.Should().ContainSingle().Which.Should().Contain("more than one video", "its second video keeps it off the route (I86)");
     }
 
     // serves-spec: SPEC-001#I75 - T-237: where the seek lands early, -ss is the aim that lands, -to is measured from it so the part still
@@ -400,7 +400,7 @@ public sealed class SeekAimTests : IDisposable
         ValueAfter(runner.Runs[1].Tokens, "-ss").Should().Be("6.15");
         runner.Runs[1].Tokens.Should().NotContain("-to");
         runner.Runs.Should().AllSatisfy(r => SplitArgsBuilder.SatisfiesCopyInvariant(r.Tokens).Should().BeTrue());
-        result.Warnings.Should().BeEmpty();
+        result.Warnings.Should().ContainSingle().Which.Should().Contain("more than one video", "its second video keeps it off the route (I86)");
     }
 
     // serves-spec: SPEC-001#I75 - when no aim lands, the part is written from the keyframe's own aim and the result says so.
@@ -413,7 +413,8 @@ public sealed class SeekAimTests : IDisposable
         var (runner, result) = await SubsetAsync(probe, ".mp4", new[] { 2 }, 3, 6);
 
         ValueAfter(runner.Runs.Single().Tokens, "-ss").Should().Be("3");
-        result.Warnings.Should().ContainSingle().Which.Should().Contain("Part 2").And.Contain("3 s");
+        result.Warnings.Should().HaveCount(2, "the second video is said too (I86)");
+        result.Warnings.Should().ContainSingle(w => w.Contains("Part 2") && w.Contains("3 s"));
     }
 
     // serves-spec: SPEC-001#I75 (boundary) - the part planned from 0 is read from the file's start (no seek, I16) and asks nothing.
@@ -457,7 +458,7 @@ public sealed class SeekAimTests : IDisposable
         var silent = new LandingInfoProbe(Info(MovName), Keyframes, _ => null);
         var (runner, result) = await SubsetAsync(silent, ".mp4", new[] { 2 }, 3, 6);
         ValueAfter(runner.Runs.Single().Tokens, "-ss").Should().Be("3");
-        result.Warnings.Should().BeEmpty("an answer that cannot be had is not a finding");
+        result.Warnings.Should().ContainSingle("an answer that cannot be had is not a finding").Which.Should().Contain("more than one video");
 
         var plain = new FixedInfoProbe(Info(MovName), Keyframes);
         var (runner2, _) = await SubsetAsync(plain, ".mp4", new[] { 2 }, 3, 6);

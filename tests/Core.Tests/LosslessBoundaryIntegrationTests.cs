@@ -1743,7 +1743,8 @@ public sealed class LosslessBoundaryIntegrationTests : IClassFixture<LosslessBou
             src, cuts, Path.Combine(_dir, "open-" + shape), SelectedSegmentIndices: Enumerable.Range(2, 7).ToArray()));
 
         result.Segments.Should().HaveCount(7);
-        result.Warnings.Should().BeEmpty();
+        // T-378: the pictures an open GOP gives up below are said.
+        result.Warnings.Should().ContainSingle().Which.Should().Contain("may be missing");
         var parts = result.Segments.Select((s, i) => (i + 2, plan[i + 1].Start, plan[i + 1].End, s.Path)).ToList();
         var checks = await CheckPartsAsync(src, sourceFrames, parts);
         checks.Should().OnlyContain(c => c.StartsRight, string.Join("; ", checks.Select(c => c.Describe())));

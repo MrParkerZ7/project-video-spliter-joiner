@@ -68,7 +68,7 @@ public interface IMediaProbe
 public sealed record KeyframeScanCall(Task<IReadOnlyList<TimeSpan>> Keyframes, Task Ended);
 
 /// <inheritdoc cref="IMediaProbe" />
-public sealed class MediaProbe : IMediaProbe, IVideoFrameProbe, ISeekLandingProbe, IHeadKeyframeProbe, IClipHeadProbe, ISoundPacketProbe, IKeyframePacketProbe, IHiddenEdgesProbe
+public sealed class MediaProbe : IMediaProbe, IVideoFrameProbe, ISeekLandingProbe, IHeadKeyframeProbe, IClipHeadProbe, ISoundPacketProbe, IKeyframePacketProbe, IHiddenEdgesProbe, ICutKeyframeProbe
 {
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
@@ -1106,9 +1106,122 @@ public sealed class MediaProbe : IMediaProbe, IVideoFrameProbe, ISeekLandingProb
 
         // -read_intervals START%+#1: ffprobe seeks back to the keyframe at or before START and prints that one packet. START is a
         // millisecond past the keyframe so the seek lands on it whichever way its printed time rounded, and the packet's own time is
-        // checked below: a keyframe that is not at the time asked (the list was wrong) is no answer.
-        var interval = string.Create(
-            CultureInfo.InvariantCulture, $"{(keyframeTime + FrameTimeTolerance).TotalSeconds:0.######}%+#1");
+        // checked: a keyframe that is not at the time asked (the list was wrong) is no answer.
+        if (await ReadKeyframeBytesAsync(path, keyframeTime + FrameTimeTolerance, 1, keyframeTime, ct, firstOnly: true).ConfigureAwait(false)
+                is not { } packet
+            || packet.NalLengthSize is not { } nalLengthSize)
+        {
+            return null;
+        }
+
+        var kind = H264Packet.FirstPictureKind(packet.Data, nalLengthSize, packet.Size);
+        return kind switch
+        {
+            H264PictureKind.Idr => true,
+            H264PictureKind.NonIdr => false,
+            _ => null,
+        };
+    }
+
+    /// <inheritdoc />
+    public async Task<CutKeyframe?> GetCutKeyframeAsync(string path, string codec, TimeSpan keyframe, CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(path) || !File.Exists(path) || keyframe < TimeSpan.Zero || !CutKeyframes.Reads(codec)
+            || await ReadCutPacketAsync(path, keyframe, ct).ConfigureAwait(false) is not { } packet)
+        {
+            return null;
+        }
+
+        if (!string.Equals(codec, "h264", StringComparison.OrdinalIgnoreCase))
+        {
+            var open = string.Equals(codec, "hevc", StringComparison.OrdinalIgnoreCase)
+                ? HevcPacket.IsOpen(packet.Data, packet.Next)
+                : MpegGroupHeader.IsOpen(packet.Data, packet.Next, codec);
+            return open switch
+            {
+                true => CutKeyframe.Open,
+                false => CutKeyframe.Clean,
+                null => null,
+            };
+        }
+
+        if (packet.NalLengthSize is not { } framing)
+        {
+            return null;
+        }
+
+        return H264Packet.FirstPictureKind(packet.Data, framing, packet.Size) switch
+        {
+            H264PictureKind.Idr => CutKeyframe.Clean,
+            H264PictureKind.NonIdr => H264Packet.RecoveryFrameCount(packet.Data, framing, packet.Size) > 0
+                ? CutKeyframe.Recovery
+                : CutKeyframe.Open,
+            _ => null,
+        };
+    }
+
+    /// <summary>The most packets read for the keyframe of a file whose packets carry no time to walk by.</summary>
+    private const int TimelessKeyframePackets = 300;
+
+    /// <summary>How far past a keyframe an ASF seek is aimed to land on it: it is sought a little before the time asked.</summary>
+    private static readonly TimeSpan[] PastTheKeyframe =
+    {
+        TimeSpan.FromSeconds(0.5), TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(4),
+    };
+
+    /// <summary>
+    /// The keyframe packet at <paramref name="keyframe"/> wherever a seek lands (T-378): first at its own time; then at its decoding time
+    /// (a transport stream is sought by it); then walking up to it; then, for packets with no time to walk by (ASF), with a seek aimed
+    /// past it, and forward from the earlier keyframe a seek at its own time lands on.
+    /// </summary>
+    private async Task<(byte[] Data, int? NalLengthSize, long Size, byte[] Next)?> ReadCutPacketAsync(
+        string path, TimeSpan keyframe, CancellationToken ct)
+    {
+        // One packet more than the keyframe: the one stored next says whether a picture crosses the cut.
+        var at = keyframe + FrameTimeTolerance;
+        if (await ReadKeyframeBytesAsync(path, at, 2, keyframe, ct).ConfigureAwait(false) is { } direct)
+        {
+            return direct;
+        }
+
+        var points = await GetKeyframeSeekPointsAsync(path, ct).ConfigureAwait(false);
+        foreach (var point in points ?? Array.Empty<KeyframeSeekPoint>())
+        {
+            if ((point.Presentation - keyframe).Duration() <= IdrKeyframeTimeTolerance && point.Decoding >= TimeSpan.Zero
+                && await ReadKeyframeBytesAsync(path, point.Decoding, 2, keyframe, ct).ConfigureAwait(false) is { } decoded)
+            {
+                return decoded;
+            }
+        }
+
+        if (await FindKeyframePacketAsync(path, keyframe, ct).ConfigureAwait(false) is { } found
+            && await ReadKeyframeBytesAsync(path, found.From, found.Index + 2, keyframe, ct).ConfigureAwait(false) is { } walked)
+        {
+            return walked;
+        }
+
+        foreach (var past in PastTheKeyframe)
+        {
+            if (await ReadKeyframeBytesAsync(path, keyframe + past, 2, keyframe, ct).ConfigureAwait(false) is { } aimed)
+            {
+                return aimed;
+            }
+        }
+
+        // A short group's keyframe is within the first few packets; the whole read of a high bit rate file is hundreds of megabytes.
+        return await ReadKeyframeBytesAsync(path, at, EdgeFirstPackets, keyframe, ct).ConfigureAwait(false)
+            ?? await ReadKeyframeBytesAsync(path, at, TimelessKeyframePackets, keyframe, ct).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// The leading bytes of the first video stream's packet that is the keyframe at <paramref name="keyframeTime"/>, among the
+    /// <paramref name="count"/> packets read from <paramref name="from"/> (<paramref name="firstOnly"/>: the first of them alone), with
+    /// its framing and size; null when it is not among them or cannot be read (T-223, T-378).
+    /// </summary>
+    private async Task<(byte[] Data, int? NalLengthSize, long Size, byte[] Next)?> ReadKeyframeBytesAsync(
+        string path, TimeSpan from, int count, TimeSpan keyframeTime, CancellationToken ct, bool firstOnly = false)
+    {
+        var interval = string.Create(CultureInfo.InvariantCulture, $"{from.TotalSeconds:0.######}%+#{count}");
         var args = FfmpegArgs.ForFfprobe()
             .Raw(
                 "-v", "error",
@@ -1140,18 +1253,18 @@ public sealed class MediaProbe : IMediaProbe, IVideoFrameProbe, ISeekLandingProb
             return null;
         }
 
-        if (root?.Packets is not { Count: > 0 } packets)
+        var index = root?.Packets?.FindIndex(p => IsKeyframeFlag(p.Flags)
+            && TryParseSeconds(p.PtsTime ?? p.DtsTime, out var time)
+            && (time - keyframeTime).Duration() <= IdrKeyframeTimeTolerance) ?? -1;
+        if (root?.Packets is null || index < 0 || (firstOnly && index > 0))
         {
             return null;
         }
 
-        var packet = packets[0];
-        if (!IsKeyframeFlag(packet.Flags)
-            || !TryParseSeconds(packet.PtsTime ?? packet.DtsTime, out var time)
-            || (time - keyframeTime).Duration() > IdrKeyframeTimeTolerance)
-        {
-            return null;
-        }
+        var packet = root.Packets[index];
+        var next = index + 1 < root.Packets.Count
+            ? H264Packet.BytesFromHexDump(root.Packets[index + 1].Data, KeyframeBytesRead) ?? Array.Empty<byte>()
+            : Array.Empty<byte>();
 
         // The packet's framing comes from the stream (is_avc, nal_length_size) and its size from the packet: the bytes are read in
         // that one framing only, with every length held against the size (H264Packet). A stream that says neither is no answer.
@@ -1171,20 +1284,12 @@ public sealed class MediaProbe : IMediaProbe, IVideoFrameProbe, ISeekLandingProb
             }
         }
 
-        if (lengthSize is not { } nalLengthSize
-            || !long.TryParse(packet.Size, NumberStyles.None, CultureInfo.InvariantCulture, out var packetSize))
+        if (!long.TryParse(packet.Size, NumberStyles.None, CultureInfo.InvariantCulture, out var packetSize))
         {
             return null;
         }
 
-        var kind = H264Packet.FirstPictureKind(
-            H264Packet.BytesFromHexDump(packet.Data, KeyframeBytesRead) ?? Array.Empty<byte>(), nalLengthSize, packetSize);
-        return kind switch
-        {
-            H264PictureKind.Idr => true,
-            H264PictureKind.NonIdr => false,
-            _ => null,
-        };
+        return (H264Packet.BytesFromHexDump(packet.Data, KeyframeBytesRead) ?? Array.Empty<byte>(), lengthSize, packetSize, next);
     }
 
     // T-305: most files have their second keyframe within a few seconds, and 30 s of a 4K file is hundreds of megabytes.
@@ -1466,11 +1571,57 @@ public sealed class MediaProbe : IMediaProbe, IVideoFrameProbe, ISeekLandingProb
     /// <inheritdoc />
     public async Task<KeyframeEdge?> GetKeyframeEdgeAsync(string path, TimeSpan keyframe, CancellationToken ct = default)
     {
-        if (string.IsNullOrWhiteSpace(path) || !File.Exists(path) || keyframe < TimeSpan.Zero)
+        if (string.IsNullOrWhiteSpace(path) || !File.Exists(path) || keyframe < TimeSpan.Zero
+            || await FindKeyframePacketAsync(path, keyframe, ct).ConfigureAwait(false) is not { } found)
         {
             return null;
         }
 
+        var (from, at, packets, ended, count) = found;
+        var key = packets[at];
+        var leading = false;
+        while (true)
+        {
+            for (var i = at + 1; i < packets.Count; i++)
+            {
+                if (packets[i].Pts > key.Pts)
+                {
+                    return new KeyframeEdge(key.Pts - key.Dts, leading);
+                }
+
+                leading = true;
+            }
+
+            if (ended)
+            {
+                return new KeyframeEdge(key.Pts - key.Dts, leading);
+            }
+
+            if (count >= EndTrimMaxPackets)
+            {
+                return null;
+            }
+
+            count = Math.Min(count * 2, EndTrimMaxPackets);
+            if (await ReadBoundPacketsAsync(path, from, count, ct).ConfigureAwait(false) is not { Count: > 0 } more
+                || more.Count <= at)
+            {
+                return null;
+            }
+
+            ended = more.Count < count;
+            (packets, leading) = (more, false);
+        }
+    }
+
+    /// <summary>
+    /// Where the packet that is the keyframe at <paramref name="keyframe"/> stands in a read of the first video stream (T-371, T-378):
+    /// read from where a seek to the keyframe lands (from earlier when that is later than the keyframe) until it is met. Null when it
+    /// cannot be said, or it is not met within 16,384 packets.
+    /// </summary>
+    private async Task<(TimeSpan From, int Index, List<BoundPacket> Packets, bool Ended, int Count)?> FindKeyframePacketAsync(
+        string path, TimeSpan keyframe, CancellationToken ct)
+    {
         // A seek to the keyframe's own time may land before it (the walk goes on to it) or, on some index, after it: then start earlier.
         var from = keyframe;
         foreach (var back in new[] { 1, 5, 30 })
@@ -1501,22 +1652,7 @@ public sealed class MediaProbe : IMediaProbe, IVideoFrameProbe, ISeekLandingProb
             var at = packets.FindIndex(p => p.Key && (p.Pts - keyframe).Duration() <= EndTrimLandingTolerance);
             if (at >= 0)
             {
-                var key = packets[at];
-                var leading = false;
-                for (var i = at + 1; i < packets.Count; i++)
-                {
-                    if (packets[i].Pts > key.Pts)
-                    {
-                        return new KeyframeEdge(key.Pts - key.Dts, leading);
-                    }
-
-                    leading = true;
-                }
-
-                if (ended)
-                {
-                    return new KeyframeEdge(key.Pts - key.Dts, leading);
-                }
+                return (from, at, packets, ended, count);
             }
 
             if (ended || count >= EndTrimMaxPackets)

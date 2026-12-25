@@ -46,6 +46,7 @@ public sealed class SplitEngine : ISplitEngine
     private readonly IHeadKeyframeProbe? _keyframeTimes; // T-371: the decoding times a scan already holds (Matroska, fragmented MP4, FLV)
     private readonly IKeyframePacketProbe? _packets; // T-330: which video packet each keyframe is, for an AVI the muxer cannot time
     private readonly IHiddenEdgesProbe? _edges; // T-348: what an MP4 or QuickTime file hides at its end, and in its sound
+    private readonly ICutKeyframeProbe? _cuts; // T-378: what a cut on a keyframe leaves behind, from its bytes
     private readonly ErrorLogWriter _logWriter;
     private readonly IDiskSpaceProbe _diskProbe;
     private readonly IOriginalDisposer _originalDisposer;
@@ -105,6 +106,7 @@ public sealed class SplitEngine : ISplitEngine
         _keyframeTimes = probe as IHeadKeyframeProbe;
         _packets = probe as IKeyframePacketProbe;
         _edges = probe as IHiddenEdgesProbe;
+        _cuts = probe as ICutKeyframeProbe;
         _logWriter = logWriter ?? throw new ArgumentNullException(nameof(logWriter));
         _diskProbe = diskProbe ?? throw new ArgumentNullException(nameof(diskProbe));
         _originalDisposer = originalDisposer ?? throw new ArgumentNullException(nameof(originalDisposer));
@@ -235,6 +237,13 @@ public sealed class SplitEngine : ISplitEngine
                 && !await ReroutesFullSetAsync(req, ok.Info, keyframes, plan, settled, warnings, ct).ConfigureAwait(false);
             // T-375: an AVI that cannot be sought is read from its start by the muxer; a part not selected stays in the temp folder.
             muxer = muxer || await CannotSeekAviAsync(req.InputPath, ok.Info, keyframes, selected, ct).ConfigureAwait(false);
+            // T-378: pictures a cut may cost are said, never lost silently. One warning says it for the whole split.
+            if (!warnings.Contains(UncheckedSetWarning)
+                && await LostPicturesAsync(req, ok.Info, keyframes, selected, ct).ConfigureAwait(false) is { } lost)
+            {
+                warnings.Add(lost);
+            }
+
             var produced = muxer
                 ? await ExtractViaSegmentMuxer(req, plan, selected, ok.Info, copyStart, hidden, duration, tempDir, progress, partProgress, ct).ConfigureAwait(false)
                 : await ExtractSelectedPerSegment(
@@ -770,6 +779,110 @@ public sealed class SplitEngine : ISplitEngine
     private const int MaxAimsBack = 8;
 
     private const string UncheckedSetWarning = "Some pictures or sound beside a cut may be missing: the video could not be checked.";
+
+    private const string LostPictureWarning = "Some pictures beside a cut may be missing: they need pictures from the other side of it.";
+
+    private const string TwoVideosWarning =
+        "Some pictures beside a cut may be missing: the file has more than one video, and it can be cut cleanly for only one of them.";
+
+    /// <summary>
+    /// T-378 (SPEC-001 I86): the warning for a split that may cost pictures at a cut, or null. A file with two or more videos is cut where
+    /// the first one has a keyframe, so another one's pictures can end up in neither part: that is said for every cut. An open group at
+    /// the keyframe a part ends on leaves the pictures before it in the next part, where they cannot be decoded. I82's route keeps that
+    /// keyframe too, and <see cref="ReroutesFullSetAsync"/> has asked each cut of a set that stays on the muxer, so only other files are
+    /// asked: by packet times, or, where the container holds no time a picture is shown, by the keyframe's bytes. A keyframe that is only
+    /// a recovery point (intra refresh) starts no part cleanly. A cut that cannot be read is said as not checked. Every cut a written
+    /// part starts or ends on is asked until one says yes.
+    /// </summary>
+    private async Task<string?> LostPicturesAsync(
+        SplitRequest req,
+        MediaInfo info,
+        IReadOnlyList<TimeSpan> keyframes,
+        IReadOnlyList<SelectedSegment> selected,
+        CancellationToken ct)
+    {
+        var starts = selected.Where(s => s.OneBasedIndex > 1).Select(s => s.Planned.SnappedStart).ToList();
+        var ends = selected.Where(s => !s.IsFinalPart).Select(s => s.Planned.SnappedEnd).ToList();
+        if (keyframes.Count == 0 || (starts.Count == 0 && ends.Count == 0))
+        {
+            return null;
+        }
+
+        if (info.VideoStreams.Count(v => !v.IsCoverPicture) > 1)
+        {
+            return TwoVideosWarning;
+        }
+
+        if (info.VideoStreams.Count == 0 || info.VideoStreams[0].IsCoverPicture)
+        {
+            return null;
+        }
+
+        var path = req.InputPath;
+        var video = info.VideoStreams[0];
+        var codec = video.CodecName;
+        var h264 = string.Equals(codec, "h264", StringComparison.OrdinalIgnoreCase);
+        var unread = false;
+        var asked = new Dictionary<TimeSpan, CutKeyframe?>();
+
+        async Task<CutKeyframe?> KeyframeAsync(TimeSpan cut)
+        {
+            if (!asked.TryGetValue(cut, out var known))
+            {
+                known = await AskAsync(() => _cuts!.GetCutKeyframeAsync(path, codec, cut, ct)).ConfigureAwait(false);
+                asked[cut] = known;
+            }
+
+            return known;
+        }
+
+        // Without a video delay no picture is stored after a keyframe and shown before it. A probe that cannot answer the question its
+        // source needs leaves the split as it was. Of a source with no shown times only a codec whose keyframe can be read is asked:
+        // another one's files would all be said unchecked (a Windows-made .wmv is VC-1 with a delay and no B pictures).
+        var byBytes = SplitArgsBuilder.HoldsNoShownTimes(info.Container, codec);
+        if (video.VideoDelay is > 0 && !TakesSeekRoute(req, info, keyframes)
+            && (byBytes ? _cuts is not null && CutKeyframes.Reads(codec) : _landing is not null))
+        {
+            foreach (var end in ends)
+            {
+                bool? open;
+                if (byBytes)
+                {
+                    var kind = await KeyframeAsync(end).ConfigureAwait(false);
+                    open = kind is null ? null : kind != CutKeyframe.Clean;
+                }
+                else
+                {
+                    var edge = await AskAsync(() => _landing!.GetKeyframeEdgeAsync(path, end, ct)).ConfigureAwait(false);
+                    open = edge?.HasLeadingPictures;
+                }
+
+                if (open == true)
+                {
+                    return LostPictureWarning;
+                }
+
+                unread |= open is null;
+            }
+        }
+
+        // Only H.264 keyframes are read for intra refresh.
+        if (h264 && _cuts is not null)
+        {
+            foreach (var start in starts)
+            {
+                var kind = await KeyframeAsync(start).ConfigureAwait(false);
+                if (kind == CutKeyframe.Recovery)
+                {
+                    return LostPictureWarning;
+                }
+
+                unread |= kind is null;
+            }
+        }
+
+        return unread ? UncheckedSetWarning : null;
+    }
 
     /// <summary>
     /// True when the source's parts take <see cref="SplitArgsBuilder.PerSegmentSeek"/> (T-371): an MP4, QuickTime or Matroska file whose

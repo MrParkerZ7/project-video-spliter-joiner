@@ -194,4 +194,37 @@ public sealed class H264PacketTests
     [InlineData("00000000: 0000 0005 0606 01c4 8000 0014 ec41 888  ................")]
     public void ADumpInAnotherShape_IsNoBytes(string? dump) =>
         H264Packet.BytesFromHexDump(dump, 1000).Should().BeNull();
+
+    // serves-spec: SPEC-001#I86 - T-378: the recovery point SEI's recovery_frame_cnt is what tells intra refresh from an open GOP.
+    [Trait("serves-spec", "SPEC-001")]
+    [Theory]
+    [InlineData("00000006 0606020B4480 00000003 419B00", 4, 21)] // x264 intra refresh, as it wrote it: a P slice behind the SEI
+    [InlineData("00000005 060601C480 00000003 619B00", 4, 0)] // x264 open-gop=1: the picture itself is whole
+    [InlineData("00000008 060501AA 0601C480 00000003 619B00", 4, 0)] // two messages in one unit, the second the recovery point
+    [InlineData("0000000C 060504 0000030000 0601C4 80 00000003 619B00", 4, 0)] // an emulation prevention byte in the message before
+    [InlineData("00000001 0606080B44", 0, -1)] // a message cut short
+    [InlineData("00000001 0606020B4480 00000001 419B00", 0, 21)] // Annex B
+    public void RecoveryFrameCount_IsReadFromTheRecoveryPointSei(string hex, int nalLengthSize, int expected)
+    {
+        var bytes = Convert.FromHexString(hex.Replace(" ", string.Empty));
+
+        var count = H264Packet.RecoveryFrameCount(bytes, nalLengthSize, bytes.Length);
+
+        count.Should().Be(expected < 0 ? null : expected);
+    }
+
+    // serves-spec: SPEC-001#I86 - T-378: a picture with no recovery point SEI before it says nothing.
+    [Trait("serves-spec", "SPEC-001")]
+    [Theory]
+    [InlineData("00000003 658880", 4)] // an IDR alone
+    [InlineData("00000004 067F0180 00000003 619B00", 4)] // an SEI of another kind
+    [InlineData("000000FF 0606", 4)] // a length that does not fit
+    [InlineData("", 4)]
+    [InlineData("0000000165", 9)] // no framing
+    public void RecoveryFrameCount_IsNull_WithoutOne(string hex, int nalLengthSize)
+    {
+        var bytes = Convert.FromHexString(hex.Replace(" ", string.Empty));
+
+        H264Packet.RecoveryFrameCount(bytes, nalLengthSize, bytes.Length).Should().BeNull();
+    }
 }

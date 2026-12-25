@@ -672,7 +672,8 @@ public sealed class StreamCopySplitScenarioTests : IDisposable
         var result = await Engine(runner, probe).SplitAsync(Request(Input("src.mp4"), Cuts(3, 6, 12), sel: new[] { 2 }));
 
         runner.Runs.Should().ContainSingle();
-        result.Warnings.Should().HaveCount(2);
+        result.Warnings.Should().HaveCount(3);
+        result.Warnings.Should().ContainSingle(w => w.Contains("more than one video"));
         result.Warnings.Should().ContainSingle(w => w.Contains("outside the file bounds"));
         result.Warnings.Should().ContainSingle(w => w.Contains("Part 2 may not start on its keyframe at 3 s"));
     }
@@ -895,7 +896,8 @@ public sealed class StreamCopySplitScenarioTests : IDisposable
         HasPair(runner.Runs[0].Tokens, "-to", "3").Should().BeTrue();
         HasPair(runner.Runs[1].Tokens, "-ss", "6").Should().BeTrue();
         runner.Runs[1].Tokens.Should().NotContain("-to");
-        result.Warnings.Should().ContainSingle().Which.Should().Contain("Part 3").And.Contain("6 s");
+        result.Warnings.Should().HaveCount(2, "the second video is said too (I86)");
+        result.Warnings.Should().ContainSingle(w => w.Contains("Part 3") && w.Contains("6 s"));
         Mp4s(Out).Should().Equal("src_part02.mp4", "src_part03.mp4");
     }
 

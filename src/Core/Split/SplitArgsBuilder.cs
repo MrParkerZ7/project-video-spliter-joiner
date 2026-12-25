@@ -609,6 +609,14 @@ public static class SplitArgsBuilder
         return IsAviContainer(info.Container) && info.VideoStreams.Any(v => v.VideoDelay > 0);
     }
 
+    /// <summary>
+    /// True for a source whose packets hold no time a picture is shown, so an open group cannot be seen in them (T-378): an AVI and an ASF
+    /// keep one time per packet, and ffmpeg gives an H.264 MXF the decoding time as both.
+    /// </summary>
+    internal static bool HoldsNoShownTimes(string? container, string codec) =>
+        IsAviContainer(container) || IsAsfContainer(container)
+        || (string.Equals(container, "mxf", StringComparison.OrdinalIgnoreCase) && string.Equals(codec, "h264", StringComparison.OrdinalIgnoreCase));
+
     /// <summary>True for ffprobe's <c>format_name</c> of an AVI file (<c>avi</c>); null or blank is false.</summary>
     internal static bool IsAviContainer(string? container) => string.Equals(container, "avi", StringComparison.OrdinalIgnoreCase);
 
