@@ -1462,6 +1462,7 @@ public sealed class MediaProbe : IMediaProbe, IVideoFrameProbe, ISeekLandingProb
     /// <summary>The most packets (of every stream) a sound question reads (T-371).</summary>
     internal const int SoundMaxPackets = 3_000;
 
+
     /// <inheritdoc />
     public async Task<KeyframeEdge?> GetKeyframeEdgeAsync(string path, TimeSpan keyframe, CancellationToken ct = default)
     {
@@ -1533,6 +1534,11 @@ public sealed class MediaProbe : IMediaProbe, IVideoFrameProbe, ISeekLandingProb
             return null;
         }
 
+        // Every sound track has to reach back: one stored far ahead of the picture loses its packets while another does not (T-377).
+        var tracks = await ProbeAsync(path, ct).ConfigureAwait(false) is ProbeResult.ProbeSucceeded probed
+            ? probed.Info.AudioStreams.Count
+            : 0;
+
         for (var count = 64; ; count = Math.Min(count * 2, SoundMaxPackets))
         {
             // Every stream: with -select_streams a, ffprobe seeks by the sound's own index, not as ffmpeg's -ss does.
@@ -1541,7 +1547,7 @@ public sealed class MediaProbe : IMediaProbe, IVideoFrameProbe, ISeekLandingProb
                 .Raw(
                     "-v", "error",
                     "-read_intervals", interval,
-                    "-show_entries", "packet=codec_type,pts_time,dts_time",
+                    "-show_entries", "packet=codec_type,stream_index,pts_time,dts_time",
                     "-print_format", "json")
                 .WithPresentationTimes(path)
                 .Input(path);
@@ -1561,16 +1567,63 @@ public sealed class MediaProbe : IMediaProbe, IVideoFrameProbe, ISeekLandingProb
                 return null;
             }
 
-            var sound = packets.FirstOrDefault(p => string.Equals(p.CodecType, "audio", StringComparison.Ordinal));
-            if (sound is not null)
+            var firsts = packets.Where(p => string.Equals(p.CodecType, "audio", StringComparison.Ordinal))
+                .GroupBy(p => p.StreamIndex)
+                .Select(g => g.First())
+                .ToList();
+            foreach (var sound in firsts)
             {
-                return TryParseSeconds(sound.PtsTime ?? sound.DtsTime, out var shown) ? shown <= time : null;
+                if (!TryParseSeconds(sound.PtsTime ?? sound.DtsTime, out var shown))
+                {
+                    return null;
+                }
+
+                // A track that starts later than the time has lost nothing: this packet is its very first.
+                if (shown > time && !await IsFirstPacketAsync(path, sound.StreamIndex, shown, ct).ConfigureAwait(false))
+                {
+                    return false;
+                }
             }
 
-            if (packets.Count < count || count >= SoundMaxPackets)
+            // No packet of a track within the whole read: it has nothing in this stretch (it ended, or starts much later).
+            if ((firsts.Count > 0 && firsts.Count >= tracks) || packets.Count < count || count >= SoundMaxPackets)
             {
                 return true;
             }
+        }
+    }
+
+    /// <summary>
+    /// True when <paramref name="shown"/> is the time of the first packet of the stream <paramref name="streamIndex"/> in the file. Read
+    /// from the file's start: a Matroska track's own <c>start_time</c> says nothing (a track that starts at 40 s reports the file's start).
+    /// </summary>
+    private async Task<bool> IsFirstPacketAsync(string path, int? streamIndex, TimeSpan shown, CancellationToken ct)
+    {
+        if (streamIndex is not { } index)
+        {
+            return false;
+        }
+
+        var args = FfmpegArgs.ForFfprobe()
+            .Raw(
+                "-v", "error",
+                "-select_streams", index.ToString(CultureInfo.InvariantCulture),
+                "-read_intervals", "%+#1",
+                "-show_entries", "packet=pts_time,dts_time",
+                "-print_format", "json")
+            .WithPresentationTimes(path)
+            .Input(path);
+
+        try
+        {
+            var root = JsonDeserialize<FfprobePacketsRoot>(await _ffprobe.RunJsonAsync(args, ct).ConfigureAwait(false));
+            return root?.Packets is [var first, ..]
+                && TryParseSeconds(first.PtsTime ?? first.DtsTime, out var start)
+                && shown <= start + TimeSpan.FromMilliseconds(1);
+        }
+        catch (Exception ex) when (ex is FfprobeException or JsonException)
+        {
+            return false;
         }
     }
 

@@ -74,7 +74,7 @@ internal static class MatroskaInterleave
     /// that sound of a keyframe's first moments sits in the cluster BEFORE it, the one a seek to the keyframe never reads.
     /// The cues are written before the clusters; the seek head is dropped.
     /// </summary>
-    public static byte[] ClusterPerKeyframe(byte[] file, int leadMs, int videoTrack = 1)
+    public static byte[] ClusterPerKeyframe(byte[] file, int leadMs, int videoTrack = 1, int? onlyTrack = null)
     {
         var top = Elements(file, 0, file.Length).ToList();
         var segment = top.First(e => e.Id == SegmentId);
@@ -113,12 +113,14 @@ internal static class MatroskaInterleave
             }
         }
 
-        var sounds = blocks.Where(b => b.Track != videoTrack).OrderBy(b => b.Time).ToList();
+        // With onlyTrack, that sound track alone is stored ahead and the others keep their place (T-377).
+        int Lead(long track) => onlyTrack is null || track == onlyTrack ? leadMs : 0;
+        var sounds = blocks.Where(b => b.Track != videoTrack).OrderBy(b => b.Time - Lead(b.Track)).ToList();
         var order = new List<(int Time, long Track, bool Key, byte[] Raw, int TimeAt)>();
         var next = 0;
         foreach (var picture in blocks.Where(b => b.Track == videoTrack))
         {
-            while (next < sounds.Count && sounds[next].Time <= picture.Time + leadMs)
+            while (next < sounds.Count && sounds[next].Time - Lead(sounds[next].Track) <= picture.Time)
             {
                 order.Add(sounds[next++]);
             }

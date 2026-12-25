@@ -259,6 +259,15 @@ public static class SplitArgsBuilder
     /// <param name="end">E, the keyframe the next part starts on; null for the last part, which runs to the end.</param>
     /// <param name="until">For the last part (<paramref name="end"/> null) of a file that hides its end, the time it stops at (T-348).</param>
     /// <param name="keepEnd">True when E has leading pictures (an open GOP): they cannot be decoded without E, which is kept with them.</param>
+    /// <param name="clampEarlyCues">
+    /// T-377: for the first part of a file with subtitle tracks. A cue timed before the file's start (an MP4 subtitle track's first, empty,
+    /// sample when the sound starts over a second late) is cut at zero, and one that ends there is dropped: left in, ffmpeg's MP4 reader
+    /// moves the whole track to start at its first text.
+    /// </param>
+    /// <param name="side">
+    /// T-377: the tracks that are not picture or sound, copied to a side file (<see cref="SideStreamsFile"/>). The part takes them from it,
+    /// and only the picture and sound from the source, so the source is read no further than the part.
+    /// </param>
     public static FfmpegArgs PerSegmentSeek(
         string inputPath,
         TimeSpan? start,
@@ -268,7 +277,9 @@ public static class SplitArgsBuilder
         TimeSpan sourceStartTime,
         string outputPath,
         string? videoTimeBase = null,
-        TimeSpan? until = null)
+        TimeSpan? until = null,
+        bool clampEarlyCues = false,
+        SideStreams? side = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(inputPath);
         ArgumentException.ThrowIfNullOrWhiteSpace(outputPath);
@@ -286,9 +297,9 @@ public static class SplitArgsBuilder
         var zero = start is { } k ? Floored(k - sourceStartTime) - lead : TimeSpan.Zero;
 
         var args = FfmpegArgs.ForFfmpeg().Raw("-y");
+        var seek = TimeSpan.Zero;
         if (start is not null)
         {
-            var seek = TimeSpan.Zero;
             if (aim is { } a)
             {
                 seek = a == start.Value - lead ? zero : Floored(a - sourceStartTime);
@@ -307,6 +318,25 @@ public static class SplitArgsBuilder
         }
 
         args.Input(inputPath);
+        if (side is not null)
+        {
+            // An MP4 or QuickTime side file is sought where the source is, so a data track starts where it did; a Matroska one, which
+            // holds none, is read whole. Both keep the source's times, which ffmpeg counts from the file's own start and seek.
+            var sideSeek = side.Matroska || seek <= TimeSpan.Zero ? TimeSpan.Zero : sourceStartTime + seek - side.Start;
+            sideSeek = sideSeek > TimeSpan.Zero ? sideSeek : TimeSpan.Zero;
+            var shift = side.Start + sideSeek - sourceStartTime - zero;
+            if (shift != TimeSpan.Zero)
+            {
+                args.Raw("-itsoffset", SplitPlanner.ToFfmpegSeconds(shift));
+            }
+
+            if (sideSeek > TimeSpan.Zero)
+            {
+                args.Raw("-ss", SplitPlanner.ToFfmpegSeconds(sideSeek));
+            }
+
+            args.Input(side.Path);
+        }
 
         var terms = new List<string>();
         if (start is not null)
@@ -336,8 +366,25 @@ public static class SplitArgsBuilder
             terms.Add(DropFrom(Floored(stop - sourceStartTime) - zero));
         }
 
-        args.Raw("-map", "0")
-            .Raw("-c", "copy");
+        if (side is null)
+        {
+            args.Raw("-map", "0");
+        }
+        else
+        {
+            foreach (var index in side.PictureAndSound)
+            {
+                args.Raw("-map", "0:" + index.ToString(CultureInfo.InvariantCulture));
+            }
+
+            args.Raw("-map", "1");
+            if (side.Matroska)
+            {
+                args.Raw("-map", "-1:a"); // the side file's own sound, there only to make it a file
+            }
+        }
+
+        args.Raw("-c", "copy");
         if (start is not null)
         {
             // Per stream: a bare -copypriorss drops the cover picture and the timecode track.
@@ -351,7 +398,47 @@ public static class SplitArgsBuilder
             args.Raw("-bsf:v:0", $"noise=drop=not(eq(pts\\,nopts))*({string.Join("+", terms)})");
         }
 
+        if (start is null && clampEarlyCues)
+        {
+            args.Raw("-bsf:s", EarlyCueFilter);
+        }
+
         return args.Output(outputPath);
+    }
+
+    /// <summary>T-377: drops a cue that ends before zero, and starts one that began before it at zero, its end unchanged.</summary>
+    internal const string EarlyCueFilter =
+        "noise=drop=lt(pts\\,0)*lte((pts+duration)*tb\\,0),setts=pts=max(PTS\\,0):dts=max(DTS\\,0):duration=DURATION+min(PTS\\,0)";
+
+    /// <summary>
+    /// T-377: the command that copies every track that is not picture or sound (subtitles, cover pictures, data, attachments) to
+    /// <paramref name="outputPath"/>, at the source's own times. It reads the whole source, once for a split. A Matroska side file also
+    /// gets a moment of silence: with attachments alone it has no packet, and ffmpeg writes such a file broken.
+    /// </summary>
+    public static FfmpegArgs SideStreamsFile(string inputPath, string outputPath, bool matroska)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(inputPath);
+        ArgumentException.ThrowIfNullOrWhiteSpace(outputPath);
+
+        var args = FfmpegArgs.ForFfmpeg()
+            .Raw("-y", "-copyts")
+            .Input(inputPath);
+        if (matroska)
+        {
+            args.Raw("-f", "lavfi", "-t", "0.01").Input("anullsrc=r=8000:cl=mono");
+        }
+
+        args.Raw("-map", "0", "-map", "-0:V", "-map", "-0:a");
+        if (matroska)
+        {
+            args.Raw("-map", "1:a");
+        }
+
+        return args
+            .Raw("-map_chapters", "-1")
+            .Raw("-c", "copy")
+            .Raw("-avoid_negative_ts", "disabled")
+            .Output(outputPath);
     }
 
     /// <summary>

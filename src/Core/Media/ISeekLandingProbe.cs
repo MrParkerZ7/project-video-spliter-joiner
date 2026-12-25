@@ -48,9 +48,10 @@ public interface ISeekLandingProbe
     Task<KeyframeEdge?> GetKeyframeEdgeAsync(string path, TimeSpan keyframe, CancellationToken ct = default);
 
     /// <summary>
-    /// Whether the first sound packet read after a seek aimed at <paramref name="aim"/>, of any sound track, is shown at or before
-    /// <paramref name="time"/> (T-371): a Matroska file can store its sound far from its picture. True also when no sound packet comes
-    /// within 3,000 packets; null when it cannot be said; never an error.
+    /// Whether the first packet read after a seek aimed at <paramref name="aim"/>, of EVERY sound track (T-377), is shown at or before
+    /// <paramref name="time"/> (T-371): a Matroska file can store its sound far from its picture, one track further than another. True also
+    /// for a track that starts later (that packet is its first in the file) or that has none within 3,000 packets; null when it cannot be
+    /// said; never an error.
     /// </summary>
     Task<bool?> SoundReachesBackAsync(string path, TimeSpan aim, TimeSpan time, CancellationToken ct = default);
 }

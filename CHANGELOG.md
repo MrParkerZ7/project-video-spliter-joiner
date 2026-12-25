@@ -8,6 +8,12 @@ goal; `0.1.0` is the first end-to-end, shippable cut.
 ## [Unreleased]
 
 ### Fixed
+- **A lossless part keeps its subtitles and every sound track.** On an `.mp4` whose sound starts more than a second late (a `.ts`
+  turned into `.mp4`), part 1 showed its first subtitle at the very start. On an `.mkv` with two sound tracks stored apart, a part
+  could lose a moment of one of them. Both are fixed.
+- **A split into several lossless parts no longer reads the whole video for each one.** A subtitle, cover picture, timecode or font
+  in the file made every part read to the end of it. Those tracks are now read once, and each part reads only its own stretch. A
+  single part, such as a Bulk Cut row, still reads as before.
 - **A lossless part of an `.avi` without an index starts where you cut.** On an `.avi` whose index is missing or cut short (a copy that
   stopped early), every part you picked after the first, and every Bulk Cut row, could begin many seconds early, even at the very start,
   and was still reported done. Such a file is now read from its start to cut the parts you picked, so it takes as long as splitting it

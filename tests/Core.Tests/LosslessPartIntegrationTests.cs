@@ -365,6 +365,255 @@ public sealed class LosslessPartIntegrationTests : IClassFixture<LosslessBoundar
         wrong.Should().BeEmpty();
     }
 
+    // serves-spec: SPEC-001#I82 - T-377 repro: an MP4 whose sound starts over a second late, with a text subtitle track (a .ts remux).
+    // Shipped code wrote part 1 with the text of 3.0 s at 0.0 s.
+    [Trait("serves-spec", "SPEC-001")]
+    [SkippableTheory]
+    [InlineData(1)]
+    [InlineData(2)]
+    public async Task APartOfALateStartingFileWithSubtitles_HoldsItsSubtitlesInPlace(int part)
+    {
+        RequireBinaries();
+        var probe = Probe();
+        var plan = await PlanAsync(probe, await LateSubtitlesAsync("00:00:03,000 --> 00:00:03,800\nthree\n\n2\n00:00:07,000 --> 00:00:07,500\nseven"), 6);
+        plan.Media.Start.Should().BeGreaterThan(1, "precondition: the sound starts over a second after the subtitle track");
+
+        var (wrong, warnings) = await SelectedAsync(probe, plan, part);
+
+        wrong.Should().BeEmpty();
+        warnings.Should().BeEmpty();
+    }
+
+    // serves-spec: SPEC-001#I82 - T-377: a cue that begins before the file's start is shown from the start, its end unchanged.
+    [Trait("serves-spec", "SPEC-001")]
+    [SkippableFact]
+    public async Task ACueThatBeginsBeforeTheFilesStart_IsShownFromTheStart()
+    {
+        RequireBinaries();
+        var probe = Probe();
+        var plan = await PlanAsync(probe, await LateSubtitlesAsync("00:00:01,000 --> 00:00:02,000\nearly\n\n2\n00:00:03,000 --> 00:00:03,800\nthree"), 6);
+        var cue = plan.Media.Packets.First(p => p.Kind == "subtitle" && p.Pts >= 0.999 && p.Duration > 0.9);
+
+        var result = await Engine(probe).SplitAsync(new SplitRequest(
+            plan.Source, plan.Cuts, Path.Combine(_dir, "early"), SelectedSegmentIndices: new[] { 1 }));
+
+        var written = (await LosslessPartOracle.ReadAsync(result.Segments.Single().Path, _dir))
+            .Packets.Single(p => p.Kind == "subtitle" && p.Hash == cue.Hash);
+        written.Pts.Should().BeApproximately(0, 0.002);
+        written.Duration.Should().BeApproximately(cue.Pts!.Value + cue.Duration - plan.Media.Start, 0.002);
+    }
+
+    private async Task<string> LateSubtitlesAsync(string cues)
+    {
+        var srt = Path.Combine(_dir, "late.srt");
+        await File.WriteAllTextAsync(srt, "1\n" + cues + "\n");
+        var ts = await MakeAsync("late.ts", Join(Picture(12, 25), Tone(12),
+            new[] { "-c:v", "libx264", "-g", "25", "-keyint_min", "25", "-sc_threshold", "0", "-pix_fmt", "yuv420p", "-c:a", "aac", "-f", "mpegts" }));
+        return await MakeAsync("late.mp4", "-i", ts, "-i", srt, "-map", "0", "-map", "1", "-c", "copy", "-c:s", "mov_text", "-copyts");
+    }
+
+    // serves-spec: SPEC-001#I82 - T-377 repro: two sound tracks, one stored 0.7 s ahead of the picture, a keyframe every half second.
+    // Shipped code asked only the first sound packet read, and the track stored ahead lost 12 packets.
+    [Trait("serves-spec", "SPEC-001")]
+    [SkippableTheory]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(3)]
+    public async Task APartOfAFileWithOneSoundTrackStoredAhead_HoldsEveryPacketOfEveryTrack(int part)
+    {
+        RequireBinaries();
+        var plain = await MakeAsync("tracks.mkv", Join(Picture(10), Tone(10), Tone(10, 880),
+            new[] { "-map", "0", "-map", "1", "-map", "2", "-c:v", "libx264", "-g", "15", "-keyint_min", "15", "-sc_threshold", "0", "-pix_fmt", "yuv420p", "-c:a", "aac" }));
+        var source = Path.Combine(_dir, "ahead.mkv");
+        await File.WriteAllBytesAsync(source, MatroskaInterleave.ClusterPerKeyframe(await File.ReadAllBytesAsync(plain), 700, onlyTrack: 3));
+        var probe = Probe();
+        var plan = await PlanAsync(probe, source, 3, 6);
+
+        var (wrong, warnings) = await SelectedAsync(probe, plan, part);
+
+        wrong.Should().BeEmpty();
+        warnings.Should().BeEmpty();
+    }
+
+    // serves-spec: SPEC-001#I82 - T-377 repro: a sparse track (a subtitle that ends early, a cover picture, an attachment, a timecode)
+    // never ends a run, so shipped code read the file to its end for every part.
+    [Trait("serves-spec", "SPEC-001")]
+    [SkippableTheory]
+    [InlineData("sparse.mkv")]
+    [InlineData("sparse.mp4")]
+    [InlineData("sparse.mov")]
+    [InlineData("fontonly.mkv")] // an attachment and no other sparse track: a side file of attachments alone is written broken
+    public async Task EveryPartOfAFileWithASparseTrack_IsReadNearItsOwnEnd_AndHoldsItsTracks(string name)
+    {
+        RequireBinaries();
+        var source = await SparseAsync(name);
+        var probe = Probe();
+        var plan = await PlanAsync(probe, source, 5, 10, 15);
+        var runner = new ReadingRunner(new FfmpegRunner(Locator()), source);
+
+        var result = await Engine(probe, runner).SplitAsync(new SplitRequest(
+            source, plan.Cuts, Path.Combine(_dir, "sparse"), SelectedSegmentIndices: new[] { 1, 2, 3 }));
+
+        var size = new FileInfo(source).Length;
+        _output.WriteLine($"{size} bytes; read by the part runs: {string.Join(", ", runner.Read)}");
+        runner.Read.Should().HaveCount(3).And.OnlyContain(read => read < size / 2);
+
+        var wrong = new List<string>(result.Warnings);
+        var kinds = (await LosslessPartOracle.ReadAsync(source, _dir)).Packets.Select(p => p.Kind).Distinct().ToList();
+        for (var part = 1; part <= 3; part++)
+        {
+            wrong.AddRange(await CheckAsync(plan, part, result.Segments[part - 1].Path));
+            var written = await Streams(probe, result.Segments[part - 1].Path);
+            var expected = await Streams(probe, source);
+            if (written != expected)
+            {
+                wrong.Add($"part {part}: streams {written} for {expected}");
+            }
+        }
+
+        kinds.Should().Contain("video");
+        wrong.Should().BeEmpty();
+    }
+
+    private static async Task<string> Streams(MediaProbe probe, string path)
+    {
+        var info = ((ProbeResult.ProbeSucceeded)await probe.ProbeAsync(path)).Info;
+        // A Matroska part keeps its cover picture as a track of its own, no longer marked as a cover.
+        var others = info.ExtraStreams - info.VideoStreams.Count(v => v.IsCoverPicture);
+        return $"{info.VideoStreams.Count} video, {info.AudioStreams.Count} sound, {others} other";
+    }
+
+    // serves-spec: SPEC-001#I82 - T-377 review: a data track (the chapter track of an MP4) came into every part from the file's start.
+    [Trait("serves-spec", "SPEC-001")]
+    [SkippableFact]
+    public async Task APartOfAFileWithADataTrack_HoldsNoMoreOfItThanTheSourceHasInThePart()
+    {
+        RequireBinaries();
+        var chapters = Path.Combine(_dir, "chapters.txt");
+        await File.WriteAllTextAsync(chapters, ";FFMETADATA1\n" + string.Concat(Enumerable.Range(0, 20).Select(i =>
+            $"[CHAPTER]\nTIMEBASE=1/1\nSTART={i}\nEND={i + 1}\ntitle=c{i}\n")));
+        var source = await MakeAsync("chapters.mp4", Join(Picture(20, 25), Tone(20), new[] { "-i", chapters, "-map_chapters", "2" },
+            new[] { "-c:v", "libx264", "-g", "25", "-keyint_min", "25", "-sc_threshold", "0", "-pix_fmt", "yuv420p", "-c:a", "aac" }));
+        var probe = Probe();
+        var plan = await PlanAsync(probe, source, 4, 8, 12, 16);
+        (await DataSamplesAsync(source)).Should().BeGreaterThan(0, "precondition: the chapters are a data track");
+
+        var all = await Engine(probe).SplitAsync(new SplitRequest(
+            source, plan.Cuts, Path.Combine(_dir, "all4"), SelectedSegmentIndices: new[] { 1, 2, 3, 4 }));
+        var alone = await Engine(probe).SplitAsync(new SplitRequest(
+            source, plan.Cuts, Path.Combine(_dir, "alone4"), SelectedSegmentIndices: new[] { 4 }));
+
+        (await DataSamplesAsync(all.Segments[3].Path)).Should().BeLessThanOrEqualTo(await DataSamplesAsync(alone.Segments.Single().Path));
+    }
+
+    /// <summary>The samples of the file's data tracks, by their headers: ffmpeg reads no packet of an MP4's chapter track.</summary>
+    private static async Task<int> DataSamplesAsync(string path)
+    {
+        var json = await new FfprobeRunner(Locator()).RunJsonAsync(
+            FfmpegArgs.ForFfprobe().Raw("-v", "error", "-show_entries", "stream=codec_type,nb_frames", "-print_format", "json").Input(path));
+        using var doc = System.Text.Json.JsonDocument.Parse(json);
+        return doc.RootElement.GetProperty("streams").EnumerateArray()
+            .Where(s => s.GetProperty("codec_type").GetString() == "data")
+            .Sum(s => int.Parse(s.GetProperty("nb_frames").GetString()!, CultureInfo.InvariantCulture));
+    }
+
+    // serves-spec: SPEC-001#I82 - T-377 review: a second sound track that starts late does not send a part back to the file's start.
+    [Trait("serves-spec", "SPEC-001")]
+    [SkippableFact]
+    public async Task APartLongBeforeALateSoundTrackStarts_IsStillSought()
+    {
+        RequireBinaries();
+        var source = await MakeAsync("latetrack.mkv", Join(Picture(60, 10), Tone(60),
+            new[] { "-itsoffset", "40" }, Tone(20, 880),
+            new[] { "-map", "0", "-map", "1", "-map", "2", "-c:v", "libx264", "-g", "10", "-keyint_min", "10", "-sc_threshold", "0", "-pix_fmt", "yuv420p", "-c:a", "aac" }));
+        var probe = Probe();
+        var plan = await PlanAsync(probe, source, 10, 20);
+        var runner = new CountingRunner(new FfmpegRunner(Locator()));
+
+        var result = await Engine(probe, runner).SplitAsync(new SplitRequest(
+            source, plan.Cuts, Path.Combine(_dir, "late2"), SelectedSegmentIndices: new[] { 2 }));
+
+        runner.Runs.Should().ContainSingle().Which.Should().Contain("-ss");
+        (await CheckAsync(plan, 2, result.Segments.Single().Path)).Should().BeEmpty();
+    }
+
+    // serves-spec: SPEC-001#I82 - T-377 review: with a track before the sound, the parts keep the source's order of streams.
+    [Trait("serves-spec", "SPEC-001")]
+    [SkippableFact]
+    public async Task APartOfAFileWithASubtitleBeforeItsSound_KeepsTheStreamOrder()
+    {
+        RequireBinaries();
+        var source = await MakeAsync("subsfirst.mkv", "-i", await SourceAsync("subsmkv"), "-map", "0:0", "-map", "0:2", "-map", "0:1", "-c", "copy");
+        var probe = Probe();
+        var plan = await PlanAsync(probe, source, 3, 6);
+
+        var result = await Engine(probe).SplitAsync(new SplitRequest(source, plan.Cuts, Path.Combine(_dir, "order"), SelectedSegmentIndices: new[] { 1, 2 }));
+
+        foreach (var segment in result.Segments)
+        {
+            var written = await LosslessPartOracle.ReadAsync(segment.Path, _dir);
+            written.Packets.GroupBy(p => p.Stream).OrderBy(g => g.Key).Select(g => g.First().Kind)
+                .Should().Equal("video", "subtitle", "audio");
+        }
+    }
+
+    /// <summary>A file of about 30 MB, every frame a keyframe, with a sparse track of the kind its container takes.</summary>
+    private async Task<string> SparseAsync(string name)
+    {
+        var picture = new[] { "-f", "lavfi", "-i", "testsrc=size=640x360:rate=25:duration=60" };
+        var codec = new[] { "-c:v", "mjpeg", "-q:v", "2", "-c:a", "aac" };
+        var srt = Path.Combine(_dir, "sparse.srt");
+        await File.WriteAllTextAsync(srt, "1\n00:00:01,000 --> 00:00:02,000\none\n");
+        if (name.StartsWith("fontonly", StringComparison.Ordinal))
+        {
+            var font = Path.Combine(_dir, "font.ttf");
+            await File.WriteAllTextAsync(font, "not a real font, only bytes");
+            return await MakeAsync(name, Join(picture, Tone(60), codec,
+                new[] { "-attach", font, "-metadata:s:t", "mimetype=application/x-truetype-font" }));
+        }
+
+        if (name.EndsWith(".mov", StringComparison.Ordinal))
+        {
+            return await MakeAsync(name, Join(picture, Tone(60), codec, new[] { "-timecode", "01:00:00:00" }));
+        }
+
+        var cover = await MakeAsync("sparse.jpg", "-f", "lavfi", "-i", "testsrc=size=160x120:rate=1:duration=1", "-frames:v", "1");
+        var plain = await MakeAsync("plain" + Path.GetExtension(name), Join(picture, Tone(60), new[] { "-i", srt }, codec,
+            new[] { "-c:s", name.EndsWith(".mkv", StringComparison.Ordinal) ? "srt" : "mov_text" }));
+        return name.EndsWith(".mkv", StringComparison.Ordinal)
+            ? await MakeAsync(name, "-i", plain, "-map", "0", "-c", "copy",
+                "-attach", cover, "-metadata:s:t", "mimetype=image/jpeg", "-metadata:s:t", "filename=cover.jpg")
+            : await MakeAsync(name, "-i", plain, "-i", cover, "-map", "0", "-map", "1", "-c", "copy", "-disposition:v:1", "attached_pic");
+    }
+
+    /// <summary>Records how many bytes each part's run read of the source (ffmpeg's own count, its first input's).</summary>
+    private sealed class ReadingRunner : IFfmpegRunner
+    {
+        private readonly IFfmpegRunner _inner;
+        private readonly string _source;
+
+        public ReadingRunner(IFfmpegRunner inner, string source) => (_inner, _source) = (inner, source);
+
+        public List<long> Read { get; } = new();
+
+        public async Task<FfmpegResult> RunAsync(
+            FfmpegArgs args, TimeSpan? totalDuration = null, IProgress<double>? progress = null, CancellationToken ct = default)
+        {
+            var tokens = args.ToList().ToList();
+            if (tokens.Contains("-copyts"))
+            {
+                return await _inner.RunAsync(args, totalDuration, progress, ct); // the side file: one read of the whole source
+            }
+
+            var verbose = FfmpegArgs.ForFfmpeg().Raw("-v", "verbose").Raw(tokens.Skip(2).ToArray()); // ForFfmpeg has put the first two in already
+            var result = await _inner.RunAsync(verbose, totalDuration, progress, ct);
+            var first = System.Text.RegularExpressions.Regex.Matches(result.StdErrText, @"Statistics: (\d+) bytes read")
+                .Select(m => long.Parse(m.Groups[1].Value, CultureInfo.InvariantCulture)).DefaultIfEmpty(long.MaxValue).Max();
+            Read.Add(first);
+            return result;
+        }
+    }
+
     private sealed class CountingRunner : IFfmpegRunner
     {
         private readonly IFfmpegRunner _inner;

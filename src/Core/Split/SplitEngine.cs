@@ -591,6 +591,15 @@ public sealed class SplitEngine : ISplitEngine
         var firstVideoIsCover = info.VideoStreams.Count > 0 && info.VideoStreams[0].IsCoverPicture;
         var produced = new List<(PlannedSegment, string)>(selected.Count);
 
+        // T-377: a sparse track (subtitle, cover, timecode, font) never ends, so a part's run read to the file's end. With two or more
+        // parts that end before it, those tracks are read once for the split into a side file instead.
+        // Only when picture and sound come first: a part takes them, then the side file's tracks, and keeps the source's order.
+        var pictureAndSound = info.VideoStreams.Where(v => !v.IsCoverPicture).Concat(info.AudioStreams).Select(s => s.Index).Order().ToList();
+        var side = info.ExtraStreams > 0 && TakesSeekRoute(req, info, keyframes) && selected.Count(s => !s.IsFinalPart) >= 2
+            && pictureAndSound.Count > 0 && pictureAndSound[^1] == pictureAndSound.Count - 1
+            ? await WriteSideStreamsAsync(req, info, pictureAndSound, tempDir, ext, ct).ConfigureAwait(false)
+            : null;
+
         for (var i = 0; i < selected.Count; i++)
         {
             ct.ThrowIfCancellationRequested();
@@ -618,7 +627,7 @@ public sealed class SplitEngine : ISplitEngine
             // T-371: MP4, QuickTime and Matroska parts take the input seek that drops by the time shown; the rest, and a part whose
             // seek cannot be checked, keep the -to command below.
             var routed = await SeekRouteAsync(
-                req, info, keyframes, planned, sel.OneBasedIndex, end, until, settled, tempFile, warnings, ct).ConfigureAwait(false);
+                req, info, keyframes, planned, sel.OneBasedIndex, end, until, settled, side, tempFile, warnings, ct).ConfigureAwait(false);
             TimeSpan? anchor = null;
             var lead = TimeSpan.Zero;
             FfmpegArgs args;
@@ -786,6 +795,7 @@ public sealed class SplitEngine : ISplitEngine
         TimeSpan? end,
         TimeSpan? until,
         Dictionary<TimeSpan, SettledAim> settled,
+        SideStreams? side,
         string tempFile,
         List<string> warnings,
         CancellationToken ct)
@@ -828,7 +838,30 @@ public sealed class SplitEngine : ISplitEngine
         }
 
         return SplitArgsBuilder.PerSegmentSeek(
-            FfmpegInputPath(req), start, aim, end, keepEnd, info.StartTime, tempFile, info.VideoStreams[0].TimeBase, until);
+            FfmpegInputPath(req), start, aim, end, keepEnd, info.StartTime, tempFile, info.VideoStreams[0].TimeBase, until,
+            clampEarlyCues: info.ExtraStreams > 0, side);
+    }
+
+    /// <summary>
+    /// T-377: the side file of the tracks that are not picture or sound, or null when it could not be written or read: each part then
+    /// takes them from the source, and its run reads further.
+    /// </summary>
+    private async Task<SideStreams?> WriteSideStreamsAsync(
+        SplitRequest req, MediaInfo info, IReadOnlyList<int> pictureAndSound, string tempDir, string ext, CancellationToken ct)
+    {
+        // A Matroska source's tracks and attachments go into a Matroska file, whatever the parts are named.
+        var matroska = SplitArgsBuilder.IsMatroskaContainer(info.Container);
+        var path = Path.Combine(tempDir, "side" + (matroska ? ".mkv" : ext));
+        var args = SplitArgsBuilder.SideStreamsFile(FfmpegInputPath(req), path, matroska);
+        AssertCopyInvariant(args);
+        var result = await _runner.RunAsync(args, null, null, ct).ConfigureAwait(false);
+        if (result.ExitCode != 0
+            || await AskAsync(() => _probe.ProbeAsync(path, ct)).ConfigureAwait(false) is not ProbeResult.ProbeSucceeded written)
+        {
+            return null;
+        }
+
+        return new SideStreams(path, written.Info.StartTime, pictureAndSound, matroska);
     }
 
     /// <summary>
