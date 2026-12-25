@@ -182,6 +182,19 @@ public sealed class LosslessBoundaryFixtures : IDisposable
             case "avigop2bf0":
                 return await MakeAviAsync("gop2bf0.avi", "-c:v", "libx264", "-bf", "0", "-keyint_min", "60", "-sc_threshold", "0");
 
+            // T-375: the same files as an interrupted recording leaves them, without the index (idx1) written last; "halfidx" keeps
+            // half of it, so only the keyframes up to the one at 4 s can be sought.
+            case "avinoidxh264":
+                return await CutShortAviAsync("avigop2h264", "noidxh264.avi", 0);
+            case "avinoidxmpeg4":
+                return await CutShortAviAsync("avigop2mpeg4", "noidxmpeg4.avi", 0);
+            case "avinoidxmpeg2":
+                return await CutShortAviAsync("avigop2mpeg2", "noidxmpeg2.avi", 0);
+            case "avinoidxbf0":
+                return await CutShortAviAsync("avigop2bf0", "noidxbf0.avi", 0);
+            case "avihalfidxh264":
+                return await CutShortAviAsync("avigop2h264", "halfidxh264.avi", 0.5);
+
             // T-330 review: the first B-frame comes 3 s in (noise, adaptive B-frames), so it is the first packet with a presentation time.
             case "avilateb":
                 return await MakeAviAsync(
@@ -500,6 +513,24 @@ public sealed class LosslessBoundaryFixtures : IDisposable
         }
 
         return cached;
+    }
+
+    /// <summary>T-375: <paramref name="shape"/>'s AVI cut off inside or before its <c>idx1</c> chunk, keeping <paramref name="indexKept"/> of
+    /// the index's entries.</summary>
+    private async Task<string> CutShortAviAsync(string shape, string name, double indexKept)
+    {
+        var bytes = await File.ReadAllBytesAsync(await GetAsync(shape));
+        var at = 12;
+        while (System.Text.Encoding.ASCII.GetString(bytes, at, 4) != "idx1")
+        {
+            var size = BitConverter.ToInt32(bytes, at + 4);
+            at += 8 + size + (size & 1);
+        }
+
+        var entries = BitConverter.ToInt32(bytes, at + 4) / 16;
+        var path = Path.Combine(Dir, name);
+        await File.WriteAllBytesAsync(path, bytes[..(indexKept == 0 ? at : at + 8 + (16 * (int)(entries * indexKept)))]);
+        return path;
     }
 
     /// <summary>
@@ -1539,6 +1570,121 @@ public sealed class LosslessBoundaryIntegrationTests : IClassFixture<LosslessBou
     [InlineData("avigop2mpeg4")]
     [InlineData("avigop2mpeg2")]
     public async Task BulkLosslessRow_OnAvi_KeptMiddleStartsAtTheSnappedIntro(string shape)
+    {
+        RequireBinaries();
+        var src = await _fx.GetAsync(shape);
+        var probe = Probe();
+        var runner = new FfmpegRunner(Locator());
+        var disposer = new KeepOriginalBackupDisposer();
+        var split = new SplitEngine(runner, probe, new ErrorLogWriter(Path.Combine(_dir, "logs")), new FakeDiskSpaceProbe(long.MaxValue), disposer);
+        var batch = new BulkTrimEngine(
+            split, new KeptMiddleRequestBuilder(probe), new FakeDiskSpaceProbe(long.MaxValue), new SmartCutEngine(runner, probe), disposer);
+
+        var result = await batch.RunAsync(
+            new[] { new BulkTrimItem(src, S(4.5), S(8.5), Path.Combine(_dir, shape + "_trimmed.avi")) },
+            new BulkTrimOptions(Precision: CutPrecision.Lossless));
+
+        result.Items.Single().Outcome.Should().Be(ItemOutcome.Done);
+        var sourceFrames = await LosslessBoundary.FramesAsync(src, _dir);
+        (await AssertStartsOnFrameAsync(sourceFrames, result.Items.Single().OutputPath!, 120)).Should().BeInRange(118, 120);
+    }
+
+    // serves-spec: SPEC-001#I83 - T-375 repro: an AVI without an index (an interrupted recording) cannot be sought, so ffmpeg read on
+    // from where its stream probe had stopped and a selected later part started seconds early, reported done. The same with an index
+    // that stops early.
+    [Trait("serves-spec", "SPEC-001")]
+    [SkippableTheory]
+    [InlineData("avinoidxh264")]
+    [InlineData("avinoidxmpeg4")]
+    [InlineData("avinoidxmpeg2")]
+    [InlineData("avinoidxbf0")]
+    [InlineData("avihalfidxh264")]
+    public async Task SubsetLaterParts_OnAnAviWithoutAnIndex_StartOnTheirKeyframes(string shape)
+    {
+        RequireBinaries();
+        var src = await _fx.GetAsync(shape);
+        var sourceFrames = await LosslessBoundary.FramesAsync(src, _dir);
+        var outDir = Path.Combine(_dir, "later-" + shape);
+
+        var result = await Engine(Probe()).SplitAsync(
+            new SplitRequest(src, new[] { S(4.5), S(8.5) }, outDir, SelectedSegmentIndices: new[] { 2, 3 }));
+
+        result.Segments.Should().HaveCount(2);
+        (await AssertStartsOnFrameAsync(sourceFrames, result.Segments[0].Path, 120)).Should().BeInRange(118, 120);
+        (await AssertStartsOnFrameAsync(sourceFrames, result.Segments[1].Path, 240)).Should().Be(120);
+        Directory.GetFiles(outDir).Should().BeEquivalentTo(result.Segments.Select(s => s.Path), "a part not selected is not written");
+        Directory.GetDirectories(outDir).Should().BeEmpty("the temp folder is swept");
+    }
+
+    /// <summary>The real runner, keeping the commands it ran.</summary>
+    private sealed class RecordingRealRunner : IFfmpegRunner
+    {
+        private readonly FfmpegRunner _real;
+
+        public RecordingRealRunner(FfmpegRunner real) => _real = real;
+
+        public List<IReadOnlyList<string>> Runs { get; } = new();
+
+        public Task<FfmpegResult> RunAsync(
+            FfmpegArgs args, TimeSpan? totalDuration = null, IProgress<double>? progress = null, CancellationToken ct = default)
+        {
+            Runs.Add(args.ToList().ToList());
+            return _real.RunAsync(args, totalDuration, progress, ct);
+        }
+    }
+
+    // serves-spec: SPEC-001#I83 - T-375's control: a real AVI with its index is asked and can be sought, so its selected parts keep the
+    // run a part; without the index one run of the muxer writes them.
+    [Trait("serves-spec", "SPEC-001")]
+    [SkippableTheory]
+    [InlineData("avigop2h264", 2)]
+    [InlineData("avigop2mpeg4", 2)]
+    [InlineData("avigop2mpeg2", 2)]
+    [InlineData("avigop2bf0", 2)]
+    [InlineData("avilateb", 2)]
+    [InlineData("avimpeg4", 2)]
+    [InlineData("avih264", 2)]
+    [InlineData("avinoidxh264", 1)]
+    [InlineData("avinoidxmpeg4", 1)]
+    [InlineData("avihalfidxh264", 1)]
+    public async Task SubsetParts_OfAnAvi_TakeARunEachOnlyWhereItCanBeSought(string shape, int runs)
+    {
+        RequireBinaries();
+        var src = await _fx.GetAsync(shape);
+        var runner = new RecordingRealRunner(new FfmpegRunner(Locator()));
+        var engine = new SplitEngine(runner, Probe(), new ErrorLogWriter(Path.Combine(_dir, "logs")));
+
+        await engine.SplitAsync(new SplitRequest(
+            src, new[] { S(2.5), S(5) }, Path.Combine(_dir, "route-" + shape), SelectedSegmentIndices: new[] { 2, 3 }));
+
+        runner.Runs.Should().HaveCount(runs);
+    }
+
+    // serves-spec: SPEC-001#I83 - T-375: one selected part, the last and a middle one: each starts on its own keyframe.
+    [Trait("serves-spec", "SPEC-001")]
+    [SkippableTheory]
+    [InlineData("avinoidxh264", 2, 120)]
+    [InlineData("avinoidxh264", 3, 240)]
+    [InlineData("avinoidxmpeg4", 3, 240)]
+    public async Task SubsetOnePart_OnAnAviWithoutAnIndex_StartsOnItsKeyframe(string shape, int part, int frame)
+    {
+        RequireBinaries();
+        var src = await _fx.GetAsync(shape);
+        var sourceFrames = await LosslessBoundary.FramesAsync(src, _dir);
+
+        var result = await Engine(Probe()).SplitAsync(new SplitRequest(
+            src, new[] { S(4.5), S(8.5) }, Path.Combine(_dir, "one-" + shape), SelectedSegmentIndices: new[] { part }));
+
+        (await AssertStartsOnFrameAsync(sourceFrames, result.Segments.Single().Path, frame)).Should().BeInRange(118, 120);
+        Path.GetFileName(result.Segments.Single().Path).Should().Contain($"part{part:00}");
+    }
+
+    // serves-spec: SPEC-001#I83 - T-375: a Bulk Cut lossless row on an AVI without an index keeps its middle from the intro's keyframe.
+    [Trait("serves-spec", "SPEC-001")]
+    [SkippableTheory]
+    [InlineData("avinoidxh264")]
+    [InlineData("avinoidxmpeg4")]
+    public async Task BulkLosslessRow_OnAnAviWithoutAnIndex_KeptMiddleStartsAtTheSnappedIntro(string shape)
     {
         RequireBinaries();
         var src = await _fx.GetAsync(shape);

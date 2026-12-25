@@ -464,14 +464,12 @@ public sealed class SeekAimTests : IDisposable
         ValueAfter(runner2.Runs.Single().Tokens, "-ss").Should().Be("3");
     }
 
-    // serves-spec: SPEC-001#I75 / I74 - Matroska goes by its video delay (T-245) and is never asked; MPEG-TS keeps the keyframe, AVI goes by its delay like Matroska (T-330); neither is asked.
+    // serves-spec: SPEC-001#I75 / I74 - Matroska goes by its video delay (T-245) and is never asked; MPEG-TS keeps the keyframe and is not asked.
     [Trait("serves-spec", "SPEC-001")]
     [Theory]
     [InlineData("matroska,webm", ".mkv", 2, "3.130435")]
     [InlineData("matroska,webm", ".mkv", 0, "3.000001")]
     [InlineData("mpegts", ".ts", 2, "3")]
-    [InlineData("avi", ".avi", 2, "3.130435")]
-    [InlineData("avi", ".avi", 0, "3")]
     public async Task Subset_OnOtherContainers_IsNeverAskedWhereASeekLands(string container, string extension, int delay, string expectedSs)
     {
         var info = Info(container);
@@ -481,6 +479,119 @@ public sealed class SeekAimTests : IDisposable
         var (runner, _) = await SubsetAsync(probe, extension, new[] { 2 }, 3, 6);
 
         ValueAfter(runner.Runs.Single().Tokens, "-ss").Should().Be(expectedSs);
+        probe.Asked.Should().BeEmpty();
+    }
+
+    private static MediaInfo AviInfo(int delay)
+    {
+        var info = Info("avi");
+        return info with { VideoStreams = info.VideoStreams.Select(v => v with { VideoDelay = delay }).ToList() };
+    }
+
+    // serves-spec: SPEC-001#I83 - an AVI's aim goes by its delay (T-330); it is asked only whether it can be sought (T-375): the last two
+    // keyframes, once, whatever the number of parts.
+    [Trait("serves-spec", "SPEC-001")]
+    [Theory]
+    [InlineData(2, "3.130435")]
+    [InlineData(0, "3")]
+    public async Task Subset_OnAnAviThatCanBeSought_IsCutPartByPart(int delay, string expectedSs)
+    {
+        var probe = new LandingInfoProbe(AviInfo(delay), Keyframes, aim => aim);
+
+        var (runner, _) = await SubsetAsync(probe, ".avi", new[] { 2, 3 }, 3, 6);
+
+        runner.Runs.Should().HaveCount(2);
+        ValueAfter(runner.Runs[0].Tokens, "-ss").Should().Be(expectedSs);
+        probe.Asked.Should().Equal(S(8), S(9));
+    }
+
+    // serves-spec: SPEC-001#I83 - T-375: a seek that lands elsewhere, or nowhere that can be told, on either keyframe asked: the muxer
+    // reads the file from its start, every part is cut and only the selected ones are moved out.
+    [Trait("serves-spec", "SPEC-001")]
+    [Theory]
+    [InlineData(0.0, 0.0)]
+    [InlineData(8.0, 8.0)]
+    [InlineData(null, null)]
+    [InlineData(8.0, null)]
+    public async Task Subset_OnAnAviThatCannotBeSought_IsCutByTheMuxer_AndKeepsOnlyTheSelectedParts(double? forEight, double? forNine)
+    {
+        var probe = new LandingInfoProbe(
+            AviInfo(0), Keyframes, aim => (aim == S(8) ? forEight : forNine) is { } landed ? S(landed) : null);
+
+        var (runner, result) = await SubsetAsync(probe, ".avi", new[] { 2 }, 3, 6);
+
+        var tokens = runner.Runs.Should().ContainSingle().Which.Tokens;
+        tokens.Should().Contain("segment").And.NotContain("-ss");
+        ValueAfter(tokens, "-segment_times").Split(',').Should().HaveCount(2);
+        var part = result.Segments.Should().ContainSingle().Which.Path;
+        Path.GetFileName(part).Should().Be("src_part02.avi");
+        Directory.GetFiles(Path.GetDirectoryName(part)!).Should().Equal(part);
+        Directory.GetDirectories(Path.GetDirectoryName(part)!).Should().BeEmpty();
+    }
+
+    private async Task<SplitResult> SplitUnseekableAviAsync(IFfmpegRunner runner, string outDir, IProgress<PartProgress>? parts = null)
+    {
+        var input = Path.Combine(_dir, "src.avi");
+        File.WriteAllText(input, "placeholder");
+        Directory.CreateDirectory(outDir);
+        return await new SplitEngine(runner, new LandingInfoProbe(AviInfo(0), Keyframes, _ => null)).SplitAsync(
+            new SplitRequest(input, new[] { S(3), S(6) }, outDir, SelectedSegmentIndices: new[] { 2 }), partProgress: parts);
+    }
+
+    // serves-spec: SPEC-001#I61 / I60 - T-375: the muxer runs through the parts not selected too; no sample names one of them, and the
+    // selected part is reported done once the run is past it.
+    [Trait("serves-spec", "SPEC-001")]
+    [Fact]
+    public async Task Subset_OnAnAviThatCannotBeSought_ReportsOnlyTheSelectedParts()
+    {
+        var samples = new List<PartProgress>();
+
+        await SplitUnseekableAviAsync(new RecordingTimingRunner(0.1, 0.45, 0.9), Path.Combine(_dir, "progress"), new CollectingProgress<PartProgress>(samples.Add));
+
+        samples.Should().OnlyContain(p => p.PartIndex == 2 && p.PartCount == 3);
+        samples.Select(p => Math.Round(p.PartFraction, 3)).Should().Equal(0.5, 1.0, 1.0);
+    }
+
+    /// <summary>A muxer run that writes the first two of its three parts, as one that missed a cut does.</summary>
+    private sealed class OnePartShortRunner : IFfmpegRunner
+    {
+        public Task<FfmpegResult> RunAsync(
+            FfmpegArgs args, TimeSpan? totalDuration = null, IProgress<double>? progress = null, CancellationToken ct = default)
+        {
+            var pattern = args.ToList()[^1];
+            for (var i = 0; i < 2; i++)
+            {
+                File.WriteAllText(pattern.Replace("%03d", i.ToString("000"), StringComparison.Ordinal), "seg");
+            }
+
+            return Task.FromResult(new FfmpegResult(0, Array.Empty<string>()));
+        }
+    }
+
+    // serves-spec: SPEC-001#I83 - T-375: the muxer numbers its files in the order it cuts them, so one short means part 2's file may hold
+    // another part: nothing is moved, although the selected part's file is there.
+    [Trait("serves-spec", "SPEC-001")]
+    [Fact]
+    public async Task Subset_OnAnAviThatCannotBeSought_WhereAPlannedPartIsMissing_MovesNothing()
+    {
+        var outDir = Path.Combine(_dir, "short");
+
+        var act = () => SplitUnseekableAviAsync(new OnePartShortRunner(), outDir);
+
+        (await act.Should().ThrowAsync<SplitException>()).WithMessage("*got fewer segments than planned*");
+        Directory.GetFileSystemEntries(outDir).Should().BeEmpty();
+    }
+
+    // serves-spec: SPEC-001#I83 - T-375: the part at the file's start seeks nothing, so nothing is asked and it is cut alone.
+    [Trait("serves-spec", "SPEC-001")]
+    [Fact]
+    public async Task Subset_OfAnAvisFirstPartAlone_IsNotAskedWhetherTheFileCanBeSought()
+    {
+        var probe = new LandingInfoProbe(AviInfo(0), Keyframes, _ => null);
+
+        var (runner, _) = await SubsetAsync(probe, ".avi", new[] { 1 }, 3, 6);
+
+        runner.Runs.Should().ContainSingle().Which.Tokens.Should().NotContain("segment").And.NotContain("-ss");
         probe.Asked.Should().BeEmpty();
     }
 

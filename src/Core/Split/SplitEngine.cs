@@ -219,7 +219,7 @@ public sealed class SplitEngine : ISplitEngine
 
             // T-049 routing: the full contiguous set → the single-pass segment muxer (unchanged fast
             // path). A strict SUBSET → the per-segment -ss/-to copy path, one ffmpeg run per selected
-            // part, so ONLY the chosen ranges are written.
+            // part, so ONLY the chosen ranges are written. T-375: but for an AVI that cannot be sought, whose subset the muxer writes.
             // T-219: both paths convert the plan's source timestamps to ffmpeg's time base from the probe made above
             // (the muxer by the first keyframe, the per-segment seek by the format's start_time).
             // T-337: not the muxer for an ASF file. The muxer cuts on no packet without a presentation time, and a .wmv with a video
@@ -233,8 +233,10 @@ public sealed class SplitEngine : ISplitEngine
             var settled = new Dictionary<TimeSpan, SettledAim>();
             var muxer = isFullSet && (keyframes.Count == 0 || !SplitArgsBuilder.IsAsfContainer(ok.Info.Container))
                 && !await ReroutesFullSetAsync(req, ok.Info, keyframes, plan, settled, warnings, ct).ConfigureAwait(false);
+            // T-375: an AVI that cannot be sought is read from its start by the muxer; a part not selected stays in the temp folder.
+            muxer = muxer || await CannotSeekAviAsync(req.InputPath, ok.Info, keyframes, selected, ct).ConfigureAwait(false);
             var produced = muxer
-                ? await ExtractAllViaSegmentMuxer(req, plan, ok.Info, copyStart, hidden, duration, tempDir, progress, partProgress, ct).ConfigureAwait(false)
+                ? await ExtractViaSegmentMuxer(req, plan, selected, ok.Info, copyStart, hidden, duration, tempDir, progress, partProgress, ct).ConfigureAwait(false)
                 : await ExtractSelectedPerSegment(
                     req, selected, plan.Segments.Count, fileDuration, ok.Info, keyframes, hidden, settled, warnings,
                     tempDir, progress, partProgress, ct).ConfigureAwait(false);
@@ -390,18 +392,49 @@ public sealed class SplitEngine : ISplitEngine
     }
 
     /// <summary>
+    /// T-375: true when an AVI cannot be sought to the end of itself: it has no index (an interrupted recording), or one that stops early.
+    /// Its demuxer then reads on from wherever it is, so a part cut with an input seek started seconds early and was reported done. Asked
+    /// of the last two keyframes after the first, and only when a selected part needs a seek: a file that cannot be sought answers every
+    /// seek from one place, which two keyframes cannot both be. A seek that cannot be checked counts as one that fails, since reading the
+    /// file from its start is right either way, only slower.
+    /// </summary>
+    private async Task<bool> CannotSeekAviAsync(
+        string path, MediaInfo info, IReadOnlyList<TimeSpan> keyframes, IReadOnlyList<SelectedSegment> selected, CancellationToken ct)
+    {
+        // A part that starts at or before the first keyframe is read from the file's start and seeks nothing.
+        if (_landing is null || !SplitArgsBuilder.IsAviContainer(info.Container) || keyframes.Count == 0
+            || selected.All(s => s.Planned.SnappedStart <= keyframes[0]))
+        {
+            return false;
+        }
+
+        foreach (var keyframe in keyframes.Skip(1).TakeLast(2))
+        {
+            var landed = await SeekAim.LandingAsync(_landing, path, keyframe, ct).ConfigureAwait(false);
+            if (landed is null || (landed.Value - keyframe).Duration() > SeekAim.LandingTolerance)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
     /// The full-set fast path: one single-pass segment-muxer command writes every contiguous part into
     /// <paramref name="tempDir"/> as part000, part001, … which are then mapped in plan order onto the planned
-    /// destinations. T-219: the boundaries are handed to the muxer in its own time base
+    /// destinations. T-375: it also writes the subset of an AVI that cannot be sought: every part is written, and only the
+    /// <paramref name="selected"/> ones are handed on and reported. T-219: the boundaries are handed to the muxer in its own time base
     /// (<see cref="ToMuxerSegmentTimes"/>) with a half-frame tolerance (<see cref="HalfFrameDelta"/>), so on a
     /// B-frame source or one whose video does not start at 0 every part starts on its planned keyframe. (A cut on
     /// the first keyframe would convert to 0, which the muxer does not cut at; the planner
     /// drops such a cut, SPEC-001 I7, so no boundary at 0 reaches the muxer: T-233.) <paramref name="copyStart"/> is the time a
     /// stream copy of the video starts at, null when no keyframe is known: it is where the muxer's time base starts (T-340).
     /// </summary>
-    private async Task<IReadOnlyList<(PlannedSegment Planned, string TempFile)>> ExtractAllViaSegmentMuxer(
+    private async Task<IReadOnlyList<(PlannedSegment Planned, string TempFile)>> ExtractViaSegmentMuxer(
         SplitRequest req,
         SplitPlan plan,
+        IReadOnlyList<SelectedSegment> selected,
         MediaInfo info,
         TimeSpan? copyStart,
         Hidden hidden,
@@ -451,7 +484,16 @@ public sealed class SplitEngine : ISplitEngine
                 {
                     var time = TimeSpan.FromSeconds(fraction * duration.TotalSeconds);
                     var (partIndex, partFraction) = PartMapping.PartAt(time, boundaries, duration);
-                    partProgress.Report(new PartProgress(partIndex, partCount, partFraction));
+
+                    // T-375: a part not selected has no row to move; past a selected one, that one is done.
+                    if (selected.Any(s => s.OneBasedIndex == partIndex))
+                    {
+                        partProgress.Report(new PartProgress(partIndex, partCount, partFraction));
+                    }
+                    else if (selected.LastOrDefault(s => s.OneBasedIndex < partIndex) is { OneBasedIndex: > 0 } passed)
+                    {
+                        partProgress.Report(new PartProgress(passed.OneBasedIndex, partCount, 1.0));
+                    }
                 }
             });
 
@@ -460,16 +502,21 @@ public sealed class SplitEngine : ISplitEngine
 
         // Ensure every written part lands as Done even if ffmpeg's last time= sample stopped short of
         // the final boundary (the overall bar is set to 1.0 by the caller after the move phase).
-        partProgress?.Report(new PartProgress(partCount, partCount, 1.0));
+        partProgress?.Report(new PartProgress(selected[^1].OneBasedIndex, partCount, 1.0));
 
-        var produced = new List<(PlannedSegment, string)>(plan.Segments.Count);
-        for (var i = 0; i < plan.Segments.Count; i++)
+        // The muxer numbers its files from 0 in the order it cuts them, so a cut it missed would hand on another part's file under this
+        // part's number: every planned file is there, or none is moved.
+        var files = Enumerable.Range(0, partCount).Select(i => Path.Combine(tempDir, $"part{i:000}{ext}")).ToList();
+        if (files.FirstOrDefault(file => !File.Exists(file)) is { } missing)
         {
-            produced.Add((plan.Segments[i], Path.Combine(tempDir, $"part{i:000}{ext}")));
+            throw MissingSegment(missing);
         }
 
-        return produced;
+        return selected.Select(s => (s.Planned, files[s.OneBasedIndex - 1])).ToList();
     }
+
+    private static SplitException MissingSegment(string tempFile) =>
+        new($"Expected segment '{tempFile}' was not produced by ffmpeg (got fewer segments than planned).");
 
     /// <summary>
     /// T-219: the plan's interior keyframe times (source timestamps), counted from <paramref name="origin"/> and clamped at zero.
@@ -1113,8 +1160,7 @@ public sealed class SplitEngine : ISplitEngine
         {
             if (!File.Exists(tempFile))
             {
-                throw new SplitException(
-                    $"Expected segment '{tempFile}' was not produced by ffmpeg (got fewer segments than planned).");
+                throw MissingSegment(tempFile);
             }
         }
 

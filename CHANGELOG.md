@@ -8,6 +8,10 @@ goal; `0.1.0` is the first end-to-end, shippable cut.
 ## [Unreleased]
 
 ### Fixed
+- **A lossless part of an `.avi` without an index starts where you cut.** On an `.avi` whose index is missing or cut short (a copy that
+  stopped early), every part you picked after the first, and every Bulk Cut row, could begin many seconds early, even at the very start,
+  and was still reported done. Such a file is now read from its start to cut the parts you picked, so it takes as long as splitting it
+  into all its parts.
 - **Videos with a timecode track can be joined.** Joining two camera `.mov` or `.mp4` files that hold a timecode or other metadata
   track failed before anything was written. They now join with all picture and sound; the data tracks are not copied, and the
   result says so.
