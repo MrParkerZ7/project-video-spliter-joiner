@@ -68,8 +68,9 @@ internal static class LosslessPartOracle
             wrong.Add($"picture starts at {part.Frames[0].Seconds:0.######}, wanted {expected[0].Seconds - zero:0.######}");
         }
 
-        // The first video stream only: a cover picture is a video stream whose one packet has no time.
-        var picture = part.Packets.Where(p => p.Kind == "video").Select(p => p.Stream).DefaultIfEmpty(-1).Min();
+        // The picture only, the video stream with the most packets: a cover picture is a video stream whose one packet has no time.
+        var picture = part.Packets.Where(p => p.Kind == "video").GroupBy(p => p.Stream)
+            .OrderByDescending(g => g.Count()).Select(g => g.Key).DefaultIfEmpty(-1).First();
         if (part.Packets.Any(p => p.Kind == "video" && p.Stream == picture && p.Pts is null))
         {
             wrong.Add("a picture packet has no time");

@@ -306,7 +306,7 @@ public sealed class MediaProbeScenarioTests : IDisposable
 
         answer.Should().BeTrue();
         var run = runner.Runs.Should().ContainSingle("one ffprobe query reads the one packet").Subject;
-        AssertPair(run, "-select_streams", "v:0");
+        AssertPair(run, "-select_streams", "V:0");
         AssertPair(run, "-read_intervals", "2.001%+#1");
         AssertPair(run, "-show_entries", "packet=pts_time,dts_time,flags,size,data:stream=is_avc,nal_length_size");
         run.Should().Contain("-show_data");

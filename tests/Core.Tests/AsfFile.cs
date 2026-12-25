@@ -36,8 +36,11 @@ internal static class AsfFile
         return count;
     }
 
-    /// <summary>The file with <paramref name="jpeg"/> as its cover, a <c>WM/Picture</c> in an Extended Content Description object at the header's end.</summary>
-    public static byte[] WithCover(byte[] file, byte[] jpeg)
+    /// <summary>
+    /// The file with <paramref name="jpeg"/> as its cover, a <c>WM/Picture</c> in an Extended Content Description object at the header's end, or,
+    /// with <paramref name="first"/>, ahead of every other object, so the cover is stream 0 and the video comes after it (T-343).
+    /// </summary>
+    public static byte[] WithCover(byte[] file, byte[] jpeg, bool first = false)
     {
         static byte[] Text(string s) => Encoding.Unicode.GetBytes(s + "\0");
         static byte[] Bytes(Action<BinaryWriter> write)
@@ -78,7 +81,8 @@ internal static class AsfFile
 
         // The header object: id 16, size 8, number of objects 4.
         var headerSize = (int)BinaryPrimitives.ReadInt64LittleEndian(file.AsSpan(16));
-        var result = file[..headerSize].Concat(added).Concat(file[headerSize..]).ToArray();
+        var at = first ? 30 : headerSize; // the header object's own fields come before its first object
+        var result = file[..at].Concat(added).Concat(file[at..]).ToArray();
         BinaryPrimitives.WriteInt64LittleEndian(result.AsSpan(16), headerSize + added.Length);
         BinaryPrimitives.WriteInt32LittleEndian(result.AsSpan(24), BinaryPrimitives.ReadInt32LittleEndian(file.AsSpan(24)) + 1);
         return result;

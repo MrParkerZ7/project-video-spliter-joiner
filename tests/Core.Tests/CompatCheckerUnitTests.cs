@@ -26,6 +26,39 @@ public class CompatCheckerUnitTests
         return new MediaInfo(TimeSpan.FromSeconds(dur), "mov,mp4,m4a,3gp,3g2,mj2", v, a);
     }
 
+    /// <summary>A clip as the probe lists it, its picture first whatever place a cover is stored in.</summary>
+    private static MediaInfo Stored(int picture, int sound, int? cover)
+    {
+        var video = Video() with { Index = picture };
+        var videos = cover is { } at
+            ? new[] { video, new StreamInfo(at, "mjpeg", "video", 160, 120, "yuvj420p", null, null, "1/90000", IsCoverPicture: true) }
+            : new[] { video };
+        return new MediaInfo(TimeSpan.FromSeconds(5), "mov,mp4,m4a,3gp,3g2,mj2", videos, new[] { Audio() with { Index = sound } });
+    }
+
+    // serves-spec: SPEC-003 - T-343: the concat demuxer matches streams by their place, so where a clip holds a cover, a picture or a
+    // sound at another place would be joined into the wrong track and reported done.
+    [Trait("serves-spec", "SPEC-003")]
+    [Theory]
+    [InlineData(1, 2, 0, 0, 1, null, false)] // cover first, then plain
+    [InlineData(0, 1, null, 1, 2, 0, false)] // plain, then cover first
+    [InlineData(0, 1, 2, 1, 2, 0, false)] // cover last, then cover first
+    [InlineData(0, 2, 1, 0, 1, null, false)] // a cover between the picture and the sound
+    [InlineData(0, 1, null, 0, 1, 2, true)] // plain, then cover last
+    [InlineData(0, 1, 2, 0, 1, null, true)] // cover last, then plain
+    [InlineData(1, 2, 0, 1, 2, 0, true)] // cover first, twice
+    public void ACover_AmongTheStreams_NeedsThePictureAndTheSoundAtClipOnesPlaces(
+        int picture1, int sound1, int? cover1, int picture2, int sound2, int? cover2, bool compatible)
+    {
+        var report = CompatChecker.Compare(new[] { Stored(picture1, sound1, cover1), Stored(picture2, sound2, cover2) });
+
+        report.Compatible.Should().Be(compatible, string.Join("; ", report.Mismatches.Select(m => m.Detail)));
+        if (!compatible)
+        {
+            report.Mismatches.Should().ContainSingle().Which.Should().Match<Mismatch>(m => m.Field == "track_positions" && m.Detail.Contains("clip 2"));
+        }
+    }
+
     [Fact]
     public void IdenticalVideoClips_AreCompatible()
     {

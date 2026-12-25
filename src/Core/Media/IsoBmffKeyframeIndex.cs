@@ -20,7 +20,7 @@ internal sealed record SampleTableKeyframes(IReadOnlyList<TimeSpan> Keyframes, l
 /// reader never throws for a file it cannot use (a truncated or corrupt file, an unreadable or locked one); only a cancellation
 /// escapes. What it takes, and why each rule is there, is in SPEC-004 (I41-I44) and ADR 0025.</para>
 ///
-/// <para><b>What it computes.</b> For the FIRST track whose handler is <c>vide</c> (the stream ffprobe's <c>v:0</c> selects, as
+/// <para><b>What it computes.</b> For the FIRST track whose handler is <c>vide</c> (the stream ffprobe's <c>V:0</c> selects, as
 /// the mov demuxer creates streams in <c>trak</c> order), in integer ticks of the track's time scale: the presentation time of
 /// each sync sample is <c>dts(stts) + cto(ctts) - media_time(elst) + empty edit</c>, printed as ffprobe prints a packet time (a
 /// double, six decimals) and parsed by the same function as the packet scan's. An absent <c>stss</c> means every sample is a

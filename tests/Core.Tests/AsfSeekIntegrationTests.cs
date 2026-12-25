@@ -62,7 +62,10 @@ public sealed class AsfFixtures : IDisposable
 
         // H.264 without B-frames or sound: the one .wmv Exact used to take.
         "silent" => EncodeAsync(shape, "-an", "-c:v", "libx264", "-bf", "0", "-g", "30", "-keyint_min", "30", "-sc_threshold", "0"),
-        "cover" => WithCoverAsync(),
+        "cover" => WithCoverAsync("h264", shape),
+        // T-343: the cover ahead of the video, so the file's first video stream is the cover.
+        "coverfirst" => WithCoverAsync("h264", shape, first: true),
+        "coverfirstwmv2" => WithCoverAsync("wmv2", shape, first: true),
         _ => throw new ArgumentOutOfRangeException(nameof(shape), shape, "unknown fixture shape"),
     };
 
@@ -100,12 +103,12 @@ public sealed class AsfFixtures : IDisposable
         return path;
     }
 
-    private async Task<string> WithCoverAsync()
+    private async Task<string> WithCoverAsync(string source, string name, bool first = false)
     {
-        var jpeg = Path.Combine(Dir, "cover.jpg");
+        var jpeg = Path.Combine(Dir, name + ".jpg");
         await RunAsync(FfmpegArgs.ForFfmpeg().Raw("-y", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc=size=64x64", "-frames:v", "1").Output(jpeg));
         var bytes = await File.ReadAllBytesAsync(jpeg);
-        return await EditAsync("h264", "cover", file => AsfFile.WithCover(file, bytes));
+        return await EditAsync(source, name, file => AsfFile.WithCover(file, bytes, first));
     }
 
     private async Task<string> EditAsync(string source, string name, Func<byte[], byte[]> edit)
@@ -185,7 +188,7 @@ public sealed class AsfSeekIntegrationTests : IClassFixture<AsfFixtures>, IDispo
 
     private static TimeSpan S(double seconds) => TimeSpan.FromSeconds(seconds);
 
-    private static async Task<IReadOnlyList<Packet>> PacketsAsync(string path, string stream = "v:0")
+    private static async Task<IReadOnlyList<Packet>> PacketsAsync(string path, string stream = "V:0")
     {
         var json = await new FfprobeRunner(Locator()).RunJsonAsync(FfmpegArgs.ForFfprobe()
             .Raw("-v", "error", "-select_streams", stream, "-show_data_hash", "md5")
@@ -212,9 +215,17 @@ public sealed class AsfSeekIntegrationTests : IClassFixture<AsfFixtures>, IDispo
         return starts.Select((s, i) => (s.Item1, i + 1 < starts.Count ? starts[i + 1].Item1 : packets.Count, s.Item2)).ToList();
     }
 
+    /// <summary>
+    /// Where the picture of a part of <paramref name="source"/> is: the source's own place. A part keeps the source's order, and ffmpeg
+    /// writes a cover into an ASF file as a plain video, so in a part of a file with its cover first <c>V:0</c> is the cover (T-343).
+    /// </summary>
+    private static async Task<string> PictureOfAPartAsync(string source) =>
+        "v:" + ((ProbeResult.ProbeSucceeded)await Probe().ProbeAsync(source)).Info.PictureOrdinal.ToString(CultureInfo.InvariantCulture);
+
     private async Task AssertPartAsync(string source, IReadOnlyList<Packet> packets, (int From, int To, double Start) plan, string part, string name)
     {
-        var reading = (Got: PacketsAsync(part), Source: LosslessBoundary.FramesAsync(source, _dir), Part: LosslessBoundary.FramesAsync(part, _dir));
+        var picture = await PictureOfAPartAsync(source);
+        var reading = (Got: PacketsAsync(part, picture), Source: LosslessBoundary.FramesAsync(source, _dir), Part: LosslessBoundary.FramesAsync(part, _dir, picture));
         var got = await reading.Got;
         var first = packets.ToList().FindIndex(p => p.Hash == (got.Count > 0 ? got[0].Hash : ""));
         var what = $"{name}: {got.Count} pictures from source picture {first}, planned {plan.To - plan.From} from {plan.From}";
@@ -250,6 +261,8 @@ public sealed class AsfSeekIntegrationTests : IClassFixture<AsfFixtures>, IDispo
     [InlineData("soundahead", 9.0, 12.0, true)]
     [InlineData("lateindex", 7.5, 9.5, false)]
     [InlineData("cover", 3.0, 9.0, false)]
+    [InlineData("coverfirst", 3.0, 9.0, false)]
+    [InlineData("coverfirstwmv2", 5.0, 12.9, false)]
     public async Task EveryPart_OfAWmv_StartsOnItsKeyframe_AndHoldsItsPictures(string shape, double cut1, double cut2, bool lastPartIsSought)
     {
         RequireBinaries();
@@ -277,10 +290,11 @@ public sealed class AsfSeekIntegrationTests : IClassFixture<AsfFixtures>, IDispo
     // back as the picture needs (found by the review, on a file Windows' own encoder wrote).
     [Trait("serves-spec", "SPEC-001")]
     [SkippableTheory]
-    [InlineData("wmv2")]
-    [InlineData("h264")]
-    [InlineData("soundahead")]
-    public async Task TheSound_OfAWmv_IsSplitWithoutALossOrARepeat_AndStaysInStep(string shape)
+    [InlineData("wmv2", 3)]
+    [InlineData("h264", 3)]
+    [InlineData("soundahead", 3)]
+    [InlineData("coverfirst", 0)] // a file with a cover is read from its start for each part
+    public async Task TheSound_OfAWmv_IsSplitWithoutALossOrARepeat_AndStaysInStep(string shape, int sought)
     {
         RequireBinaries();
         var source = await _fx.GetAsync(shape);
@@ -291,13 +305,14 @@ public sealed class AsfSeekIntegrationTests : IClassFixture<AsfFixtures>, IDispo
 
         var result = await SplitAsync(probe, source, cuts);
 
-        _runs.Count(r => r.Count(t => t == "-ss") == 2).Should().Be(3, "the parts after the first are sought");
+        _runs.Count(r => r.Count(t => t == "-ss") == 2).Should().Be(sought, "the parts after the first are sought, unless a cover forbids it");
+        var picture = await PictureOfAPartAsync(source);
         var parts = await Task.WhenAll(result.Segments.Select(s => PacketsAsync(s.Path, "a:0")));
         parts.SelectMany(p => p.Select(x => x.Hash)).Should().Equal(sound.Select(x => x.Hash), "every sound packet is in one part");
         for (var i = 1; i < parts.Length; i++)
         {
             var at = parts.Take(i).Sum(p => p.Count);
-            var firstPicture = (await PacketsAsync(result.Segments[i].Path))[0].Seconds;
+            var firstPicture = (await PacketsAsync(result.Segments[i].Path, picture))[0].Seconds;
             (parts[i][0].Seconds - firstPicture).Should().BeApproximately(sound[at].Seconds - plan[i].Start, 0.0021, $"part {i + 1} keeps its sound in step");
         }
     }
@@ -334,21 +349,42 @@ public sealed class AsfSeekIntegrationTests : IClassFixture<AsfFixtures>, IDispo
 
     // serves-spec: SPEC-001#I78 - a cover picture is still in every part (a seek with a drop after it lost it).
     [Trait("serves-spec", "SPEC-001")]
-    [SkippableFact]
-    public async Task EveryPart_OfAWmvWithACover_HoldsTheCover()
+    [SkippableTheory]
+    [InlineData("cover", "v:1")]
+    [InlineData("coverfirst", "v:0")]
+    public async Task EveryPart_OfAWmvWithACover_HoldsTheCover(string shape, string coverStream)
     {
         RequireBinaries();
-        var source = await _fx.GetAsync("cover");
+        var source = await _fx.GetAsync(shape);
         var info = (await Probe().ProbeAsync(source)).Should().BeOfType<ProbeResult.ProbeSucceeded>().Which.Info;
-        info.VideoStreams.Select(v => v.IsCoverPicture).Should().Equal(new[] { false, true }, "precondition: the file has a cover");
-        var cover = (await PacketsAsync(source, "v:1")).Single().Hash;
+        info.VideoStreams.Select(v => v.IsCoverPicture).Should().Equal(new[] { false, true }, "precondition: the file has a cover, listed last");
+        var cover = (await PacketsAsync(source, coverStream)).Single().Hash;
 
         var result = await SplitAsync(Probe(), source, new[] { 3.0, 5.0 });
 
         foreach (var segment in result.Segments)
         {
-            (await PacketsAsync(segment.Path, "v:1")).Should().ContainSingle().Which.Hash.Should().Be(cover);
+            (await PacketsAsync(segment.Path, coverStream)).Should().ContainSingle().Which.Hash.Should().Be(cover);
         }
+    }
+
+    // serves-spec: SPEC-004#I66 - T-343 repro: the keyframe scan read the first video stream, which was the cover: no keyframe list.
+    [Trait("serves-spec", "SPEC-004")]
+    [SkippableTheory]
+    [InlineData("coverfirst")]
+    [InlineData("coverfirstwmv2")]
+    public async Task AWmv_WithItsCoverBeforeItsVideo_ListsTheVideosKeyframes(string shape)
+    {
+        RequireBinaries();
+        var source = await _fx.GetAsync(shape);
+        var first = (await PacketsAsync(source, "v:0")).Single();
+        double.IsNaN(first.Seconds).Should().BeTrue("precondition: the first video stream is the cover, one packet with no time");
+        var wanted = (await PacketsAsync(source)).Where(p => p.Key).Select(p => p.Seconds).ToList();
+        wanted.Should().HaveCountGreaterThan(10, "precondition");
+
+        var keyframes = await Probe().GetKeyframesAsync(source);
+
+        keyframes.Select(k => k.TotalSeconds).Should().Equal(wanted, (got, want) => Math.Abs(got - want) < 0.0015);
     }
 
     // serves-spec: SPEC-001#I78 - the other screen: a Bulk Cut lossless row on both files of the ticket.
@@ -356,6 +392,7 @@ public sealed class AsfSeekIntegrationTests : IClassFixture<AsfFixtures>, IDispo
     [SkippableTheory]
     [InlineData("wmv2")]
     [InlineData("h264")]
+    [InlineData("coverfirst")]
     public async Task ABulkLosslessRow_OnAWmv_StartsAtTheSnappedIntro(string shape)
     {
         RequireBinaries();

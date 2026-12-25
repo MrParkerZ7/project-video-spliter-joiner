@@ -62,7 +62,8 @@ public static class SplitArgsBuilder
         TimeSpan segmentTimeDelta,
         bool keepHiddenStart = false,
         IReadOnlyList<int>? segmentFrames = null,
-        TimeSpan? until = null)
+        TimeSpan? until = null,
+        int pictureOrdinal = 0)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(inputPath);
         ArgumentNullException.ThrowIfNull(interiorSnappedCuts);
@@ -103,7 +104,7 @@ public static class SplitArgsBuilder
 
         if (until is { } stop)
         {
-            args.Raw("-bsf:v:0", "noise=drop=" + DropFrom(stop));
+            args.Raw("-bsf:" + Picture(pictureOrdinal), "noise=drop=" + DropFrom(stop));
         }
 
         return args
@@ -188,7 +189,8 @@ public static class SplitArgsBuilder
         TimeSpan? seekAnchor = null,
         TimeSpan seekLead = default,
         bool keepHiddenStart = false,
-        TimeSpan? until = null)
+        TimeSpan? until = null,
+        int pictureOrdinal = 0)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(inputPath);
         ArgumentException.ThrowIfNullOrWhiteSpace(outputPath);
@@ -233,7 +235,7 @@ public static class SplitArgsBuilder
 
         if (until is { } stop)
         {
-            args.Raw("-bsf:v:0", "noise=drop=" + DropFrom(stop - sourceStartTime - seekOffset));
+            args.Raw("-bsf:" + Picture(pictureOrdinal), "noise=drop=" + DropFrom(stop - sourceStartTime - seekOffset));
         }
 
         return args
@@ -279,7 +281,8 @@ public static class SplitArgsBuilder
         string? videoTimeBase = null,
         TimeSpan? until = null,
         bool clampEarlyCues = false,
-        SideStreams? side = null)
+        SideStreams? side = null,
+        int pictureOrdinal = 0)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(inputPath);
         ArgumentException.ThrowIfNullOrWhiteSpace(outputPath);
@@ -388,14 +391,14 @@ public static class SplitArgsBuilder
         if (start is not null)
         {
             // Per stream: a bare -copypriorss drops the cover picture and the timecode track.
-            args.Raw("-copypriorss:v:0", "0", "-copypriorss:a", "0", "-copypriorss:s", "0");
+            args.Raw("-copypriorss:" + Picture(pictureOrdinal), "0", "-copypriorss:a", "0", "-copypriorss:s", "0");
         }
 
         args.Raw("-avoid_negative_ts", "disabled");
         if (terms.Count > 0)
         {
             // A picture with no time at all is left to the muxer, which refuses it: dropping it would write an unplayable file.
-            args.Raw("-bsf:v:0", $"noise=drop=not(eq(pts\\,nopts))*({string.Join("+", terms)})");
+            args.Raw("-bsf:" + Picture(pictureOrdinal), $"noise=drop=not(eq(pts\\,nopts))*({string.Join("+", terms)})");
         }
 
         if (start is null && clampEarlyCues)
@@ -405,6 +408,12 @@ public static class SplitArgsBuilder
 
         return args.Output(outputPath);
     }
+
+    /// <summary>
+    /// The picture's stream specifier in an output of <c>-map 0</c>, which keeps the source's order: <c>v:0</c> is a cover stored ahead of
+    /// the picture (<see cref="MediaInfo.PictureOrdinal"/>, T-343).
+    /// </summary>
+    private static string Picture(int ordinal) => "v:" + ordinal.ToString(CultureInfo.InvariantCulture);
 
     /// <summary>T-377: drops a cue that ends before zero, and starts one that began before it at zero, its end unchanged.</summary>
     internal const string EarlyCueFilter =

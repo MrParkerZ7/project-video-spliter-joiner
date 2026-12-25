@@ -117,6 +117,15 @@ public sealed class LosslessPartIntegrationTests : IClassFixture<LosslessBoundar
                             "-attach", cover, "-metadata:s:t", "mimetype=image/jpeg", "-metadata:s:t", "filename=cover.jpg");
                 }
 
+            // T-343: the cover ahead of the video. ffmpeg writes it after the tracks, so it is moved in front of them.
+            case "covermp4first":
+                {
+                    var bytes = Mp4Boxes.UdtaBeforeTheTracks(await File.ReadAllBytesAsync(await SourceAsync("covermp4")));
+                    var path = Path.Combine(_dir, "coverfirst.mp4");
+                    await File.WriteAllBytesAsync(path, bytes);
+                    return path;
+                }
+
             // T-366's file: one cluster per picture keyframe and the sound stored half a second ahead of the picture.
             case "clusterahead":
                 {
@@ -148,6 +157,70 @@ public sealed class LosslessPartIntegrationTests : IClassFixture<LosslessBoundar
             default:
                 return await _fx.GetAsync(shape);
         }
+    }
+
+    // serves-spec: SPEC-004#I66 / SPEC-001#I82 - T-343 repro: an MP4 whose cover is stored before its video had no keyframe list. Its
+    // parts are the ones of the same video with its cover after it: the same pictures, sound and cover.
+    [Trait("serves-spec", "SPEC-004")]
+    [Trait("serves-spec", "SPEC-001")]
+    [SkippableTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AnMp4_WithItsCoverBeforeItsVideo_IsSplitAsWithItsCoverAfterIt(bool allParts)
+    {
+        RequireBinaries();
+        var after = await SourceAsync("covermp4");
+        var first = await SourceAsync("covermp4first");
+        (await HashesAsync(first, "v:0")).Should().ContainSingle("precondition: the first video stream is the cover");
+        var probe = Probe();
+
+        var keyframes = await probe.GetKeyframesAsync(first);
+        keyframes.Should().Equal(await probe.GetKeyframesAsync(after), "the same video");
+        keyframes.Should().HaveCountGreaterThan(3, "precondition");
+
+        var parts = allParts ? null : new[] { 2 };
+        var plan = await PlanAsync(probe, first, 3, 6);
+        var wanted = await Engine(probe).SplitAsync(new SplitRequest(after, plan.Cuts, Path.Combine(_dir, "after"), SelectedSegmentIndices: parts));
+        var got = await Engine(probe).SplitAsync(new SplitRequest(first, plan.Cuts, Path.Combine(_dir, "first"), SelectedSegmentIndices: parts));
+
+        got.Warnings.Should().Equal(wanted.Warnings);
+        got.Segments.Should().HaveSameCount(wanted.Segments);
+        foreach (var (mine, its) in got.Segments.Zip(wanted.Segments))
+        {
+            foreach (var stream in new[] { "V:0", "a:0" })
+            {
+                (await HashesAsync(mine.Path, stream)).Should().NotBeEmpty().And.Equal(await HashesAsync(its.Path, stream), $"{stream} of {mine.Path}");
+            }
+
+            (await CoverHashesAsync(probe, mine.Path)).Should().Equal(await CoverHashesAsync(probe, its.Path), mine.Path);
+        }
+
+        if (!allParts)
+        {
+            (await CoverHashesAsync(probe, got.Segments.Single().Path)).Should().ContainSingle("a selected part holds the cover");
+        }
+    }
+
+    private static async Task<IReadOnlyList<string>> CoverHashesAsync(MediaProbe probe, string path)
+    {
+        var info = ((ProbeResult.ProbeSucceeded)await probe.ProbeAsync(path)).Info;
+        var hashes = new List<string>();
+        foreach (var cover in info.VideoStreams.Where(v => v.IsCoverPicture))
+        {
+            hashes.AddRange(await HashesAsync(path, cover.Index.ToString(CultureInfo.InvariantCulture)));
+        }
+
+        return hashes;
+    }
+
+    /// <summary>The md5 of each packet of the stream <paramref name="stream"/> selects.</summary>
+    private static async Task<IReadOnlyList<string>> HashesAsync(string path, string stream)
+    {
+        var json = await new FfprobeRunner(Locator()).RunJsonAsync(FfmpegArgs.ForFfprobe()
+            .Raw("-v", "error", "-select_streams", stream, "-show_data_hash", "md5")
+            .Raw("-show_entries", "packet=data_hash", "-print_format", "json").Input(path));
+        using var doc = System.Text.Json.JsonDocument.Parse(json);
+        return doc.RootElement.GetProperty("packets").EnumerateArray().Select(p => p.GetProperty("data_hash").GetString()!).ToList();
     }
 
     private sealed record Planned(string Source, IReadOnlyList<TimeSpan> Cuts, LosslessPartOracle.Media Media, IReadOnlyList<bool> OpenAtEnd);
@@ -322,6 +395,7 @@ public sealed class LosslessPartIntegrationTests : IClassFixture<LosslessBoundar
     [InlineData("subsmkv", 3.0, 6.0)]
     [InlineData("covermkv", 3.0, 6.0)]
     [InlineData("covermp4", 3.0, 6.0)]
+    [InlineData("covermp4first", 3.0, 6.0)]
     [InlineData("coversubsmkv", 3.0, 6.0)]
     [InlineData("mkvchapters", 2.0, 4.0)]
     [InlineData("timecode", 3.0, 6.0)]

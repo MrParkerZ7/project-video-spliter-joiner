@@ -115,6 +115,33 @@ public class MediaProbeSpecGapTests
         finally { File.Delete(file); }
     }
 
+    // SPEC-004#I6 / #I66 - T-343: the pictures are listed first and the covers after them, so a cover stored ahead of the video is not "the
+    // video"; the picture's place among the file's video streams is kept (ffmpeg's v:N).
+    [Trait("serves-spec", "SPEC-004")]
+    [Theory]
+    [InlineData(1, 0, 1, true)]
+    [InlineData(0, 1, 0, false)]
+    public async Task ProbeAsync_ListsThePictureBeforeACover_WhereverTheCoverIsStored(
+        int pictureIndex, int coverIndex, int ordinal, bool coverStoredFirst)
+    {
+        static string Stream(int index, string codec, int attached) =>
+            "{\"index\":" + index + ",\"codec_type\":\"video\",\"codec_name\":\"" + codec + "\",\"disposition\":{\"attached_pic\":" + attached + "}}";
+        var picture = Stream(pictureIndex, "h264", 0);
+        var cover = Stream(coverIndex, "mjpeg", 1);
+        var streams = pictureIndex < coverIndex ? picture + "," + cover : cover + "," + picture;
+        var file = NewTempFile("coverorder");
+        try
+        {
+            var result = await MakeProbe(new FakeFfprobeRunner("{\"streams\":[" + streams + "]}")).ProbeAsync(file);
+
+            var info = ((ProbeResult.ProbeSucceeded)result).Info;
+            info.VideoStreams.Select(v => v.Index).Should().Equal(pictureIndex, coverIndex);
+            info.PictureOrdinal.Should().Be(ordinal);
+            info.FirstStoredVideoIsCover.Should().Be(coverStoredFirst);
+        }
+        finally { File.Delete(file); }
+    }
+
     // SPEC-004#I6 / SPEC-001#I71 - a file of one picture and one sound has no extra stream, with or without the disposition block.
     [Trait("serves-spec", "SPEC-004")]
     [Theory]

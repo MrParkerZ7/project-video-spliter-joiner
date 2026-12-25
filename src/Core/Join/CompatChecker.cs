@@ -18,7 +18,8 @@ public static class CompatChecker
     /// first audio stream (codec, sample_rate, channels) must match it. A clip that lacks a
     /// video/audio stream the reference has (or vice versa) is itself a mismatch. Fewer than one
     /// input → a single mismatch (nothing to join). Video-only vs video-only is fine; the audio
-    /// checks simply no-op when neither side has audio.
+    /// checks simply no-op when neither side has audio. Where either clip holds a cover picture,
+    /// the pictures and sounds of clip 1 must also be at the same track positions in the other (T-343).
     /// </summary>
     public static CompatReport Compare(IReadOnlyList<MediaInfo> infos)
     {
@@ -54,9 +55,31 @@ public static class CompatChecker
 
             CompareVideo(refVideo, video, clip, mismatches);
             CompareAudio(refAudio, audio, clip, mismatches);
+            ComparePlaces(reference, info, clip, mismatches);
         }
 
         return mismatches.Count == 0 ? CompatReport.Ok() : CompatReport.Incompatible(mismatches);
+    }
+
+    /// <summary>
+    /// T-343: the concat demuxer takes its tracks from the first clip and matches the others by their position. A clip can store its
+    /// cover ahead of its video, and the probe lists the picture first wherever it is, so the fields above say nothing of places: a
+    /// cover would be joined into the picture or the sound, and the file reported done.
+    /// </summary>
+    private static void ComparePlaces(MediaInfo reference, MediaInfo info, int clip, List<Mismatch> mismatches)
+    {
+        static bool HoldsACover(MediaInfo m) => m.VideoStreams.Any(v => v.IsCoverPicture);
+        static IEnumerable<(int Index, bool Picture)> Places(MediaInfo m) =>
+            m.VideoStreams.Where(v => !v.IsCoverPicture).Select(v => (v.Index, true))
+                .Concat(m.AudioStreams.Select(a => (a.Index, false)));
+
+        if ((HoldsACover(reference) || HoldsACover(info)) && !Places(reference).All(Places(info).Contains))
+        {
+            mismatches.Add(new Mismatch(
+                "track_positions",
+                $"clip {clip} has its picture or sound in other track positions than clip 1, where a cover picture is stored "
+                + "among the tracks. Save the clips again with the cover after the video and sound, or without it."));
+        }
     }
 
     private static void CompareVideo(StreamInfo? refVideo, StreamInfo? video, int clip, List<Mismatch> mismatches)

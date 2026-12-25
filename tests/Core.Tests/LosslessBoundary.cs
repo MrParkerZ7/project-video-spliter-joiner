@@ -27,14 +27,15 @@ internal static class LosslessBoundary
     /// (source pts, also on a TS whose <c>start_time</c> is not zero); <c>-enc_time_base:v demux</c> writes them in the
     /// stream's own time base and <c>-fps_mode passthrough</c> neither drops nor duplicates a frame.
     /// </summary>
-    public static async Task<IReadOnlyList<Frame>> FramesAsync(string mediaPath, string workDir)
+    public static async Task<IReadOnlyList<Frame>> FramesAsync(string mediaPath, string workDir, string video = "V:0")
     {
         var outputPath = Path.Combine(workDir, Path.GetFileName(mediaPath) + "-" + Guid.NewGuid().ToString("N") + ".framemd5");
         var run = await new FfmpegRunner(Locator()).RunAsync(
             FfmpegArgs.ForFfmpeg()
                 .Raw("-v", "error", "-copyts")
                 .Input(mediaPath)
-                .Raw("-map", "0:v:0", "-fps_mode", "passthrough", "-enc_time_base:v", "demux", "-f", "framemd5", "-y")
+                // V: the first video stream that is not a cover picture (T-343).
+                .Raw("-map", "0:" + video, "-fps_mode", "passthrough", "-enc_time_base:v", "demux", "-f", "framemd5", "-y")
                 .Output(outputPath));
         run.ExitCode.Should().Be(0, $"framemd5 of '{mediaPath}' must decode: {run.StdErrText}");
 

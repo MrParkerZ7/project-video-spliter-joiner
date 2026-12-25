@@ -6,7 +6,7 @@ namespace VideoSplitJoiner.Core.Media;
 /// </summary>
 /// <param name="Duration">Total media duration.</param>
 /// <param name="Container">ffprobe <c>format_name</c> (e.g. <c>mov,mp4,m4a,3gp,3g2,mj2</c>).</param>
-/// <param name="VideoStreams">All video streams, in container order.</param>
+/// <param name="VideoStreams">All video streams: the pictures first, then the cover pictures, each in container order (T-343).</param>
 /// <param name="AudioStreams">All audio streams, in container order.</param>
 /// <param name="StartTime">
 /// ffprobe <c>format.start_time</c>: the earliest stream's first timestamp, zero when absent or unparsable (T-219).
@@ -38,6 +38,15 @@ public sealed record MediaInfo(
 
     /// <summary>True when the file has at least one audio stream.</summary>
     public bool HasAudio => AudioStreams.Count > 0;
+
+    /// <summary>
+    /// Where the picture (the first of <see cref="VideoStreams"/>) stands among the video streams as the file stores them: the N of
+    /// ffmpeg's <c>v:N</c>, which counts the cover pictures. 0 unless a cover is stored ahead of the picture (T-343).
+    /// </summary>
+    public int PictureOrdinal => VideoStreams.Count == 0 ? 0 : VideoStreams.Count(v => v.Index < VideoStreams[0].Index);
+
+    /// <summary>True when the first video stream the file stores is a cover picture: ffmpeg's <c>frame=</c> count of a copy is its own.</summary>
+    public bool FirstStoredVideoIsCover => VideoStreams.Count > 0 && VideoStreams.MinBy(v => v.Index)!.IsCoverPicture;
 
     /// <summary>
     /// The source timestamp this file's time is counted from (T-302): the <see cref="StartTime"/> of an MPEG transport or program

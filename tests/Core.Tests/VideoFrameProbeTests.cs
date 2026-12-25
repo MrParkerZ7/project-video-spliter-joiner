@@ -105,7 +105,7 @@ public sealed class VideoFrameProbeTests : IDisposable
         await new MediaProbe(ffprobe).FirstVideoFrameAtOrAfterAsync(file, S(7.018));
 
         var call = ffprobe.Calls.Should().ContainSingle().Which;
-        call.Should().ContainInOrder("-select_streams", "v:0");
+        call.Should().ContainInOrder("-select_streams", "V:0");
         call.Should().ContainInOrder("-show_entries", "packet=pts_time,dts_time");
         var interval = call[call.ToList().IndexOf("-read_intervals") + 1];
         interval.Should().Be("7.018%9.018", "from the request to two seconds past it, both absolute");
@@ -276,7 +276,7 @@ public sealed class VideoFrameProbeTests : IDisposable
         times.Should().Equal(S(7.9), S(7.933333), S(7.966667));
         var call = ffprobe.Calls.Should().ContainSingle().Which;
         call[call.ToList().IndexOf("-read_intervals") + 1].Should().Be("7.9%10", "from the window start to two seconds past its end, both absolute");
-        call.Should().ContainInOrder("-select_streams", "v:0").And.ContainInOrder("-show_entries", "packet=pts_time,dts_time");
+        call.Should().ContainInOrder("-select_streams", "V:0").And.ContainInOrder("-show_entries", "packet=pts_time,dts_time");
     }
 
     // serves-spec: SPEC-004#I40 - a file with no video stream, or none in the window, is an EMPTY list (the engine reads it as "no

@@ -474,7 +474,7 @@ public sealed class SplitEngine : ISplitEngine
 
         var args = SplitArgsBuilder.SegmentMuxer(
             FfmpegInputPath(req), segmentTimes, tempPattern, delta, hidden.KeepStart, segmentFrames,
-            hidden.Until is { } until ? until - info.StartTime : null);
+            hidden.Until is { } until ? until - info.StartTime : null, info.PictureOrdinal);
         AssertCopyInvariant(args);
 
         // T-069: the muxer stays a SINGLE ffmpeg pass. The runner reports one monotonic overall
@@ -597,7 +597,7 @@ public sealed class SplitEngine : ISplitEngine
     {
         var ext = GetOutputExtension(req);
         var sourceStartTime = info.StartTime;
-        var firstVideoIsCover = info.VideoStreams.Count > 0 && info.VideoStreams[0].IsCoverPicture;
+        var firstVideoIsCover = info.FirstStoredVideoIsCover;
         var produced = new List<(PlannedSegment, string)>(selected.Count);
 
         // T-377: a sparse track (subtitle, cover, timecode, font) never ends, so a part's run read to the file's end. With two or more
@@ -658,7 +658,8 @@ public sealed class SplitEngine : ISplitEngine
                     lead = await TransportStreamLeadAsync(req.InputPath, info, planned.SnappedStart, keyframes, ct).ConfigureAwait(false);
                 }
                 args = SplitArgsBuilder.PerSegment(
-                    FfmpegInputPath(req), planned.SnappedStart, end, sourceStartTime, tempFile, anchor, lead, hidden.KeepStart, until);
+                    FfmpegInputPath(req), planned.SnappedStart, end, sourceStartTime, tempFile, anchor, lead, hidden.KeepStart, until,
+                    info.PictureOrdinal);
             }
 
             if (SplitArgsBuilder.IsAsfContainer(info.Container) && keyframes.Count > 0 && sel.OneBasedIndex > 1)
@@ -697,7 +698,8 @@ public sealed class SplitEngine : ISplitEngine
 
             if (result.WroteNoVideo(firstVideoIsCover) && (routed is not null || anchor is not null || lead > SplitArgsBuilder.SeekRounding || lead < TimeSpan.Zero))
             {
-                args = SplitArgsBuilder.PerSegment(FfmpegInputPath(req), planned.SnappedStart, end, sourceStartTime, tempFile, until: until);
+                args = SplitArgsBuilder.PerSegment(
+                    FfmpegInputPath(req), planned.SnappedStart, end, sourceStartTime, tempFile, until: until, pictureOrdinal: info.PictureOrdinal);
                 AssertCopyInvariant(args);
                 result = await _runner.RunAsync(args, reportedDuration, runProgress, ct).ConfigureAwait(false);
                 ThrowIfFailed(result, args);
@@ -952,7 +954,7 @@ public sealed class SplitEngine : ISplitEngine
 
         return SplitArgsBuilder.PerSegmentSeek(
             FfmpegInputPath(req), start, aim, end, keepEnd, info.StartTime, tempFile, info.VideoStreams[0].TimeBase, until,
-            clampEarlyCues: info.ExtraStreams > 0, side);
+            clampEarlyCues: info.ExtraStreams > 0, side, info.PictureOrdinal);
     }
 
     /// <summary>

@@ -70,6 +70,12 @@ public sealed record KeyframeScanCall(Task<IReadOnlyList<TimeSpan>> Keyframes, T
 /// <inheritdoc cref="IMediaProbe" />
 public sealed class MediaProbe : IMediaProbe, IVideoFrameProbe, ISeekLandingProbe, IHeadKeyframeProbe, IClipHeadProbe, ISoundPacketProbe, IKeyframePacketProbe, IHiddenEdgesProbe, ICutKeyframeProbe
 {
+    /// <summary>
+    /// The picture, for every read of its packets: the first video stream that is not a cover picture (ffmpeg's <c>V</c>). ffprobe's
+    /// <c>v:0</c> is the cover in a file that stores one ahead of its video, and a cover's one packet has no time (T-343).
+    /// </summary>
+    private const string PictureStream = "V:0";
+
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
         PropertyNameCaseInsensitive = true,
@@ -291,6 +297,10 @@ public sealed class MediaProbe : IMediaProbe, IVideoFrameProbe, ISeekLandingProb
                 streamDurations.Add(sd);
             }
         }
+
+        // The pictures first and the cover pictures after them, each group as the file stores it: whoever takes the first video stream
+        // takes the picture, not a cover stored ahead of it (T-343).
+        video = video.OrderBy(v => v.IsCoverPicture).ToList();
 
         var duration = ResolveDuration(root.Format?.Duration, streamDurations);
         var container = root.Format?.FormatName ?? "unknown";
@@ -717,7 +727,7 @@ public sealed class MediaProbe : IMediaProbe, IVideoFrameProbe, ISeekLandingProb
     {
         var args = FfmpegArgs.ForFfprobe()
             .Raw(
-                "-select_streams", "v:0",
+                "-select_streams", PictureStream,
                 "-show_packets",
                 "-show_entries", "packet=pts_time,dts_time,flags",
                 "-print_format", "json");
@@ -887,7 +897,7 @@ public sealed class MediaProbe : IMediaProbe, IVideoFrameProbe, ISeekLandingProb
         // Read only keyframes of the first video stream: -skip_frame nokey drops non-keyframes.
         var args = FfmpegArgs.ForFfprobe()
             .Raw(
-                "-select_streams", "v:0",
+                "-select_streams", PictureStream,
                 "-skip_frame", "nokey",
                 "-show_entries", "frame=pts_time,best_effort_timestamp_time,key_frame,media_type",
                 "-print_format", "json")
@@ -1033,13 +1043,13 @@ public sealed class MediaProbe : IMediaProbe, IVideoFrameProbe, ISeekLandingProb
         var lastSecond = end - TimeSpan.FromSeconds(1);
         var video = await ReadFlaggedPacketsAsync(
             path,
-            "v:0",
+            PictureStream,
             string.Create(CultureInfo.InvariantCulture, $"{Math.Max(0, lastSecond.TotalSeconds):0.######}%"),
             ct).ConfigureAwait(false);
         // A video that ends well before the sound leaves nothing shown in that last second: read it whole.
         if (video is not null && !video.Any(p => !p.Hidden))
         {
-            video = await ReadFlaggedPacketsAsync(path, "v:0", "0%", ct).ConfigureAwait(false);
+            video = await ReadFlaggedPacketsAsync(path, PictureStream, "0%", ct).ConfigureAwait(false);
         }
 
         if (sound is null || video is null)
@@ -1225,7 +1235,7 @@ public sealed class MediaProbe : IMediaProbe, IVideoFrameProbe, ISeekLandingProb
         var args = FfmpegArgs.ForFfprobe()
             .Raw(
                 "-v", "error",
-                "-select_streams", "v:0",
+                "-select_streams", PictureStream,
                 "-read_intervals", interval,
                 "-show_entries", "packet=pts_time,dts_time,flags,size,data:stream=is_avc,nal_length_size",
                 "-show_data",
@@ -1440,7 +1450,7 @@ public sealed class MediaProbe : IMediaProbe, IVideoFrameProbe, ISeekLandingProb
         var args = FfmpegArgs.ForFfprobe()
             .Raw(
                 "-v", "error",
-                "-select_streams", "v:0",
+                "-select_streams", PictureStream,
                 "-read_intervals", interval,
                 "-show_entries", "packet=pts_time,dts_time,flags",
                 "-print_format", "json")
@@ -1777,7 +1787,7 @@ public sealed class MediaProbe : IMediaProbe, IVideoFrameProbe, ISeekLandingProb
         var args = FfmpegArgs.ForFfprobe()
             .Raw(
                 "-v", "error",
-                "-select_streams", "v:0",
+                "-select_streams", PictureStream,
                 "-read_intervals", interval,
                 "-show_entries", "packet=pts_time,dts_time,flags",
                 "-print_format", "json")
@@ -1869,7 +1879,7 @@ public sealed class MediaProbe : IMediaProbe, IVideoFrameProbe, ISeekLandingProb
         var args = FfmpegArgs.ForFfprobe()
             .Raw(
                 "-v", "error",
-                "-select_streams", "v:0",
+                "-select_streams", PictureStream,
                 "-read_intervals", interval,
                 "-show_entries", "packet=pts_time,dts_time",
                 "-print_format", "json")

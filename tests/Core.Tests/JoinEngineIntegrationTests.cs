@@ -93,6 +93,98 @@ public class JoinEngineIntegrationTests
         }
     }
 
+    /// <summary>Clip A with sound, with a cover of <paramref name="size"/> stored ahead of its video.</summary>
+    private async Task<string> CoverFirstAsync(string dir, string name, string size)
+    {
+        var runner = new FfmpegRunner(new FfmpegBinaryLocator(ffmpegOverride: FfmpegTestBinaries.Ffmpeg));
+        var jpeg = Path.Combine(dir, name + ".jpg");
+        var covered = Path.Combine(dir, name + "-after.mp4");
+        foreach (var args in new[]
+        {
+            FfmpegArgs.ForFfmpeg().Raw("-y", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc=size=" + size, "-frames:v", "1").Output(jpeg),
+            FfmpegArgs.ForFfmpeg().Raw("-y", "-loglevel", "error").Input(_fixtures.ClipAWithAudioPath).Input(jpeg)
+                .Raw("-map", "0", "-map", "1", "-c", "copy", "-disposition:v:1", "attached_pic").Output(covered),
+        })
+        {
+            var run = await runner.RunAsync(args);
+            run.ExitCode.Should().Be(0, run.StdErrText);
+        }
+
+        var path = Path.Combine(dir, name + ".mp4");
+        await File.WriteAllBytesAsync(path, Mp4Boxes.UdtaBeforeTheTracks(await File.ReadAllBytesAsync(covered)));
+        return path;
+    }
+
+    private static async Task<int> PacketCountAsync(string path, string stream)
+    {
+        var json = await new FfprobeRunner(new FfmpegBinaryLocator(ffprobeOverride: FfmpegTestBinaries.Ffprobe)).RunJsonAsync(
+            FfmpegArgs.ForFfprobe().Raw("-v", "error", "-select_streams", stream, "-show_entries", "packet=pts", "-print_format", "json").Input(path));
+        using var doc = System.Text.Json.JsonDocument.Parse(json);
+        return doc.RootElement.GetProperty("packets").GetArrayLength();
+    }
+
+    // serves-spec: SPEC-003 - T-343 review repro: with the picture listed first, a cover-first clip and a plain one passed the check, and
+    // the concat, which matches streams by place, wrote a broken file (the second clip's sound gone) and reported it done.
+    [Trait("serves-spec", "SPEC-003")]
+    [SkippableTheory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Join_ACoverFirstClip_WithAPlainOne_Refuses_NoFileWritten(bool coverFirstLeads)
+    {
+        if (ShouldSkip())
+        {
+            return;
+        }
+
+        var outPath = NewOutPath();
+        try
+        {
+            var covered = await CoverFirstAsync(Path.GetDirectoryName(outPath)!, "covered", "160x120");
+            var clips = coverFirstLeads ? new[] { covered, _fixtures.ClipAWithAudioPath } : new[] { _fixtures.ClipAWithAudioPath, covered };
+
+            var result = await MakeEngine().JoinAsync(new JoinRequest(clips, outPath));
+
+            result.Success.Should().BeFalse();
+            result.Refusal!.Mismatches.Should().ContainSingle().Which.Field.Should().Be("track_positions");
+            File.Exists(outPath).Should().BeFalse();
+        }
+        finally
+        {
+            TryDeleteParent(outPath);
+        }
+    }
+
+    // serves-spec: SPEC-003 - T-343: two clips with their covers stored alike join, whatever their cover art is.
+    [Trait("serves-spec", "SPEC-003")]
+    [SkippableFact]
+    public async Task Join_TwoCoverFirstClips_KeepsEveryPictureAndSoundPacket()
+    {
+        if (ShouldSkip())
+        {
+            return;
+        }
+
+        var outPath = NewOutPath();
+        try
+        {
+            var dir = Path.GetDirectoryName(outPath)!;
+            var first = await CoverFirstAsync(dir, "one", "160x120");
+            var second = await CoverFirstAsync(dir, "two", "64x64");
+
+            var result = await MakeEngine().JoinAsync(new JoinRequest(new[] { first, second }, outPath));
+
+            result.Success.Should().BeTrue($"refusal={Describe(result.Refusal)}");
+            var info = ((ProbeResult.ProbeSucceeded)await MakeProbe().ProbeAsync(result.OutputPath!)).Info;
+            var places = new[] { info.VideoStreams.MaxBy(v => v.Width)!.Index, info.AudioStreams.Single().Index };
+            (await PacketCountAsync(result.OutputPath!, places[0].ToString())).Should().Be(2 * await PacketCountAsync(_fixtures.ClipAWithAudioPath, "V:0"));
+            (await PacketCountAsync(result.OutputPath!, places[1].ToString())).Should().Be(2 * await PacketCountAsync(_fixtures.ClipAWithAudioPath, "a:0"));
+        }
+        finally
+        {
+            TryDeleteParent(outPath);
+        }
+    }
+
     [SkippableFact]
     public async Task CheckCompatibility_OnCompatibleSet_ReturnsCompatibleNoMismatches()
     {

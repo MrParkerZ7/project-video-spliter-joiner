@@ -8,6 +8,9 @@ goal; `0.1.0` is the first end-to-end, shippable cut.
 ## [Unreleased]
 
 ### Fixed
+- **A video whose cover picture is stored before it is cut on keyframes.** Some `.wmv` and `.mp4` files store their cover art ahead of
+  the video. The app took the cover for the video: it found no keyframes, so no cut could snap to one, and a part you picked could
+  start or end in the wrong place. Such a file is now cut like any other, and the screens name its video, not its cover.
 - **A split warns when it may lose pictures.** Some videos cannot be cut without losing pictures: two video streams, intra refresh, and
   an open-GOP video split into a file that cannot keep the picture at a cut in both parts (`.ts`, `.avi`, `.wmv`, `.mxf` and others).
   Such a split was reported done with no word about it. It now finishes with a warning that some pictures beside a cut may be missing. A

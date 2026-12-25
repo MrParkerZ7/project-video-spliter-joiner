@@ -191,19 +191,43 @@ public sealed class LosslessPartRouteTests : IDisposable
         (await never.Should().ThrowAsync<SplitException>()).Which.Message.Should().Contain("no picture");
     }
 
-    // serves-spec: SPEC-001#I82 - a cover stored first, and a probe that cannot say where a seek lands, keep today's paths without a word.
+    /// <summary>What the probe says of <see cref="Info"/> with a cover stored ahead of its video: the picture listed first.</summary>
+    private static MediaInfo CoverStoredFirst(MediaInfo info) => info with
+    {
+        VideoStreams = new[] { info.VideoStreams[0] with { Index = 1 }, info.VideoStreams[0] with { Index = 0, IsCoverPicture = true } },
+        AudioStreams = new[] { info.AudioStreams[0] with { Index = 2 } },
+        ExtraStreams = 1,
+    };
+
+    // serves-spec: SPEC-001#I82 - T-343: a cover stored ahead of the video takes the route, whose filters name the picture by its place.
     [Trait("serves-spec", "SPEC-001")]
     [Fact]
-    public async Task ACoverStoredFirst_OrAProbeWithNoLandingQuestion_KeepsTheOldPaths()
+    public async Task ACoverStoredFirst_TakesTheRoute_AndNamesThePictureByItsPlaceInTheFile()
+    {
+        var (runner, _) = await SplitAsync(new Probe(CoverStoredFirst(Info(Mp4))), new[] { 2 });
+
+        var tokens = runner.Runs.Should().ContainSingle().Which.Tokens;
+        tokens.Should().ContainInOrder("-copypriorss:v:1", "0").And.Contain("-bsf:v:1").And.NotContain("-bsf:v:0");
+    }
+
+    // serves-spec: SPEC-001#I82 - T-343: the commands off the route drop a hidden end from the picture, not from a cover stored ahead of it.
+    [Trait("serves-spec", "SPEC-001")]
+    [Fact]
+    public void TheOtherCommands_NameThePictureByItsPlaceInTheFile()
+    {
+        var one = SplitArgsBuilder.PerSegment("in.mp4", S(3), null, TimeSpan.Zero, "out.mp4", until: S(9), pictureOrdinal: 1).ToList();
+        one.Should().Contain("-bsf:v:1").And.NotContain("-bsf:v:0");
+
+        var all = SplitArgsBuilder.SegmentMuxer("in.mp4", new[] { S(3) }, "part%03d.mp4", TimeSpan.Zero, until: S(9), pictureOrdinal: 1).ToList();
+        all.Should().Contain("-bsf:v:1").And.NotContain("-bsf:v:0");
+    }
+
+    // serves-spec: SPEC-001#I82 - a probe that cannot say where a seek lands keeps today's path without a word.
+    [Trait("serves-spec", "SPEC-001")]
+    [Fact]
+    public async Task AProbeWithNoLandingQuestion_KeepsTheOldPath()
     {
         var info = Info(Mp4);
-        var covered = info with
-        {
-            VideoStreams = info.VideoStreams.Prepend(info.VideoStreams[0] with { Index = 2, IsCoverPicture = true }).ToList(),
-        };
-        var (cover, _) = await SplitAsync(new Probe(covered), new[] { 2 });
-        cover.Runs.Single().Tokens.Should().Contain("-to");
-
         var input = Path.Combine(_dir, "plain.mp4");
         File.WriteAllText(input, "placeholder");
         var runner = new RecordingTimingRunner();

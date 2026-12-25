@@ -206,7 +206,7 @@ public sealed class EndTrimSeekUnitTests : IDisposable
         bound.Should().NotBeNull();
         bound!.DropFrom.Should().Be(TimeSpan.FromTicks(99_833_335), "(10.900000 + 10.933333) / 2 - 0.933333");
         reads.Intervals.Should().Equal("10%+#1", "10%+#" + MediaProbe.EndTrimPacketsWhenUnknown);
-        reads.Calls.Should().OnlyContain(c => c.Contains("-select_streams") && c.Contains("v:0") && c.Contains("packet=pts_time,dts_time,flags"));
+        reads.Calls.Should().OnlyContain(c => c.Contains("-select_streams") && c.Contains("V:0") && c.Contains("packet=pts_time,dts_time,flags"));
     }
 
     // serves-spec: SPEC-004 - an end exactly at a packet's decoding time: that packet is the stop (>=, not >).

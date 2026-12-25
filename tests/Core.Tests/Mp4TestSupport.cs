@@ -163,6 +163,44 @@ internal sealed class Mp4Builder
     }
 }
 
+/// <summary>T-343: edits of the boxes of an MP4 ffmpeg wrote, into the shapes it cannot write itself.</summary>
+internal static class Mp4Boxes
+{
+    /// <summary>
+    /// The file with <c>moov</c>'s <c>udta</c>, which holds the cover picture, moved ahead of its first <c>trak</c>, so the cover is stream 0.
+    /// <c>moov</c> must be the last box: nothing then points into what moves.
+    /// </summary>
+    public static byte[] UdtaBeforeTheTracks(byte[] file)
+    {
+        var moov = Children(file, 0, file.Length).Single(b => b.Type == "moov");
+        if (moov.At + moov.Size != file.Length)
+        {
+            throw new InvalidOperationException("moov is not the last box");
+        }
+
+        var children = Children(file, moov.At + 8, moov.At + moov.Size).ToList();
+        var udta = children.Single(b => b.Type == "udta");
+        children.Remove(udta);
+        children.Insert(children.FindIndex(b => b.Type == "trak"), udta);
+        return file[..(moov.At + 8)].Concat(children.SelectMany(b => file[b.At..(b.At + b.Size)])).ToArray();
+    }
+
+    private static IEnumerable<(string Type, int At, int Size)> Children(byte[] file, int from, int to)
+    {
+        for (var at = from; at < to;)
+        {
+            var size = System.Buffers.Binary.BinaryPrimitives.ReadInt32BigEndian(file.AsSpan(at));
+            if (size < 8)
+            {
+                throw new InvalidOperationException("a 64-bit or open box size is not handled");
+            }
+
+            yield return (Encoding.ASCII.GetString(file, at + 4, 4), at, size);
+            at += size;
+        }
+    }
+}
+
 /// <summary>One <c>trak</c> of an <see cref="Mp4Builder"/>: the knobs are the boxes of its sample table.</summary>
 internal sealed class Mp4Track
 {
