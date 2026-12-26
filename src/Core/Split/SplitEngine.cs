@@ -234,7 +234,8 @@ public sealed class SplitEngine : ISplitEngine
             // keyframe has leading pictures, which the muxer puts in the next part, where they cannot be decoded.
             var settled = new Dictionary<TimeSpan, SettledAim>();
             var muxer = isFullSet && (keyframes.Count == 0 || !SplitArgsBuilder.IsAsfContainer(ok.Info.Container))
-                && !await ReroutesFullSetAsync(req, ok.Info, keyframes, plan, settled, warnings, ct).ConfigureAwait(false);
+                && !await ReroutesFullSetAsync(req, ok.Info, keyframes, plan, settled, warnings, ct).ConfigureAwait(false)
+                && !await CutsAfterALongStillAsync(req.InputPath, ok.Info, plan.InteriorSnappedCuts, ct).ConfigureAwait(false);
             // T-375: an AVI that cannot be sought is read from its start by the muxer; a part not selected stays in the temp folder.
             muxer = muxer || await CannotSeekAviAsync(req.InputPath, ok.Info, keyframes, selected, ct).ConfigureAwait(false);
             // T-378: pictures a cut may cost are said, never lost silently. One warning says it for the whole split.
@@ -244,11 +245,13 @@ public sealed class SplitEngine : ISplitEngine
                 warnings.Add(lost);
             }
 
+            var clockStep = await ClockStepAsync(req.InputPath, ok.Info, ct).ConfigureAwait(false);
+
             var produced = muxer
-                ? await ExtractViaSegmentMuxer(req, plan, selected, ok.Info, copyStart, hidden, duration, tempDir, progress, partProgress, ct).ConfigureAwait(false)
+                ? await ExtractViaSegmentMuxer(req, plan, selected, ok.Info, copyStart, hidden, duration, clockStep, tempDir, progress, partProgress, ct).ConfigureAwait(false)
                 : await ExtractSelectedPerSegment(
                     req, selected, plan.Segments.Count, fileDuration, ok.Info, keyframes, hidden, settled, warnings,
-                    tempDir, progress, partProgress, ct).ConfigureAwait(false);
+                    clockStep, tempDir, progress, partProgress, ct).ConfigureAwait(false);
 
             // T-044: ffmpeg finished — entering the finalize phase (temp→move + verify each segment).
             status?.Report(new OperationStatus("Finalizing"));
@@ -448,6 +451,7 @@ public sealed class SplitEngine : ISplitEngine
         TimeSpan? copyStart,
         Hidden hidden,
         TimeSpan duration,
+        TimeSpan? clockStep,
         string tempDir,
         IProgress<double>? progress,
         IProgress<PartProgress>? partProgress,
@@ -474,7 +478,7 @@ public sealed class SplitEngine : ISplitEngine
 
         var args = SplitArgsBuilder.SegmentMuxer(
             FfmpegInputPath(req), segmentTimes, tempPattern, delta, hidden.KeepStart, segmentFrames,
-            hidden.Until is { } until ? until - info.StartTime : null, info.PictureOrdinal);
+            hidden.Until is { } until ? until - info.StartTime : null, info.PictureOrdinal, clockStep);
         AssertCopyInvariant(args);
 
         // T-069: the muxer stays a SINGLE ffmpeg pass. The runner reports one monotonic overall
@@ -590,6 +594,7 @@ public sealed class SplitEngine : ISplitEngine
         Hidden hidden,
         Dictionary<TimeSpan, SettledAim> settled,
         List<string> warnings,
+        TimeSpan? clockStep,
         string tempDir,
         IProgress<double>? progress,
         IProgress<PartProgress>? partProgress,
@@ -624,7 +629,8 @@ public sealed class SplitEngine : ISplitEngine
             var until = sel.IsFinalPart ? hidden.Until : null; // T-348
 
             // T-339: the part planned from 0 is read from the file's start, whatever the format start is: no seek, no lead.
-            var fromFileStart = planned.SnappedStart <= TimeSpan.Zero;
+            // T-376: by its number, not its time: a part on a keyframe before a transport stream's clock wraps has a negative time.
+            var fromFileStart = sel.OneBasedIndex == 1;
 
             // The run's length for its progress fraction, in the same time base as the seek (T-219): from the seek
             // point (the planned start, or the file's own start when the plan starts before it or at 0) to the end — for the
@@ -639,6 +645,7 @@ public sealed class SplitEngine : ISplitEngine
                 req, info, keyframes, planned, sel.OneBasedIndex, end, until, settled, side, tempFile, warnings, ct).ConfigureAwait(false);
             TimeSpan? anchor = null;
             var lead = TimeSpan.Zero;
+            var afterALongStill = false;
             FfmpegArgs args;
             if (routed is not null)
             {
@@ -655,11 +662,11 @@ public sealed class SplitEngine : ISplitEngine
                 lead = await LessDecodingLagAsync(req.InputPath, info, planned.SnappedStart, lead, ct).ConfigureAwait(false);
                 if (!fromFileStart && SplitArgsBuilder.IsTransportStreamContainer(info.Container))
                 {
-                    lead = await TransportStreamLeadAsync(req.InputPath, info, planned.SnappedStart, keyframes, ct).ConfigureAwait(false);
+                    (lead, afterALongStill) = await TransportStreamLeadAsync(req.InputPath, info, planned.SnappedStart, keyframes, ct).ConfigureAwait(false);
                 }
                 args = SplitArgsBuilder.PerSegment(
                     FfmpegInputPath(req), planned.SnappedStart, end, sourceStartTime, tempFile, anchor, lead, hidden.KeepStart, until,
-                    info.PictureOrdinal);
+                    info.PictureOrdinal, clockStep, afterALongStill);
             }
 
             if (SplitArgsBuilder.IsAsfContainer(info.Container) && keyframes.Count > 0 && sel.OneBasedIndex > 1)
@@ -696,10 +703,13 @@ public sealed class SplitEngine : ISplitEngine
             var result = await _runner.RunAsync(args, reportedDuration, runProgress, ct).ConfigureAwait(false);
             ThrowIfFailed(result, args);
 
-            if (result.WroteNoVideo(firstVideoIsCover) && (routed is not null || anchor is not null || lead > SplitArgsBuilder.SeekRounding || lead < TimeSpan.Zero))
+            // T-376: not after a long still stretch, where the plain seek reads the next one's pictures.
+            if (result.WroteNoVideo(firstVideoIsCover) && !afterALongStill
+                && (routed is not null || anchor is not null || lead > SplitArgsBuilder.SeekRounding || lead < TimeSpan.Zero))
             {
                 args = SplitArgsBuilder.PerSegment(
-                    FfmpegInputPath(req), planned.SnappedStart, end, sourceStartTime, tempFile, until: until, pictureOrdinal: info.PictureOrdinal);
+                    FfmpegInputPath(req), planned.SnappedStart, end, sourceStartTime, tempFile, until: until, pictureOrdinal: info.PictureOrdinal,
+                    clockStep: clockStep);
                 AssertCopyInvariant(args);
                 result = await _runner.RunAsync(args, reportedDuration, runProgress, ct).ConfigureAwait(false);
                 ThrowIfFailed(result, args);
@@ -746,16 +756,17 @@ public sealed class SplitEngine : ISplitEngine
     }
 
     /// <summary>
-    /// T-336: the lead of an MPEG-TS part's seek (<see cref="SplitArgsBuilder.TransportStreamLead"/>). Zero, the plain seek, for the part at
-    /// the first keyframe, for a keyframe whose decoding time is not known, and for one decoded so early that the aim would be before the
-    /// file.
+    /// T-336: the lead of an MPEG-TS part's seek (<see cref="SplitArgsBuilder.TransportStreamLead"/>), and whether its keyframe ends a long
+    /// still stretch (<see cref="SplitArgsBuilder.LongStillLag"/>, T-376). Zero, the plain seek, for the part at the first keyframe, for a
+    /// keyframe whose decoding time is not known, and for one decoded so early that the aim would be before the file; after a long still
+    /// stretch the plain seek would read the next one, so there such an aim is answered with a read from the file's start.
     /// </summary>
-    private async Task<TimeSpan> TransportStreamLeadAsync(
+    private async Task<(TimeSpan Lead, bool AfterALongStill)> TransportStreamLeadAsync(
         string path, MediaInfo info, TimeSpan keyframe, IReadOnlyList<TimeSpan> keyframes, CancellationToken ct)
     {
         if (_keyframeTimes is null || keyframes.Count == 0 || keyframe <= keyframes[0])
         {
-            return TimeSpan.Zero;
+            return (TimeSpan.Zero, false);
         }
 
         var points = await _keyframeTimes.GetKeyframeSeekPointsAsync(path, ct).ConfigureAwait(false);
@@ -764,11 +775,61 @@ public sealed class SplitEngine : ISplitEngine
             if ((point.Presentation - keyframe).Duration() <= SeekAim.LandingTolerance)
             {
                 var lead = SplitArgsBuilder.TransportStreamLead(point, points!, info.VideoStreams.Any(v => v.VideoDelay > 0));
-                return keyframe - info.StartTime + lead > TimeSpan.Zero ? lead : TimeSpan.Zero;
+                var longStill = point.Presentation - point.Decoding > SplitArgsBuilder.LongStillLag;
+                var plain = keyframe - info.StartTime;
+                if (plain + lead > TimeSpan.Zero)
+                {
+                    return (lead, longStill);
+                }
+
+                return longStill ? (-plain, true) : (TimeSpan.Zero, false);
             }
         }
 
-        return TimeSpan.Zero;
+        return (TimeSpan.Zero, false);
+    }
+
+    /// <summary>
+    /// T-376: the step ffmpeg is to allow on a transport stream (<see cref="SplitArgsBuilder.ClockStepToAllow"/>), so that it does not take a
+    /// still picture for a broken clock: its longest still, or the longest a keyframe of it is decoded before it is shown, which no jump of a
+    /// clock makes and a part aimed past it needs. Null for every other file.
+    /// </summary>
+    private async Task<TimeSpan?> ClockStepAsync(string path, MediaInfo info, CancellationToken ct)
+    {
+        if (_keyframeTimes is null || !SplitArgsBuilder.IsTransportStreamContainer(info.Container))
+        {
+            return null;
+        }
+
+        var longest = await _keyframeTimes.GetLongestStillAsync(path, info.AudioStreams.Count > 0, ct).ConfigureAwait(false) ?? TimeSpan.Zero;
+        var points = await _keyframeTimes.GetKeyframeSeekPointsAsync(path, ct).ConfigureAwait(false);
+        foreach (var point in points ?? Array.Empty<KeyframeSeekPoint>())
+        {
+            var lag = point.Presentation - point.Decoding;
+            if (lag > longest && lag <= TimeSpan.FromHours(1))
+            {
+                longest = lag;
+            }
+        }
+
+        return SplitArgsBuilder.ClockStepToAllow(longest);
+    }
+
+    /// <summary>
+    /// T-376: true when a transport stream with sound is cut at the end of a long still stretch (<see cref="SplitArgsBuilder.LongStillLag"/>).
+    /// The segment muxer starts a part where the keyframe is stored, so it would hand the part the stretch's sound, shown before it.
+    /// </summary>
+    private async Task<bool> CutsAfterALongStillAsync(string path, MediaInfo info, IReadOnlyList<TimeSpan> cuts, CancellationToken ct)
+    {
+        if (_keyframeTimes is null || info.AudioStreams.Count == 0 || !SplitArgsBuilder.IsTransportStreamContainer(info.Container))
+        {
+            return false;
+        }
+
+        var points = await _keyframeTimes.GetKeyframeSeekPointsAsync(path, ct).ConfigureAwait(false);
+        return (points ?? Array.Empty<KeyframeSeekPoint>()).Any(p =>
+            p.Presentation - p.Decoding > SplitArgsBuilder.LongStillLag
+            && cuts.Any(c => (p.Presentation - c).Duration() <= SeekAim.LandingTolerance));
     }
 
     /// <summary>Where a part's input seek is aimed (T-371): a time, or null for the file's start, which is always right and only slower.</summary>

@@ -499,6 +499,7 @@ public sealed class MediaProbe : IMediaProbe, IVideoFrameProbe, ISeekLandingProb
 
         IReadOnlyList<KeyframeSeekPoint> seekPoints = Array.Empty<KeyframeSeekPoint>();
         TimeSpan? copyStart = null; // only packets tell: a sample table is read for a file of one edit, whose times only go up
+        IReadOnlyList<DecodingStep>? longSteps = null; // only packets tell: asked of a transport stream, which has no sample table
         var packetQueryFailed = false;
 
         // Then (T-031): read keyframe PACKETS at the demux level — no frame decoding, so the
@@ -516,6 +517,7 @@ public sealed class MediaProbe : IMediaProbe, IVideoFrameProbe, ISeekLandingProb
                     result = packets.Keyframes;
                     seekPoints = packets.SeekPoints;
                     copyStart = packets.CopyStart;
+                    longSteps = packets.LongSteps;
                 }
             }
             catch (FfprobeException)
@@ -534,7 +536,7 @@ public sealed class MediaProbe : IMediaProbe, IVideoFrameProbe, ISeekLandingProb
         abandoned.ThrowIfCancellationRequested(); // T-198: an abandoned scan leaves nothing behind, in memory or on disk
 
         // Success only: promote to the durable cache so repeat calls are cheap.
-        var scan = new KeyframeScan(result, seekPoints, copyStart);
+        var scan = new KeyframeScan(result, seekPoints, copyStart, longSteps);
         _keyframeCache.Set(cacheKey, scan);
 
         // T-200: keep it for the next run, when it is worth keeping. A sample-table list already costs milliseconds. A packet
@@ -614,7 +616,7 @@ public sealed class MediaProbe : IMediaProbe, IVideoFrameProbe, ISeekLandingProb
     {
         var json = await _ffprobe.RunJsonAsync(PacketScanArgs(path), ct).ConfigureAwait(false);
         var root = JsonDeserialize<FfprobePacketsRoot>(json);
-        return new KeyframeScan(KeyframeTimes(root).ToList().AsReadOnly(), SeekPoints(root), CopyStart(root));
+        return new KeyframeScan(KeyframeTimes(root).ToList().AsReadOnly(), SeekPoints(root), CopyStart(root), LongSteps(root));
     }
 
     /// <inheritdoc />
@@ -667,6 +669,60 @@ public sealed class MediaProbe : IMediaProbe, IVideoFrameProbe, ISeekLandingProb
     }
 
     /// <inheritdoc />
+    public async Task<TimeSpan?> GetLongestStillAsync(string path, bool withSound, CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
+        {
+            return null;
+        }
+
+        try
+        {
+            var steps = (await ScanAsync(path, ct).ConfigureAwait(false)).LongSteps?.OrderByDescending(d => d.Length).ToList();
+            if (steps is null || steps.Count == 0)
+            {
+                return TimeSpan.Zero;
+            }
+
+            if (!withSound)
+            {
+                return steps[0].Length;
+            }
+
+            var args = FfmpegArgs.ForFfprobe()
+                .Raw("-select_streams", "a:0", "-show_entries", "packet=dts_time", "-print_format", "json")
+                .Input(path);
+            var root = JsonDeserialize<FfprobePacketsRoot>(await _ffprobe.RunJsonAsync(args, ct).ConfigureAwait(false));
+            var sound = new List<TimeSpan>();
+            foreach (var p in root?.Packets ?? Enumerable.Empty<FfprobePacket>())
+            {
+                if (TryParseSeconds(p.DtsTime, out var time))
+                {
+                    sound.Add(time);
+                }
+            }
+
+            sound.Sort();
+            foreach (var step in steps)
+            {
+                // The first sound a second or more into the step, still a second or more short of its end.
+                var i = sound.BinarySearch(step.From + SoundMargin);
+                i = i < 0 ? ~i : i;
+                if (i < sound.Count && sound[i] <= step.From + step.Length - SoundMargin)
+                {
+                    return step.Length;
+                }
+            }
+
+            return TimeSpan.Zero;
+        }
+        catch (Exception ex) when (ex is FfprobeException or JsonException or IOException)
+        {
+            return null;
+        }
+    }
+
+    /// <inheritdoc />
     public async Task<IReadOnlyList<KeyframeSeekPoint>?> GetKeyframeSeekPointsAsync(string path, CancellationToken ct = default)
     {
         if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
@@ -702,6 +758,41 @@ public sealed class MediaProbe : IMediaProbe, IVideoFrameProbe, ISeekLandingProb
         }
 
         return points.Select(p => new KeyframeSeekPoint(p.Key, p.Value)).ToList().AsReadOnly();
+    }
+
+    /// <summary>A shorter step than this is within what ffmpeg takes for a running clock (T-376).</summary>
+    private static readonly TimeSpan ShortStep = TimeSpan.FromSeconds(10);
+
+    /// <summary>A longer step than this is a broken clock, not a still picture (T-376).</summary>
+    private static readonly TimeSpan LongestStill = TimeSpan.FromHours(1);
+
+    /// <summary>How far inside a step the sound is looked for: sound is stored a little apart from the picture of its time.</summary>
+    private static readonly TimeSpan SoundMargin = TimeSpan.FromSeconds(1);
+
+    /// <summary>
+    /// The steps forward from one picture packet's decoding time to the next one's that are over <see cref="ShortStep"/> (T-376), those
+    /// over <see cref="LongestStill"/> left out: a clock that goes back reads as a step of about 26 hours, the 33-bit clock wrapped round.
+    /// </summary>
+    private static IReadOnlyList<DecodingStep> LongSteps(FfprobePacketsRoot? root)
+    {
+        var steps = new List<DecodingStep>();
+        TimeSpan? last = null;
+        foreach (var p in root?.Packets ?? Enumerable.Empty<FfprobePacket>())
+        {
+            if (!TryParseSeconds(p.DtsTime, out var decoded))
+            {
+                continue;
+            }
+
+            if (last is { } previous && decoded - previous > ShortStep && decoded - previous <= LongestStill)
+            {
+                steps.Add(new DecodingStep(previous, decoded - previous));
+            }
+
+            last = decoded;
+        }
+
+        return steps;
     }
 
     /// <summary>

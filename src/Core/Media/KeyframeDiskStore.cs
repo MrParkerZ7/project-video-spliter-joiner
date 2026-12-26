@@ -6,11 +6,15 @@ using System.Text.Json.Serialization;
 namespace VideoSplitJoiner.Core.Media;
 
 /// <summary>
-/// What one keyframe scan read: the keyframes and, when it read packets, their two times (T-311) and the time a stream copy starts at
-/// (T-340). Held as one, never apart.
+/// What one keyframe scan read: the keyframes and, when it read packets, their two times (T-311), the time a stream copy starts at
+/// (T-340) and the long steps of the picture's decoding time (T-376). Held as one, never apart.
 /// </summary>
 internal sealed record KeyframeScan(
-    IReadOnlyList<TimeSpan> Keyframes, IReadOnlyList<KeyframeSeekPoint> SeekPoints, TimeSpan? CopyStart);
+    IReadOnlyList<TimeSpan> Keyframes, IReadOnlyList<KeyframeSeekPoint> SeekPoints, TimeSpan? CopyStart,
+    IReadOnlyList<DecodingStep>? LongSteps = null);
+
+/// <summary>A long step of the picture's decoding time (T-376): the time it starts from and how long it is.</summary>
+internal readonly record struct DecodingStep(TimeSpan From, TimeSpan Length);
 
 /// <summary>
 /// The keyframe scans kept on disk between runs (T-200, ADR 0028), so reopening a large MKV or TS does not read the whole
@@ -124,7 +128,8 @@ public sealed class KeyframeDiskStore
                 FormatVersion,
                 scan.Keyframes.Select(k => k.Ticks).ToArray(),
                 scan.SeekPoints.SelectMany(p => new[] { p.Presentation.Ticks, p.Decoding.Ticks }).ToArray(),
-                scan.CopyStart?.Ticks);
+                scan.CopyStart?.Ticks,
+                scan.LongSteps?.SelectMany(d => new[] { d.From.Ticks, d.Length.Ticks }).ToArray());
             File.WriteAllBytes(temp, JsonSerializer.SerializeToUtf8Bytes(entry));
             File.Move(temp, path, overwrite: true); // a reader never sees half an entry
             Trim();
@@ -145,6 +150,7 @@ public sealed class KeyframeDiskStore
     {
         if (entry is not { Version: FormatVersion, Keyframes: { Length: > 0 } keyframes, SeekPoints: { } points }
             || points.Length % 2 != 0
+            || (entry.LongSteps?.Length ?? 0) % 2 != 0
             || !Ascends(keyframes, 1)
             || !Ascends(points, 2))
         {
@@ -160,8 +166,12 @@ public sealed class KeyframeDiskStore
         return new KeyframeScan(
             Array.AsReadOnly(keyframes.Select(TimeSpan.FromTicks).ToArray()),
             Array.AsReadOnly(seekPoints),
-            entry.CopyStart is { } start ? TimeSpan.FromTicks(start) : null);
+            entry.CopyStart is { } start ? TimeSpan.FromTicks(start) : null,
+            Steps(entry.LongSteps));
     }
+
+    private static IReadOnlyList<DecodingStep> Steps(long[]? values) =>
+        (values ?? Array.Empty<long>()).Chunk(2).Select(p => new DecodingStep(TimeSpan.FromTicks(p[0]), TimeSpan.FromTicks(p[1]))).ToList();
 
     private static bool Ascends(long[] values, int step)
     {
@@ -244,5 +254,6 @@ public sealed class KeyframeDiskStore
         [property: JsonPropertyName("v")] int Version,
         [property: JsonPropertyName("k")] long[]? Keyframes,
         [property: JsonPropertyName("s")] long[]? SeekPoints,
-        [property: JsonPropertyName("c")] long? CopyStart);
+        [property: JsonPropertyName("c")] long? CopyStart,
+        [property: JsonPropertyName("d")] long[]? LongSteps);
 }

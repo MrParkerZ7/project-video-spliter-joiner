@@ -350,7 +350,7 @@ public sealed class MatroskaSeekTests
     [InlineData(9.8, 7.8, true, -200_000)] // decoded too early: aimed by its decoding time
     [InlineData(9.8, 9.7, true, -69_565)] // and another keyframe decoded just before it: at the decoding time itself
     [InlineData(9.933, 9.9, true, 63_435)] // a short group inside what ffmpeg takes off the plain seek
-    [InlineData(-9.0, -11.0, true, 0)] // a lag over 10 s is left to the plain seek
+    [InlineData(-9.0, -11.0, true, -19_000_000)] // a long still stretch, a lag over 10 s: aimed by its decoding time like any other (T-376)
     public void TransportStreamLead_GoesByTheDecodingTimes(double decoded, double before, bool delay, int microseconds)
     {
         var keyframe = new KeyframeSeekPoint(S(10), S(decoded));
@@ -359,12 +359,50 @@ public sealed class MatroskaSeekTests
         SplitArgsBuilder.TransportStreamLead(keyframe, all, delay).Should().Be(TimeSpan.FromMicroseconds(microseconds));
     }
 
-    private static async Task<RecordingTimingRunner> TransportSubsetAsync(int delay, Func<TimeSpan, TimeSpan?> lag)
+    // serves-spec: SPEC-001#I84 - T-376: ffmpeg's own limit stands unless the picture stands still for longer, and then it is raised to
+    // that still and a second, no further: ffmpeg needs it to undo the 33-bit clock's 95,444 s.
+    [Trait("serves-spec", "SPEC-001")]
+    [Theory]
+    [InlineData(null, null)]
+    [InlineData(0.04, null)]
+    [InlineData(10.0, null)]
+    [InlineData(10.5, 11.5)]
+    [InlineData(19.033333, 20.033333)]
+    public void ClockStepToAllow_IsTheLongestStillAndASecond_OnlyPastFfmpegsOwnLimit(double? longest, double? allowed)
+    {
+        SplitArgsBuilder.ClockStepToAllow(longest is { } l ? S(l) : null).Should().Be(allowed is { } a ? S(a) : null);
+    }
+
+    // serves-spec: SPEC-001#I84 - T-376: every command on a .ts takes the limit sized to its longest still, and a .ts that never
+    // stands still keeps ffmpeg's own.
+    [Trait("serves-spec", "SPEC-001")]
+    [Theory]
+    [InlineData(0.04, 0.08, null)]
+    [InlineData(19.0, 0.08, "20")]
+    [InlineData(0.0, 19.0, "20")] // no still vouched for, but keyframes stored 19 s before they are shown are one
+    public async Task ATransportStream_IsAllowedItsLongestStill_AndNoMore(double longestStill, double lag, string? limit)
+    {
+        var runner = await TransportSubsetAsync(2, _ => S(lag), S(longestStill));
+
+        runner.Runs.Should().NotBeEmpty().And.AllSatisfy(r =>
+        {
+            if (limit is null)
+            {
+                r.Tokens.Should().NotContain("-dts_delta_threshold");
+            }
+            else
+            {
+                ValueAfter(r.Tokens, "-dts_delta_threshold").Should().Be(limit);
+            }
+        });
+    }
+
+    private static async Task<RecordingTimingRunner> TransportSubsetAsync(int delay, Func<TimeSpan, TimeSpan?> lag, TimeSpan? longestStill = null)
     {
         using var ws = new Workspace(".ts");
         var runner = new RecordingTimingRunner();
         var points = Keyframes.Where(k => lag(k) is not null).Select(k => new KeyframeSeekPoint(k, k - lag(k)!.Value)).ToList();
-        var probe = new SeekPointProbe(Info("mpegts", TimeSpan.Zero, S(10.023), delay), Keyframes, points);
+        var probe = new SeekPointProbe(Info("mpegts", TimeSpan.Zero, S(10.023), delay), Keyframes, points, longestStill);
 
         await new SplitEngine(runner, probe).SplitAsync(
             new SplitRequest(ws.Input, new[] { S(3), S(6) }, ws.OutDir, SelectedSegmentIndices: new[] { 2, 3 }));
@@ -375,12 +413,18 @@ public sealed class MatroskaSeekTests
     {
         private readonly FixedInfoProbe _inner;
         private readonly IReadOnlyList<KeyframeSeekPoint> _points;
+        private readonly TimeSpan? _longestStill;
 
-        public SeekPointProbe(MediaInfo info, IReadOnlyList<TimeSpan> keyframes, IReadOnlyList<KeyframeSeekPoint> points)
+        public SeekPointProbe(
+            MediaInfo info, IReadOnlyList<TimeSpan> keyframes, IReadOnlyList<KeyframeSeekPoint> points, TimeSpan? longestStill = null)
         {
             _inner = new FixedInfoProbe(info, keyframes);
             _points = points;
+            _longestStill = longestStill;
         }
+
+        public Task<TimeSpan?> GetLongestStillAsync(string path, bool withSound, CancellationToken ct = default) =>
+            Task.FromResult(_longestStill);
 
         public Task<ProbeResult> ProbeAsync(string path, CancellationToken ct = default) => _inner.ProbeAsync(path, ct);
 

@@ -8,6 +8,10 @@ goal; `0.1.0` is the first end-to-end, shippable cut.
 ## [Unreleased]
 
 ### Fixed
+- **A `.ts` with long still stretches is split where you cut.** A screen or camera recording saved as `.ts` or `.m2ts`, where the
+  picture stands still for over 10 seconds at a time: a part held only a few pictures of the wrong stretch, or two or three
+  stretches, and the split still said it was done; other parts, and a split into all of them, failed. Each part now holds its own
+  pictures and sound. A split into all parts of such a file takes one run a part.
 - **A join keeps what a trimmed first clip hides.** An MP4 or MOV trimmed without re-encoding only hides the footage before
   the trim. Joined alone or as the first clip, all of it came back into the new file. In an MP4 or MOV output it now stays
   hidden, and the result no longer names that clip. A trimmed clip that comes later still shows its footage and is named.

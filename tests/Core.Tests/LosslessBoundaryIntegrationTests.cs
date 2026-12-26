@@ -365,6 +365,41 @@ public sealed class LosslessBoundaryFixtures : IDisposable
             case "burst300ts":
                 return await RemuxAsync(await GetAsync("burst300"), "burst300.ts");
 
+            // T-376: still stretches over 10 s (30 of every 600 frames: bursts of 1 s at 0, 20, 40 and 60 s), as a TS. With B-frames the
+            // later keyframes are decoded 19 s before they are shown; without, the decoding time steps 19 s from one picture to the next.
+            // Either step is over the 10 s at which ffmpeg takes a transport stream's clock for broken.
+            case "burst600ts":
+                return await RemuxAsync(
+                    await MakeBurstAsync(Dir, "burst600.mp4", select: "lt(mod(n,600),30)", seconds: 80), "burst600.ts");
+            case "burst600bf0ts":
+                return await RemuxAsync(
+                    await MakeBurstAsync(Dir, "burst600bf0.mp4", select: "lt(mod(n,600),30)", seconds: 80, bFrames: 0), "burst600bf0.ts");
+
+            // T-376 (review): two recordings joined byte for byte, the first 3600 s later on the clock than the second: the clock goes
+            // back, which ffmpeg reads as the 33-bit clock wrapping, a step forward of about 26 hours.
+            case "tsjumpback":
+                {
+                    var second = await GetAsync("ts");
+                    var first = await RemuxAsync(second, "tshour.ts", "-output_ts_offset", "3600");
+                    var path = Path.Combine(Dir, "tsjumpback.ts");
+                    await File.WriteAllBytesAsync(path, (await File.ReadAllBytesAsync(first)).Concat(await File.ReadAllBytesAsync(second)).ToArray());
+                    return path;
+                }
+
+            // T-376 (review): the same two the other way round: the clock jumps 10 minutes forward, the sound with it.
+            case "tsjumpfwd":
+                {
+                    var first = await GetAsync("ts");
+                    var second = await RemuxAsync(first, "tsten.ts", "-output_ts_offset", "600");
+                    var path = Path.Combine(Dir, "tsjumpfwd.ts");
+                    await File.WriteAllBytesAsync(path, (await File.ReadAllBytesAsync(first)).Concat(await File.ReadAllBytesAsync(second)).ToArray());
+                    return path;
+                }
+
+            // T-376: a .ts whose clock wraps about 4 s in, so three keyframes have negative times (-2.618, -1.618 and -0.618 s).
+            case "tswrapearly":
+                return await RemuxAsync(await GetAsync("bframes"), "wrapearly.ts", "-output_ts_offset", "95439.7");
+
             // The same picture with no sound (T-280: a stream copy does not hold the last frame to the end).
             case "burst300vo":
                 return await MakeBurstAsync(Dir, "burst300vo.mp4", audio: false);
@@ -440,20 +475,22 @@ public sealed class LosslessBoundaryFixtures : IDisposable
     /// <paramref name="audio"/> is false. Static so a test class without this fixture (the scenario file) makes the same file.
     /// </summary>
     internal static async Task<string> MakeBurstAsync(
-        string dir, string name, bool audio = true, string select = "lt(mod(n,300),30)", int gop = 30)
+        string dir, string name, bool audio = true, string select = "lt(mod(n,300),30)", int gop = 30, int seconds = 30,
+        int bFrames = 3)
     {
         var path = Path.Combine(dir, name);
         var g = gop.ToString(CultureInfo.InvariantCulture);
         var args = FfmpegArgs.ForFfmpeg()
             .Raw("-y", "-loglevel", "error")
-            .Raw("-f", "lavfi", "-i", "testsrc=size=320x240:rate=30:duration=30");
+            .Raw("-f", "lavfi", "-i", string.Create(CultureInfo.InvariantCulture, $"testsrc=size=320x240:rate=30:duration={seconds}"));
         if (audio)
         {
-            args.Raw("-f", "lavfi", "-i", "sine=frequency=440:duration=30");
+            args.Raw("-f", "lavfi", "-i", string.Create(CultureInfo.InvariantCulture, $"sine=frequency=440:duration={seconds}"));
         }
 
         args.Raw("-vf", $"select='{select}'", "-fps_mode", "vfr")
-            .Raw("-c:v", "libx264", "-g", g, "-keyint_min", g, "-sc_threshold", "0", "-bf", "3", "-pix_fmt", "yuv420p");
+            .Raw("-c:v", "libx264", "-g", g, "-keyint_min", g, "-sc_threshold", "0", "-bf", bFrames.ToString(CultureInfo.InvariantCulture),
+                "-pix_fmt", "yuv420p");
         if (audio)
         {
             args.Raw("-c:a", "aac", "-shortest");
@@ -1818,6 +1855,139 @@ public sealed class LosslessBoundaryIntegrationTests : IClassFixture<LosslessBou
 
         check.StartsRight.Should().BeTrue(check.Describe());
         check.Frames.Should().BeInRange(check.PlannedFrames, check.PlannedFrames + 3, check.Describe());
+    }
+
+    // ---- T-376: a TS with still stretches over 10 s, and one whose clock wraps ---------------------------------
+
+    /// <summary>Each written part against its plan: its first picture, its pictures (stream copy's end overrun, T-220) and its own sound.</summary>
+    private async Task AssertOwnStretchAsync(string source, PartCheck check, TimeSpan start, TimeSpan? end, string path)
+    {
+        var planned = (await LosslessBoundary.AudioPacketTimesAsync(source))
+            .Count(t => (start == TimeSpan.Zero || t >= start.TotalSeconds) && (end is null || t < end.Value.TotalSeconds));
+        var sound = (await LosslessBoundary.AudioPacketTimesAsync(path)).Count;
+        _output.WriteLine($"part {check.Index}: {sound} sound packets (planned {planned})");
+
+        check.StartsRight.Should().BeTrue(check.Describe());
+        check.Frames.Should().BeInRange(check.PlannedFrames, check.PlannedFrames + 3, check.Describe());
+        // A TS part cut with the plain seek keeps the sound stored just before its keyframe (I84): under 0.12 s, never the stretch before.
+        sound.Should().BeInRange(planned - 2, planned + 5, $"part {check.Index} holds the sound of its own stretch");
+    }
+
+    // serves-spec: SPEC-001#I84 - T-376: a selected part of a TS with still stretches over 10 s starts on its keyframe and holds its own
+    // stretch. Shipped code left ffmpeg to take the step for a broken clock: with B-frames part 2 failed and part 3 held 3 pictures of the
+    // next burst, without them parts held two or three bursts, each reported done.
+    [Trait("serves-spec", "SPEC-001")]
+    [SkippableTheory]
+    [InlineData("burst600ts", 1)]
+    [InlineData("burst600ts", 2)]
+    [InlineData("burst600ts", 3)]
+    [InlineData("burst600ts", 4)]
+    [InlineData("burst600bf0ts", 1)]
+    [InlineData("burst600bf0ts", 2)]
+    [InlineData("burst600bf0ts", 3)]
+    public async Task SubsetPart_OnATsWithStillStretchesOver10s_HoldsItsOwnStretch(string shape, int part)
+    {
+        RequireBinaries();
+        var src = await _fx.GetAsync(shape);
+        var (start, end) = (await PlanAsync(Probe(), src, new[] { S(21.5), S(41.5), S(61.5) }))[part - 1];
+
+        var (check, path) = await SubsetAsync(shape, part, 21.5, 41.5, 61.5);
+
+        await AssertOwnStretchAsync(src, check, start, end, path);
+    }
+
+    // serves-spec: SPEC-001#I84 - T-376: and so does every part of a split into all of them, which shipped code refused.
+    [Trait("serves-spec", "SPEC-001")]
+    [SkippableTheory]
+    [InlineData("burst600ts")]
+    [InlineData("burst600bf0ts")]
+    public async Task FullSplit_OnATsWithStillStretchesOver10s_EveryPartHoldsItsOwnStretch(string shape)
+    {
+        RequireBinaries();
+        var src = await _fx.GetAsync(shape);
+        var cuts = new[] { S(21.5), S(41.5), S(61.5) };
+        var plan = await PlanAsync(Probe(), src, cuts);
+        var sourceFrames = await LosslessBoundary.FramesAsync(src, _dir);
+
+        var result = await Engine(Probe()).SplitAsync(new SplitRequest(src, cuts, Path.Combine(_dir, "full-" + shape)));
+
+        result.Segments.Should().HaveCount(plan.Count);
+        var checks = await CheckPartsAsync(
+            src, sourceFrames, result.Segments.Select((s, i) => (i + 1, plan[i].Start, plan[i].End, s.Path)).ToList());
+        for (var i = 0; i < plan.Count; i++)
+        {
+            await AssertOwnStretchAsync(src, checks[i], plan[i].Start, plan[i].End, result.Segments[i].Path);
+        }
+    }
+
+    // serves-spec: SPEC-001#I16 - T-376: only the part planned from 0 is read from the file's start. A part that starts on a keyframe
+    // before the clock wraps has a negative time, and was read from the file's start too: 92 pictures for 30.
+    [Trait("serves-spec", "SPEC-001")]
+    [SkippableFact]
+    public async Task PerSegment_APartFromAKeyframeBeforeTheClockWraps_StartsOnIt()
+    {
+        RequireBinaries();
+        var src = await _fx.GetAsync("tswrapearly");
+        var keyframes = await Probe().GetKeyframesAsync(src);
+        keyframes[2].Should().BeLessThan(TimeSpan.Zero, "precondition: three keyframes come before the wrap");
+        var formatStart = S(await LosslessBoundary.FormatStartTimeAsync(src));
+        var sourceFrames = await LosslessBoundary.FramesAsync(src, _dir);
+        var part = Path.Combine(_dir, "prewrap.ts");
+
+        var run = await new FfmpegRunner(Locator()).RunAsync(
+            SplitArgsBuilder.PerSegment(src, keyframes[2], keyframes[3], formatStart, part));
+
+        run.ExitCode.Should().Be(0, run.StdErrText);
+        var check = (await CheckPartsAsync(src, sourceFrames, new[] { (2, keyframes[2], (TimeSpan?)keyframes[3], part) }))[0];
+        check.StartsRight.Should().BeTrue(check.Describe());
+        check.Frames.Should().BeInRange(check.PlannedFrames, check.PlannedFrames + 3, check.Describe());
+    }
+
+    // serves-spec: SPEC-001#I7 - T-376: the plan makes no cut on a keyframe before the wrap, and says so.
+    [Trait("serves-spec", "SPEC-001")]
+    [SkippableFact]
+    public async Task ACutWhoseKeyframeIsBeforeTheClockWraps_IsNotMade_AndTheResultSaysSo()
+    {
+        RequireBinaries();
+        var src = await RemuxForWrapAsync();
+        var keyframes = await Probe().GetKeyframesAsync(src);
+        keyframes[0].Should().BeGreaterThan(S(-0.5)).And.BeLessThan(TimeSpan.Zero, "precondition: the first keyframe is just before the wrap");
+
+        var result = await Engine(Probe()).SplitAsync(new SplitRequest(
+            src, new[] { S(0.001), S(1.7) }, Path.Combine(_dir, "wrapcut"), SelectedSegmentIndices: new[] { 1 }));
+
+        result.Warnings.Should().Contain(w => w.Contains("outside the file bounds", StringComparison.Ordinal));
+    }
+
+    // serves-spec: SPEC-001#I84 - T-376: the still measured is the fixture's own. A clock that goes back (read as the 33-bit clock
+    // wrapping, a step of about 26 hours) is no still, and nor is one that jumps forward, the sound with it, so ffmpeg keeps its own limit
+    // there and corrects it as before.
+    [Trait("serves-spec", "SPEC-001")]
+    [SkippableTheory]
+    [InlineData("burst600ts", true, 19.0, 20.0)]
+    [InlineData("burst600bf0ts", true, 19.0, 20.0)]
+    [InlineData("burst600ts", false, 19.0, 20.0)]
+    [InlineData("ts", true, -1.0, 0.0)]
+    [InlineData("tsjumpback", true, -1.0, 0.0)]
+    [InlineData("tsjumpfwd", true, -1.0, 0.0)]
+    public async Task TheLongestStillOfATs_IsMeasured_AndAClockJumpIsNotOne(string shape, bool withSound, double over, double upTo)
+    {
+        RequireBinaries();
+
+        var still = await ((IHeadKeyframeProbe)Probe()).GetLongestStillAsync(await _fx.GetAsync(shape), withSound);
+
+        still.Should().NotBeNull();
+        still!.Value.Should().BeGreaterThan(S(over)).And.BeLessThanOrEqualTo(S(upTo));
+    }
+
+    private async Task<string> RemuxForWrapAsync()
+    {
+        var path = Path.Combine(_dir, "wrapjust.ts");
+        var run = await new FfmpegRunner(Locator()).RunAsync(FfmpegArgs.ForFfmpeg()
+            .Raw("-y", "-loglevel", "error").Input(await _fx.GetAsync("bframes"))
+            .Raw("-map", "0", "-c", "copy", "-output_ts_offset", "95442").Output(path));
+        run.ExitCode.Should().Be(0, run.StdErrText);
+        return path;
     }
 
     // ---- Bulk Cut: a lossless row on a TS ----------------------------------------------------------------------

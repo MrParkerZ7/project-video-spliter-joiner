@@ -55,6 +55,10 @@ public static class SplitArgsBuilder
     /// T-348: where the PICTURE stops, counted from the format start, for a source that hides its end (<see cref="DropFrom"/>). Null: the
     /// whole file. The sound is not touched: the demuxer itself ends it where the edit does.
     /// </param>
+    /// <param name="clockStep">
+    /// <see cref="ClockStepToAllow"/>: how far the source's decoding time may step before ffmpeg takes its clock for broken, or null for
+    /// ffmpeg's own limit (T-376).
+    /// </param>
     public static FfmpegArgs SegmentMuxer(
         string inputPath,
         IReadOnlyList<TimeSpan> interiorSnappedCuts,
@@ -63,7 +67,8 @@ public static class SplitArgsBuilder
         bool keepHiddenStart = false,
         IReadOnlyList<int>? segmentFrames = null,
         TimeSpan? until = null,
-        int pictureOrdinal = 0)
+        int pictureOrdinal = 0,
+        TimeSpan? clockStep = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(inputPath);
         ArgumentNullException.ThrowIfNull(interiorSnappedCuts);
@@ -76,9 +81,11 @@ public static class SplitArgsBuilder
         }
 
         var args = FfmpegArgs.ForFfmpeg()
-            .Raw("-y")
-            // T-321: the muxer cuts on no packet without a presentation time, which a program stream leaves off most of them.
-            .WithPresentationTimes(inputPath)
+            .Raw("-y");
+        AllowClockStep(args, clockStep);
+
+        // T-321: the muxer cuts on no packet without a presentation time, which a program stream leaves off most of them.
+        args.WithPresentationTimes(inputPath)
             .Input(inputPath)
             .Raw("-map", "0")
             .Raw("-c", "copy")
@@ -150,8 +157,9 @@ public static class SplitArgsBuilder
     /// <paramref name="sourceStartTime"/> (<see cref="Media.MediaInfo.StartTime"/>, about 1.4 s on an MPEG-TS). The
     /// builder emits <c>-ss (start − sourceStartTime)</c>; passing the raw keyframe time on such a source seeked
     /// one GOP late. A start at or before the file's own start emits no <c>-ss</c>: the file is read from its start (T-245).
-    /// So does a start of zero or less, which is the plan's first part (T-339): when the format starts before 0 (sound that begins
-    /// ahead of the picture, a transport stream whose clock wraps round) a seek would skip everything before 0.</para>
+    /// So does a start of exactly zero, which is the plan's first part (T-339): when the format starts before 0 (sound that begins
+    /// ahead of the picture, a transport stream whose clock wraps round) a seek would skip everything before 0. A later part on a
+    /// keyframe before such a wrap has a negative time and is sought like any other (T-376).</para>
     ///
     /// <para>IMPORTANT ffmpeg semantics: because <c>-ss</c> is placed BEFORE <c>-i</c> (an INPUT
     /// seek), the input timeline is reset to zero at the seek point, so <c>-to</c> is measured from
@@ -180,6 +188,13 @@ public static class SplitArgsBuilder
     /// keeps its timestamps (<c>-avoid_negative_ts disabled</c>), so the output hides them as the source does; <c>make_zero</c> would move
     /// them, and their sound, into view. A part that starts later has none of them, and is written as ever.
     /// </param>
+    /// <param name="clockStep">As <see cref="SegmentMuxer"/>'s (T-376).</param>
+    /// <param name="dropBeforeStart">
+    /// <b>MPEG-TS, after a still stretch longer than <see cref="LongStillLag"/> (T-376).</b> The keyframe is stored that long before it
+    /// is shown, with the sound of the stretch behind it: <c>-copypriorss 0</c> leaves out what is shown before the part starts. A
+    /// <paramref name="seekLead"/> that brings the seek to the file's start or before it emits no <c>-ss</c>: the file is read from
+    /// its start, everything before the keyframe dropped the same way.
+    /// </param>
     public static FfmpegArgs PerSegment(
         string inputPath,
         TimeSpan start,
@@ -190,7 +205,9 @@ public static class SplitArgsBuilder
         TimeSpan seekLead = default,
         bool keepHiddenStart = false,
         TimeSpan? until = null,
-        int pictureOrdinal = 0)
+        int pictureOrdinal = 0,
+        TimeSpan? clockStep = null,
+        bool dropBeforeStart = false)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(inputPath);
         ArgumentException.ThrowIfNullOrWhiteSpace(outputPath);
@@ -198,7 +215,7 @@ public static class SplitArgsBuilder
         // The seek offset from the format's start; none at (or before) the file's start, and none for the part planned from 0.
         var seekTarget = seekAnchor is { } anchor && anchor > start ? anchor : start;
         var seekOffset = seekTarget - sourceStartTime;
-        if (start <= TimeSpan.Zero || seekOffset <= TimeSpan.Zero)
+        if (start == TimeSpan.Zero || seekOffset <= TimeSpan.Zero)
         {
             seekOffset = TimeSpan.Zero;
             seekLead = TimeSpan.Zero;
@@ -206,12 +223,13 @@ public static class SplitArgsBuilder
 
         var args = FfmpegArgs.ForFfmpeg()
             .Raw("-y");
+        AllowClockStep(args, clockStep);
         if (seekLead != TimeSpan.Zero)
         {
             args.Raw("-itsoffset", SplitPlanner.ToFfmpegSeconds(seekLead));
         }
 
-        if (seekOffset > TimeSpan.Zero)
+        if (seekOffset > TimeSpan.Zero && seekOffset + seekLead > TimeSpan.Zero)
         {
             // Never "-ss 0" (T-245): on an FLV or AVI with a video delay ffmpeg turns it into a time before the file, cannot seek
             // there, and goes on from where its stream probe stopped, one or two seconds in. Without it the file is read from its start.
@@ -238,9 +256,14 @@ public static class SplitArgsBuilder
             args.Raw("-bsf:" + Picture(pictureOrdinal), "noise=drop=" + DropFrom(stop - sourceStartTime - seekOffset));
         }
 
+        args.Raw("-map", "0")
+            .Raw("-c", "copy");
+        if (dropBeforeStart)
+        {
+            args.Raw("-copypriorss", "0");
+        }
+
         return args
-            .Raw("-map", "0")
-            .Raw("-c", "copy")
             .Raw("-avoid_negative_ts", keepHiddenStart && seekOffset == TimeSpan.Zero ? "disabled" : "make_zero")
             .Output(outputPath);
     }
@@ -569,11 +592,32 @@ public static class SplitArgsBuilder
         return matroska ? SeekRounding : TimeSpan.Zero;
     }
 
+    /// <summary>How far a transport stream's decoding time may step before ffmpeg takes its clock for broken, by its own default.</summary>
+    internal static readonly TimeSpan FfmpegClockStep = TimeSpan.FromSeconds(10);
+
     /// <summary>
-    /// The longest decoding lag an MPEG-TS seek is corrected for. Past it ffmpeg takes the step between a keyframe's two times for a broken
-    /// clock and moves the packets apart: on a burst-style file with gaps of 19 s the corrected part came out damaged and was reported done.
+    /// The step ffmpeg is to allow (<c>-dts_delta_threshold</c>) on a transport stream whose picture stands still for
+    /// <paramref name="longestStep"/> at most, or null where its own limit does (T-376). Past that limit ffmpeg takes the still for a
+    /// broken clock and moves the packets, and the cuts are planned on the file's own times, so a moved packet is a packet in the wrong
+    /// part. No more than the still and a second: ffmpeg needs the same limit to undo the 33-bit clock's 95,444 s, which its reading of
+    /// a wrapped clock puts in, after a seek far into a long file and where a clock goes back.
     /// </summary>
-    internal static readonly TimeSpan MaxTransportStreamLag = TimeSpan.FromSeconds(10);
+    internal static TimeSpan? ClockStepToAllow(TimeSpan? longestStep) =>
+        longestStep > FfmpegClockStep ? longestStep + TimeSpan.FromSeconds(1) : null;
+
+    private static void AllowClockStep(FfmpegArgs args, TimeSpan? clockStep)
+    {
+        if (clockStep is { } step)
+        {
+            args.Raw("-dts_delta_threshold", SplitPlanner.ToFfmpegSeconds(step));
+        }
+    }
+
+    /// <summary>
+    /// A keyframe decoded longer than this before it is shown ends a long still stretch: the sound of the stretch is stored after it, so
+    /// its part leaves out what is shown before it and a split into all parts writes one run a part (T-376).
+    /// </summary>
+    internal static readonly TimeSpan LongStillLag = TimeSpan.FromSeconds(10);
 
     /// <summary>
     /// The <c>seekLead</c> of <see cref="PerSegment"/> for the MPEG-TS part that starts at <paramref name="keyframe"/> (T-336). A transport
@@ -588,11 +632,6 @@ public static class SplitArgsBuilder
     internal static TimeSpan TransportStreamLead(KeyframeSeekPoint keyframe, IReadOnlyList<KeyframeSeekPoint> keyframes, bool videoDelay)
     {
         var lag = keyframe.Presentation - keyframe.Decoding;
-        if (lag > MaxTransportStreamLag)
-        {
-            return TimeSpan.Zero;
-        }
-
         var takenOff = videoDelay ? FfmpegSeekOffset : TimeSpan.Zero;
         bool ReadsItFirst(TimeSpan target) =>
             target <= keyframe.Decoding && !keyframes.Any(k => k.Decoding >= target && k.Decoding < keyframe.Decoding);
