@@ -36,6 +36,7 @@ namespace VideoSplitJoiner.Core.Media;
 /// True for a video stream with a transparency layer beside its picture (the Matroska tag <c>alpha_mode</c> 1, T-352).
 /// </param>
 /// <param name="Profile">The codec profile ffprobe names (<c>High</c>, <c>High 4:4:4 Predictive</c>), or null (T-352).</param>
+/// <param name="CodecTag">ffprobe <c>codec_tag_string</c>, or null (T-343: a data track tagged <c>text</c> is a chapter track).</param>
 public sealed record StreamInfo(
     int Index,
     string CodecName,
@@ -52,7 +53,8 @@ public sealed record StreamInfo(
     int? VideoDelay = null,
     bool IsCoverPicture = false,
     bool HasAlpha = false,
-    string? Profile = null)
+    string? Profile = null,
+    string? CodecTag = null)
 {
     /// <summary>
     /// The stream's frame rate in frames per second: <see cref="AvgFrameRate"/>, else <see cref="RFrameRate"/>; null

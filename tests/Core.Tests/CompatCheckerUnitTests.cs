@@ -33,7 +33,58 @@ public class CompatCheckerUnitTests
         var videos = cover is { } at
             ? new[] { video, new StreamInfo(at, "mjpeg", "video", 160, 120, "yuvj420p", null, null, "1/90000", IsCoverPicture: true) }
             : new[] { video };
-        return new MediaInfo(TimeSpan.FromSeconds(5), "mov,mp4,m4a,3gp,3g2,mj2", videos, new[] { Audio() with { Index = sound } });
+        // Every place up to the last one named holds a track: what is neither the picture nor the sound is a cover or a data track.
+        var others = Math.Max(Math.Max(picture, sound), cover ?? 0) + 1 - 2;
+        return new MediaInfo(
+            TimeSpan.FromSeconds(5), "mov,mp4,m4a,3gp,3g2,mj2", videos, new[] { Audio() with { Index = sound } }, default, others);
+    }
+
+    /// <summary>
+    /// A clip as the probe lists it, from its tracks in the order it stores them: <c>v</c> the video, <c>a</c> a sound, <c>c</c> a JPEG
+    /// cover, <c>p</c> a PNG cover, <c>m</c> a second video in MJPEG (a cover an earlier join wrote as video), <c>s</c> a subtitle,
+    /// <c>f</c> an attached font, <c>h</c> a chapter track, <c>d</c> another data track (a timecode, a split part's chapter text).
+    /// </summary>
+    private static MediaInfo Laid(string tracks)
+    {
+        var videos = new List<StreamInfo>();
+        var sounds = new List<StreamInfo>();
+        var others = new List<StreamInfo>();
+        var extra = 0;
+        for (var i = 0; i < tracks.Length; i++)
+        {
+            switch (tracks[i])
+            {
+                case 'v':
+                    videos.Add(Video() with { Index = i });
+                    break;
+                case 'a':
+                    sounds.Add(Audio() with { Index = i });
+                    break;
+                case 'c' or 'p':
+                    videos.Add(new StreamInfo(
+                        i, tracks[i] == 'c' ? "mjpeg" : "png", "video", 160, 120, "yuvj420p", null, null, "1/90000", IsCoverPicture: true));
+                    extra++; // the probe counts a cover among the tracks that are neither the picture nor a sound
+                    break;
+                case 'm':
+                    videos.Add(Video(codec: "mjpeg") with { Index = i });
+                    break;
+                default:
+                    var (codec, type, tag) = tracks[i] switch
+                    {
+                        's' => ("mov_text", "subtitle", "tx3g"),
+                        'f' => ("ttf", "attachment", null),
+                        'h' => ("bin_data", "data", "text"),
+                        _ => ("bin_data", "data", "gpmd"),
+                    };
+                    others.Add(new StreamInfo(i, codec, type, null, null, null, null, null, "1/1000", CodecTag: tag));
+                    extra++;
+                    break;
+            }
+        }
+
+        return new MediaInfo(
+            TimeSpan.FromSeconds(5), "mov,mp4,m4a,3gp,3g2,mj2", videos.OrderBy(v => v.IsCoverPicture).ToList(), sounds, default, extra,
+            OtherTracks: others);
     }
 
     // serves-spec: SPEC-003 - T-343: the concat demuxer matches streams by their place, so where a clip holds a cover, a picture or a
@@ -47,6 +98,8 @@ public class CompatCheckerUnitTests
     [InlineData(0, 1, null, 0, 1, 2, true)] // plain, then cover last
     [InlineData(0, 1, 2, 0, 1, null, true)] // cover last, then plain
     [InlineData(1, 2, 0, 1, 2, 0, true)] // cover first, twice
+    [InlineData(1, 2, 0, 1, 2, null, false)] // cover first, then another track where that cover is
+    [InlineData(1, 2, null, 1, 2, 0, false)] // another track first, then a cover where that track is
     public void ACover_AmongTheStreams_NeedsThePictureAndTheSoundAtClipOnesPlaces(
         int picture1, int sound1, int? cover1, int picture2, int sound2, int? cover2, bool compatible)
     {
@@ -57,6 +110,57 @@ public class CompatCheckerUnitTests
         {
             report.Mismatches.Should().ContainSingle().Which.Should().Match<Mismatch>(m => m.Field == "track_positions" && m.Detail.Contains("clip 2"));
         }
+    }
+
+    // serves-spec: SPEC-003 - T-343: the concat demuxer puts a later clip's track into the track clip 1 has at that place, so where a
+    // cover is involved, a picture or a sound keeps its place, a subtitle and a cover never take each other's, and two covers at one
+    // place are of one codec. A chapter or font track sends nothing, so it spoils no track; a data track where a cover stored last is
+    // does no harm; an attached font cannot take a cover.
+    [Trait("serves-spec", "SPEC-003")]
+    [Theory]
+    [InlineData("cva", "ava", "track_positions")] // a sound into the cover's track
+    [InlineData("cva", "sva", "track_positions")] // a subtitle into the cover's track
+    [InlineData("sva", "cva", "track_positions")] // a cover into the subtitle's track
+    [InlineData("vac", "vaa", "track_positions")] // a second sound into the cover's track
+    [InlineData("vac", "vas", "track_positions")] // a subtitle into the cover's track, after the picture and the sound
+    [InlineData("vas", "vac", "track_positions")] // a cover into the subtitle's track, after the picture and the sound
+    [InlineData("vaac", "vac", "track_positions")] // a cover into the second sound's track
+    [InlineData("cva", "pva", "cover_codec")] // a PNG into a JPEG cover's track
+    [InlineData("vac", "vap", "cover_codec")]
+    [InlineData("cva", "cva", null)]
+    [InlineData("vac", "vac", null)]
+    [InlineData("vac", "va", null)] // the later clip has no track there
+    [InlineData("va", "vac", null)] // clip 1 has no track there, so the cover is not copied
+    [InlineData("vaac", "va", null)] // the second sound only ends early, as it does with no cover
+    [InlineData("va", "vaac", null)]
+    [InlineData("vac", "vad", null)] // a data track where clip 1 has its cover, stored last
+    [InlineData("vad", "vac", null)]
+    [InlineData("vac", "vadc", null)]
+    [InlineData("vadc", "vaddc", null)]
+    [InlineData("vadc", "vas", null)] // a data track and a subtitle: not this check's business
+    [InlineData("cva", "dva", "track_positions")] // a data track where a cover is stored first
+    [InlineData("dva", "cva", "track_positions")]
+    [InlineData("vac", "vaf", null)] // a font, or a chapter track, sends nothing
+    [InlineData("vac", "vah", null)]
+    [InlineData("vah", "vac", null)]
+    [InlineData("vafc", "vaffc", null)]
+    [InlineData("vaac", "vah", null)] // the second sound only ends early
+    [InlineData("vaac", "vaf", null)]
+    [InlineData("vac", "vfa", "track_positions")] // the sound moved past the font, into no track
+    [InlineData("vaac", "vad", "track_positions")] // a data track's packets into the second sound
+    [InlineData("vaf", "vac", "track_positions")] // ffmpeg cannot write a cover into a font's track
+    [InlineData("vam", "vac", null)] // an earlier join or split wrote its cover as a video
+    [InlineData("vac", "vam", null)]
+    [InlineData("vam", "vap", "cover_codec")]
+    [InlineData("mva", "cva", null)] // an earlier join wrote a cover stored first as a video, still first
+    [InlineData("cva", "mva", null)]
+    [InlineData("cvas", "cvahs", "track_positions")] // the subtitle moved past a chapter track
+    public void ACover_AmongTheTracks_NeverTakesOrGivesTheTrackOfAnotherThatItWouldSpoil(string first, string second, string? refusal)
+    {
+        var report = CompatChecker.Compare(new[] { Laid(first), Laid(second) });
+
+        report.Mismatches.Select(m => m.Field).Should().Equal(refusal is null ? Array.Empty<string>() : new[] { refusal });
+        report.Mismatches.Where(m => !m.Detail.Contains("clip 2")).Should().BeEmpty();
     }
 
     [Fact]

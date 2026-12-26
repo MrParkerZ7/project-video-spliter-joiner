@@ -36,6 +36,10 @@ internal sealed class FfprobeStream
     [JsonPropertyName("codec_name")]
     public string? CodecName { get; set; }
 
+    // T-343: a data track tagged "text" is a chapter track.
+    [JsonPropertyName("codec_tag_string")]
+    public string? CodecTagString { get; set; }
+
     // T-352: an H.264 lossless stream reports the High 4:4:4 Predictive profile.
     [JsonPropertyName("profile")]
     public string? Profile { get; set; }

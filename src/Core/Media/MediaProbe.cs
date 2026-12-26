@@ -267,6 +267,7 @@ public sealed class MediaProbe : IMediaProbe, IVideoFrameProbe, ISeekLandingProb
         var streamDurations = new List<TimeSpan>();
         var extraStreams = 0;
         var unreadable = new List<StreamInfo>();
+        var others = new List<StreamInfo>();
 
         foreach (var s in root.Streams)
         {
@@ -290,6 +291,8 @@ public sealed class MediaProbe : IMediaProbe, IVideoFrameProbe, ISeekLandingProb
                 {
                     unreadable.Add(info); // T-353
                 }
+
+                others.Add(info); // T-343
             }
 
             if (TryParseSeconds(s.Duration, out var sd))
@@ -308,7 +311,8 @@ public sealed class MediaProbe : IMediaProbe, IVideoFrameProbe, ISeekLandingProb
         // T-219: the time base of ffmpeg's input -ss (an offset from format.start_time); zero when absent or unparsable.
         var startTime = TryParseSeconds(root.Format?.StartTime, out var st) ? st : TimeSpan.Zero;
 
-        var info2 = new MediaInfo(duration, container, video.AsReadOnly(), audio.AsReadOnly(), startTime, extraStreams, unreadable.AsReadOnly());
+        var info2 = new MediaInfo(
+            duration, container, video.AsReadOnly(), audio.AsReadOnly(), startTime, extraStreams, unreadable.AsReadOnly(), others.AsReadOnly());
         var success = new ProbeResult.ProbeSucceeded(info2);
         if (hasKey)
         {
@@ -2017,7 +2021,8 @@ public sealed class MediaProbe : IMediaProbe, IVideoFrameProbe, ISeekLandingProb
             VideoDelay: s.HasBFrames,
             IsCoverPicture: s.Disposition is { AttachedPic: 1 },
             HasAlpha: s.Tags?.Any(t => string.Equals(t.Key, "alpha_mode", StringComparison.OrdinalIgnoreCase) && t.Value == "1") == true,
-            Profile: s.Profile);
+            Profile: s.Profile,
+            CodecTag: s.CodecTagString);
     }
 
     /// <summary>

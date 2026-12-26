@@ -93,22 +93,22 @@ public class JoinEngineIntegrationTests
         }
     }
 
-    /// <summary>Clip A with sound, with a cover of <paramref name="size"/> stored ahead of its video.</summary>
-    private async Task<string> CoverFirstAsync(string dir, string name, string size)
+    private static async Task FfmpegAsync(FfmpegArgs args)
     {
-        var runner = new FfmpegRunner(new FfmpegBinaryLocator(ffmpegOverride: FfmpegTestBinaries.Ffmpeg));
-        var jpeg = Path.Combine(dir, name + ".jpg");
+        var run = await new FfmpegRunner(new FfmpegBinaryLocator(ffmpegOverride: FfmpegTestBinaries.Ffmpeg)).RunAsync(args);
+        run.ExitCode.Should().Be(0, run.StdErrText);
+    }
+
+    /// <summary>Clip A with sound, with a cover of <paramref name="size"/> stored ahead of its video.</summary>
+    private async Task<string> CoverFirstAsync(string dir, string name, string size, string picture = "jpg")
+    {
+        var cover = Path.Combine(dir, name + "." + picture);
         var covered = Path.Combine(dir, name + "-after.mp4");
-        foreach (var args in new[]
-        {
-            FfmpegArgs.ForFfmpeg().Raw("-y", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc=size=" + size, "-frames:v", "1").Output(jpeg),
-            FfmpegArgs.ForFfmpeg().Raw("-y", "-loglevel", "error").Input(_fixtures.ClipAWithAudioPath).Input(jpeg)
-                .Raw("-map", "0", "-map", "1", "-c", "copy", "-disposition:v:1", "attached_pic").Output(covered),
-        })
-        {
-            var run = await runner.RunAsync(args);
-            run.ExitCode.Should().Be(0, run.StdErrText);
-        }
+        await FfmpegAsync(
+            FfmpegArgs.ForFfmpeg().Raw("-y", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc=size=" + size, "-frames:v", "1").Output(cover));
+        await FfmpegAsync(
+            FfmpegArgs.ForFfmpeg().Raw("-y", "-loglevel", "error").Input(_fixtures.ClipAWithAudioPath).Input(cover)
+                .Raw("-map", "0", "-map", "1", "-c", "copy", "-disposition:v:1", "attached_pic").Output(covered));
 
         var path = Path.Combine(dir, name + ".mp4");
         await File.WriteAllBytesAsync(path, Mp4Boxes.UdtaBeforeTheTracks(await File.ReadAllBytesAsync(covered)));
@@ -183,6 +183,271 @@ public class JoinEngineIntegrationTests
         {
             TryDeleteParent(outPath);
         }
+    }
+
+    // serves-spec: SPEC-003 - T-343: a subtitle stored where the other clip stores its cover would be written into the cover's track,
+    // and the cover into the subtitle's.
+    [Trait("serves-spec", "SPEC-003")]
+    [SkippableTheory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Join_ASubtitleWhereTheOtherClipHasItsCover_Refuses_NoFileWritten(bool coverLeads)
+    {
+        if (ShouldSkip())
+        {
+            return;
+        }
+
+        var outPath = NewOutPath();
+        try
+        {
+            var dir = Path.GetDirectoryName(outPath)!;
+            var covered = await CoverFirstAsync(dir, "covered", "160x120");
+            var cues = Path.Combine(dir, "cues.srt");
+            await File.WriteAllTextAsync(cues, "1\n00:00:00,200 --> 00:00:01,500\nwords\n\n");
+            var subtitled = Path.Combine(dir, "subtitle-first.mp4");
+            await FfmpegAsync(FfmpegArgs.ForFfmpeg().Raw("-y", "-loglevel", "error").Input(_fixtures.ClipAWithAudioPath).Input(cues)
+                .Raw("-map", "1", "-map", "0", "-c", "copy", "-c:s", "mov_text").Output(subtitled));
+            var clips = coverLeads ? new[] { covered, subtitled } : new[] { subtitled, covered };
+
+            var result = await MakeEngine().JoinAsync(new JoinRequest(clips, outPath));
+
+            result.Success.Should().BeFalse();
+            result.Refusal!.Mismatches.Should().ContainSingle().Which.Field.Should().Be("track_positions");
+            File.Exists(outPath).Should().BeFalse();
+        }
+        finally
+        {
+            TryDeleteParent(outPath);
+        }
+    }
+
+    // serves-spec: SPEC-003 - T-343: the cover's track takes the first clip's codec, so a PNG written into a JPEG track is a broken one.
+    [Trait("serves-spec", "SPEC-003")]
+    [SkippableFact]
+    public async Task Join_CoversOfTwoCodecsAtOnePlace_Refuses_NoFileWritten()
+    {
+        if (ShouldSkip())
+        {
+            return;
+        }
+
+        var outPath = NewOutPath();
+        try
+        {
+            var dir = Path.GetDirectoryName(outPath)!;
+            var jpeg = await CoverFirstAsync(dir, "one", "160x120");
+            var png = await CoverFirstAsync(dir, "two", "160x120", "png");
+
+            var result = await MakeEngine().JoinAsync(new JoinRequest(new[] { jpeg, png }, outPath));
+
+            result.Success.Should().BeFalse();
+            result.Refusal!.Mismatches.Should().ContainSingle().Which.Field.Should().Be("cover_codec");
+            File.Exists(outPath).Should().BeFalse();
+        }
+        finally
+        {
+            TryDeleteParent(outPath);
+        }
+    }
+
+    // serves-spec: SPEC-003 - T-343: a later clip with fewer tracks than the first, whose cover is last, still joins.
+    [Trait("serves-spec", "SPEC-003")]
+    [SkippableFact]
+    public async Task Join_TwoSoundsAndACover_WithAPlainClip_KeepsEveryPictureAndSoundPacket()
+    {
+        if (ShouldSkip())
+        {
+            return;
+        }
+
+        var outPath = NewOutPath();
+        try
+        {
+            var dir = Path.GetDirectoryName(outPath)!;
+            var cover = Path.Combine(dir, "cover.jpg");
+            await FfmpegAsync(FfmpegArgs.ForFfmpeg().Raw("-y", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc=size=160x120", "-frames:v", "1").Output(cover));
+            var covered = Path.Combine(dir, "two-sounds.mp4");
+            await FfmpegAsync(FfmpegArgs.ForFfmpeg().Raw("-y", "-loglevel", "error").Input(_fixtures.ClipAWithAudioPath).Input(cover)
+                .Raw("-map", "0:v", "-map", "0:a", "-map", "0:a", "-map", "1", "-c", "copy", "-disposition:v:1", "attached_pic").Output(covered));
+
+            var result = await MakeEngine().JoinAsync(new JoinRequest(new[] { covered, _fixtures.ClipAWithAudioPath }, outPath));
+
+            result.Success.Should().BeTrue($"refusal={Describe(result.Refusal)}");
+            var pictures = await PacketCountAsync(_fixtures.ClipAWithAudioPath, "V:0");
+            var sounds = await PacketCountAsync(_fixtures.ClipAWithAudioPath, "a:0");
+            (await PacketCountAsync(result.OutputPath!, "V:0")).Should().Be(2 * pictures);
+            (await PacketCountAsync(result.OutputPath!, "a:0")).Should().Be(2 * sounds);
+            (await PacketCountAsync(result.OutputPath!, "a:1")).Should().Be(sounds, "the second clip has one sound");
+        }
+        finally
+        {
+            TryDeleteParent(outPath);
+        }
+    }
+
+    // serves-spec: SPEC-003 - T-343 review: chapters on one of two covered clips put a data track where the other has its cover. Such a
+    // pair joins cleanly, so it is not refused.
+    [Trait("serves-spec", "SPEC-003")]
+    [SkippableFact]
+    public async Task Join_ACoveredClip_WithACoveredOneThatHasChapters_KeepsEveryPictureAndSoundPacket()
+    {
+        if (ShouldSkip())
+        {
+            return;
+        }
+
+        var outPath = NewOutPath();
+        try
+        {
+            var dir = Path.GetDirectoryName(outPath)!;
+            var cover = Path.Combine(dir, "cover.jpg");
+            await FfmpegAsync(FfmpegArgs.ForFfmpeg().Raw("-y", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc=size=160x120", "-frames:v", "1").Output(cover));
+            var chapters = Path.Combine(dir, "chapters.txt");
+            await File.WriteAllTextAsync(chapters, ";FFMETADATA1\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=1000\ntitle=one\n");
+            var covered = Path.Combine(dir, "covered.mp4");
+            await FfmpegAsync(FfmpegArgs.ForFfmpeg().Raw("-y", "-loglevel", "error").Input(_fixtures.ClipAWithAudioPath).Input(cover)
+                .Raw("-map", "0", "-map", "1", "-c", "copy", "-disposition:v:1", "attached_pic").Output(covered));
+            var chaptered = Path.Combine(dir, "chaptered.mp4");
+            await FfmpegAsync(FfmpegArgs.ForFfmpeg().Raw("-y", "-loglevel", "error").Input(_fixtures.ClipAWithAudioPath).Input(cover)
+                .Input(chapters).Raw("-map", "0", "-map", "1", "-map_chapters", "2", "-c", "copy", "-disposition:v:1", "attached_pic")
+                .Output(chaptered));
+            var listed = ((ProbeResult.ProbeSucceeded)await MakeProbe().ProbeAsync(chaptered)).Info;
+            listed.ExtraStreams.Should().Be(2, "precondition: a chapter track besides the cover");
+
+            var result = await MakeEngine().JoinAsync(new JoinRequest(new[] { covered, chaptered }, outPath));
+
+            result.Success.Should().BeTrue($"refusal={Describe(result.Refusal)}");
+            (await PacketCountAsync(result.OutputPath!, "V:0")).Should().Be(2 * await PacketCountAsync(_fixtures.ClipAWithAudioPath, "V:0"));
+            (await PacketCountAsync(result.OutputPath!, "a:0")).Should().Be(2 * await PacketCountAsync(_fixtures.ClipAWithAudioPath, "a:0"));
+        }
+        finally
+        {
+            TryDeleteParent(outPath);
+        }
+    }
+
+    // serves-spec: SPEC-003 - T-343 review: a join writes a cover as an ordinary video (T-389), and its output still joins with a
+    // covered clip; chapters on the other clip do not stop a clip with a second sound.
+    [Trait("serves-spec", "SPEC-003")]
+    [SkippableFact]
+    public async Task Join_AnEarlierJoinsOutput_AndAChapteredClip_AreNotRefused()
+    {
+        if (ShouldSkip())
+        {
+            return;
+        }
+
+        var outPath = NewOutPath();
+        try
+        {
+            var dir = Path.GetDirectoryName(outPath)!;
+            var covered = await CoverAsync(dir, "covered");
+            var joined = Path.Combine(dir, "joined-before.mp4");
+            (await MakeEngine().JoinAsync(new JoinRequest(new[] { covered, covered }, joined))).Success.Should().BeTrue();
+            var chapters = Path.Combine(dir, "chapters.txt");
+            await File.WriteAllTextAsync(chapters, ";FFMETADATA1\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=1000\ntitle=one\n");
+            var chaptered = Path.Combine(dir, "chaptered.mp4");
+            await FfmpegAsync(FfmpegArgs.ForFfmpeg().Raw("-y", "-loglevel", "error").Input(_fixtures.ClipAWithAudioPath).Input(chapters)
+                .Raw("-map", "0", "-map_chapters", "1", "-c", "copy").Output(chaptered));
+            var twoSounds = Path.Combine(dir, "two-sounds.mp4");
+            await FfmpegAsync(FfmpegArgs.ForFfmpeg().Raw("-y", "-loglevel", "error").Input(covered)
+                .Raw("-map", "0:v:0", "-map", "0:a", "-map", "0:a", "-map", "0:v:1", "-c", "copy", "-disposition:v:1", "attached_pic")
+                .Output(twoSounds));
+
+            var again = await MakeEngine().JoinAsync(new JoinRequest(new[] { joined, covered }, outPath));
+            var chapteredResult = await MakeEngine().JoinAsync(new JoinRequest(new[] { twoSounds, chaptered }, outPath, Overwrite: true));
+
+            again.Success.Should().BeTrue($"refusal={Describe(again.Refusal)}");
+            chapteredResult.Success.Should().BeTrue($"refusal={Describe(chapteredResult.Refusal)}");
+        }
+        finally
+        {
+            TryDeleteParent(outPath);
+        }
+    }
+
+    // serves-spec: SPEC-003 - T-343 review: a join writes a cover stored first as an ordinary video, still first (T-389). That video is
+    // not taken for the picture beside a real cover.
+    [Trait("serves-spec", "SPEC-003")]
+    [SkippableTheory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Join_AnEarlierJoinOfCoverFirstClips_WithACoverFirstClip_Joins(bool earlierLeads)
+    {
+        if (ShouldSkip())
+        {
+            return;
+        }
+
+        var outPath = NewOutPath();
+        try
+        {
+            var dir = Path.GetDirectoryName(outPath)!;
+            var covered = await CoverFirstAsync(dir, "covered", "160x120");
+            var joined = Path.Combine(dir, "joined-before.mp4");
+            (await MakeEngine().JoinAsync(new JoinRequest(new[] { covered, covered }, joined))).Success.Should().BeTrue();
+            var clips = earlierLeads ? new[] { joined, covered } : new[] { covered, joined };
+
+            var result = await MakeEngine().JoinAsync(new JoinRequest(clips, outPath));
+
+            result.Success.Should().BeTrue($"refusal={Describe(result.Refusal)}");
+        }
+        finally
+        {
+            TryDeleteParent(outPath);
+        }
+    }
+
+    // serves-spec: SPEC-003 - T-343 review: ffmpeg cannot write a cover into the track of an attached font, so it is refused by name.
+    [Trait("serves-spec", "SPEC-003")]
+    [SkippableFact]
+    public async Task Join_ACoverWhereTheFirstClipHasAFont_Refuses_NoFileWritten()
+    {
+        if (ShouldSkip())
+        {
+            return;
+        }
+
+        var outPath = NewOutPath(".mkv");
+        try
+        {
+            var dir = Path.GetDirectoryName(outPath)!;
+            var font = Path.Combine(dir, "font.ttf");
+            await File.WriteAllBytesAsync(font, new byte[2000]);
+            var fonted = Path.Combine(dir, "fonted.mkv");
+            await FfmpegAsync(FfmpegArgs.ForFfmpeg().Raw("-y", "-loglevel", "error").Input(_fixtures.ClipAWithAudioPath)
+                .Raw("-c", "copy", "-attach", font, "-metadata:s:t:0", "mimetype=application/x-truetype-font").Output(fonted));
+            var cover = Path.Combine(dir, "cover.jpg");
+            await FfmpegAsync(FfmpegArgs.ForFfmpeg().Raw("-y", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc=size=160x120", "-frames:v", "1").Output(cover));
+            var covered = Path.Combine(dir, "covered.mkv");
+            await FfmpegAsync(FfmpegArgs.ForFfmpeg().Raw("-y", "-loglevel", "error").Input(_fixtures.ClipAWithAudioPath)
+                .Raw("-c", "copy", "-attach", cover, "-metadata:s:t:0", "mimetype=image/jpeg").Output(covered));
+            var listed = ((ProbeResult.ProbeSucceeded)await MakeProbe().ProbeAsync(covered)).Info;
+            listed.VideoStreams.Should().Contain(v => v.IsCoverPicture, "precondition: the MKV holds a cover");
+
+            var result = await MakeEngine().JoinAsync(new JoinRequest(new[] { fonted, covered }, outPath));
+
+            result.Success.Should().BeFalse();
+            result.Refusal!.Mismatches.Should().ContainSingle().Which.Field.Should().Be("track_positions");
+            File.Exists(outPath).Should().BeFalse();
+        }
+        finally
+        {
+            TryDeleteParent(outPath);
+        }
+    }
+
+    /// <summary>Clip A with sound, with a cover stored after it.</summary>
+    private async Task<string> CoverAsync(string dir, string name)
+    {
+        var cover = Path.Combine(dir, name + ".jpg");
+        await FfmpegAsync(
+            FfmpegArgs.ForFfmpeg().Raw("-y", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc=size=160x120", "-frames:v", "1").Output(cover));
+        var covered = Path.Combine(dir, name + ".mp4");
+        await FfmpegAsync(FfmpegArgs.ForFfmpeg().Raw("-y", "-loglevel", "error").Input(_fixtures.ClipAWithAudioPath).Input(cover)
+            .Raw("-map", "0", "-map", "1", "-c", "copy", "-disposition:v:1", "attached_pic").Output(covered));
+        return covered;
     }
 
     [SkippableFact]
