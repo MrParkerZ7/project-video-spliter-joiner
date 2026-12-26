@@ -42,7 +42,9 @@ public class CompatCheckerUnitTests
     /// <summary>
     /// A clip as the probe lists it, from its tracks in the order it stores them: <c>v</c> the video, <c>a</c> a sound, <c>c</c> a JPEG
     /// cover, <c>p</c> a PNG cover, <c>m</c> a second video in MJPEG (a cover an earlier join wrote as video), <c>s</c> a subtitle,
-    /// <c>f</c> an attached font, <c>h</c> a chapter track, <c>d</c> another data track (a timecode, a split part's chapter text).
+    /// <c>f</c> an attached font, <c>h</c> a chapter track, <c>d</c> another data track (a timecode, a split part's chapter text), <c>b</c>
+    /// an AC-3 sound, <c>r</c> a sound at 22050 Hz, <c>n</c> a mono sound, <c>x</c> a 5.1 sound, <c>q</c> a 5.1 AC-3 sound, <c>k</c> a
+    /// stereo PCM sound, <c>l</c> a mono one, <c>w</c> an MPEG-4 video, <c>y</c> a smaller MPEG-4 video, <c>z</c> a smaller H.264 one.
     /// </summary>
     private static MediaInfo Laid(string tracks)
     {
@@ -67,6 +69,25 @@ public class CompatCheckerUnitTests
                     break;
                 case 'm':
                     videos.Add(Video(codec: "mjpeg") with { Index = i });
+                    break;
+                case 'w':
+                    videos.Add(Video(codec: "mpeg4") with { Index = i });
+                    break;
+                case 'y' or 'z':
+                    videos.Add(Video(640, 480, tracks[i] == 'y' ? "mpeg4" : "h264") with { Index = i });
+                    break;
+                case 'b' or 'r' or 'n' or 'x' or 'q' or 'k' or 'l':
+                    var (name, rate, channels) = tracks[i] switch
+                    {
+                        'b' => ("ac3", 48000, 2),
+                        'r' => ("aac", 22050, 2),
+                        'n' => ("aac", 48000, 1),
+                        'x' => ("aac", 48000, 6),
+                        'q' => ("ac3", 48000, 6),
+                        'k' => ("pcm_s16le", 48000, 2),
+                        _ => ("pcm_s16le", 48000, 1),
+                    };
+                    sounds.Add(Audio(name, rate, channels) with { Index = i });
                     break;
                 default:
                     var (codec, type, tag) = tracks[i] switch
@@ -161,6 +182,84 @@ public class CompatCheckerUnitTests
 
         report.Mismatches.Select(m => m.Field).Should().Equal(refusal is null ? Array.Empty<string>() : new[] { refusal });
         report.Mismatches.Where(m => !m.Detail.Contains("clip 2")).Should().BeEmpty();
+    }
+
+    // serves-spec: SPEC-003 - T-388: the concat demuxer matches tracks by place with or without a cover. A picture or a sound at
+    // another place is refused; a subtitle or a second sound beyond clip 1's tracks is not.
+    [Trait("serves-spec", "SPEC-003")]
+    [Theory]
+    [InlineData("va", "av", "track_positions")] // sound stored ahead of the video
+    [InlineData("av", "va", "track_positions")]
+    [InlineData("av", "av", null)] // both store their sound first
+    [InlineData("vsa", "va", "track_positions")] // the sound into the subtitle's track
+    [InlineData("va", "vsa", "track_positions")]
+    [InlineData("vda", "va", "track_positions")] // the sound into a data track
+    [InlineData("vas", "vaa", "track_positions")] // a second sound into the subtitle's track
+    [InlineData("vah", "vaa", "track_positions")] // a second sound into the chapter track
+    [InlineData("va", "vaa", null)] // a track to spare
+    [InlineData("va", "vas", null)]
+    [InlineData("vaa", "va", null)] // the second sound only ends early
+    [InlineData("vas", "va", null)]
+    [InlineData("vaa", "vas", "track_positions")] // a subtitle into the second sound's track
+    [InlineData("vah", "va", null)]
+    [InlineData("va", "vah", null)]
+    [InlineData("vaa", "vah", null)] // a chapter track sends nothing
+    [InlineData("vas", "vad", null)] // neither is a picture or a sound
+    [InlineData("vas", "vaf", null)] // a font sends nothing
+    [InlineData("vaf", "vas", "track_positions")] // ffmpeg cannot write a subtitle into a font's track
+    [InlineData("vaf", "vad", "track_positions")]
+    [InlineData("vaf", "vaf", null)]
+    [InlineData("vaf", "va", null)]
+    [InlineData("vaa", "vab", "audio_track")] // a second sound of another codec, written into the first clip's second track
+    [InlineData("vab", "vaa", "audio_track")]
+    [InlineData("vaa", "var", "audio_track")] // or of another sample rate
+    [InlineData("vaa", "van", null)] // AAC mono and stereo decode in one track
+    [InlineData("vaa", "vax", "audio_track")] // but not AAC 5.1 and stereo
+    [InlineData("vak", "val", "audio_track")] // nor PCM of another channel count
+    [InlineData("vab", "vaq", null)] // AC-3 decodes across channel counts
+    [InlineData("vwa", "vya", "video_track")] // a further MPEG-4 video of another size
+    [InlineData("vva", "vza", null)] // a further H.264 one of another size decodes
+    [InlineData("mva", "mwa", "codec")] // a cover an earlier join wrote as video, stored first: the picture behind it is compared
+    [InlineData("mva", "mva", null)]
+    [InlineData("vab", "vab", null)]
+    [InlineData("va", "vab", null)] // clip 1 has no track there
+    [InlineData("va", "vb", "audio_codec")] // the first sound is told once, by its own check
+    [InlineData("vva", "vwa", "video_track")] // a second video of another codec
+    [InlineData("vva", "vva", null)]
+    [InlineData("va", "wa", "codec")] // the first video is told once, by its own check
+    public void WithNoCover_APictureOrASound_KeepsClipOnesPlace(string first, string second, string? refusal)
+    {
+        var report = CompatChecker.Compare(new[] { Laid(first), Laid(second) });
+
+        report.Mismatches.Select(m => m.Field).Should().Equal(refusal is null ? Array.Empty<string>() : new[] { refusal });
+        report.Mismatches.Where(m => !m.Detail.Contains("clip 2") || m.Detail.Contains("cover")).Should().BeEmpty();
+    }
+
+    // serves-spec: SPEC-003 - T-388: a clip that lacks the picture or the sound is told once, not again for its places.
+    [Trait("serves-spec", "SPEC-003")]
+    [Theory]
+    [InlineData("va", "a", "video_presence")]
+    [InlineData("va", "v", "audio_presence")]
+    public void AClipWithoutThePictureOrTheSound_IsNotAlsoRefusedForItsPlaces(string first, string second, string refusal)
+    {
+        var report = CompatChecker.Compare(new[] { Laid(first), Laid(second) });
+
+        report.Mismatches.Select(m => m.Field).Should().Equal(refusal);
+    }
+
+    // serves-spec: SPEC-003 - T-388: the tracks of later clips beyond clip 1's are told apart, so the join can leave them out.
+    [Trait("serves-spec", "SPEC-003")]
+    [Theory]
+    [InlineData(false, "va", "vas", "vaa")] // a subtitle and a sound at one place
+    [InlineData(false, "va", "vaa", "vas")]
+    [InlineData(false, "va", "va", "vaf", "vas")] // a font and a subtitle
+    [InlineData(true, "va", "vas", "vas")] // the same track in both
+    [InlineData(true, "va", "vaa", "va")] // only one clip has a track to spare
+    [InlineData(true, "vaa", "vas", "vaa")] // the place is clip 1's own: the check above judges it
+    [InlineData(true, "va", "vas")]
+    public void SpareTracks_AgreeOnlyWhereLaterClipsHoldTheSameOne(bool agree, params string[] clips)
+    {
+        CompatChecker.SpareTracksCollide(clips.Select(Laid).ToArray()).Should().Be(!agree);
     }
 
     [Fact]

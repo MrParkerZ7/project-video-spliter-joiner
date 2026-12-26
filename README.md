@@ -72,7 +72,7 @@ never a silent window.
   large 4K sources play back smoothly, while the cut itself stays resolution-independent (`-c copy`
   is never decoded).
 - **Join** compatible clips head-to-tail. A compatibility pre-flight compares codec, resolution,
-  pixel format, time base, and audio layout; an incompatible set is **refused with a named reason**
+  pixel format, time base, audio layout, and where each file stores its tracks; an incompatible set is **refused with a named reason**
   rather than producing a broken file. v1 never re-encodes to force a fit.
 - **Bulk Cut — trim the same intro (and optional outro) off many videos in one run.** A third screen
   beside Split and Join: add or drop a batch of files, mark where the intro ends on each one (and, if
@@ -249,7 +249,7 @@ falls back to the "preview unavailable" banner.
   load and as the per-marker `±delta` so nothing is hidden. This is the price of zero re-encode and
   near-instant operation; it is not frame-exact editing.
 - **Join refuses incompatible sets.** v1 will not re-encode to reconcile mismatched clips. If the
-  clips differ in codec, resolution, pixel format, time base, or audio layout, the join is refused
+  clips differ in codec, resolution, pixel format, time base, audio layout, or track order, the join is refused
   with the exact reason so you can fix the offending clip rather than getting a silently broken file.
 
 ## Documentation

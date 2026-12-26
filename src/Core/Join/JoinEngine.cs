@@ -221,7 +221,7 @@ public sealed class JoinEngine : IJoinEngine
             var listBody = JoinArgsBuilder.RenderConcatList(req.InputPaths, inpoints);
             await File.WriteAllTextAsync(listFile, listBody, ct).ConfigureAwait(false);
 
-            var args = JoinArgsBuilder.ConcatCopy(listFile, tempOut, data.IgnoreUnknown);
+            var args = JoinArgsBuilder.ConcatCopy(listFile, tempOut, data.IgnoreUnknown, data.OwnTracks);
 
             // Enforce the copy invariant at runtime, not just in tests.
             if (!JoinArgsBuilder.SatisfiesCopyInvariant(args.ToList()))
@@ -291,7 +291,9 @@ public sealed class JoinEngine : IJoinEngine
 
             progress?.Report(1.0);
             status?.Report(new OperationStatus("Done", null, 1.0));
-            var notes = new[] { HiddenStartNote(hiding), DataTrackNote(data.Dropped), warning }.Where(n => n is not null).ToList();
+            var notes = new[] { HiddenStartNote(hiding), DataTrackNote(data.Dropped), SpareTracksNote(data.OwnTracks), warning }
+                .Where(n => n is not null)
+                .ToList();
             return JoinResult.Ok(name, notes.Count == 0 ? null : string.Join(" ", notes));
         }
         finally
@@ -312,7 +314,8 @@ public sealed class JoinEngine : IJoinEngine
     /// T-353: the tracks of no known codec in the clips of a join. The concat demuxer takes its tracks from the first clip and
     /// matches the others by their position, so where a clip has such a track, every clip must hold its pictures and sound
     /// where the first one does. <c>-ignore_unknown</c> is asked for only where the first clip has such a track and every one
-    /// of them is a data track: a picture or sound of no known codec is never left out quietly.
+    /// of them is a data track: a picture or sound of no known codec is never left out quietly. It also says which tracks to copy
+    /// where later clips disagree beyond clip 1's (T-388, <see cref="OwnTracks"/>).
     /// </summary>
     private async Task<DataTracks> DataTracksAsync(IReadOnlyList<string> inputPaths, CancellationToken ct)
     {
@@ -334,7 +337,7 @@ public sealed class JoinEngine : IJoinEngine
 
         if (dropped.Count == 0 || clips[0] is not { } first)
         {
-            return new DataTracks(false, dropped, misplaced);
+            return new DataTracks(false, dropped, misplaced, OwnTracks(clips, ignoreUnknown: false));
         }
 
         var wanted = PicturesAndSound(first).ToList();
@@ -349,8 +352,31 @@ public sealed class JoinEngine : IJoinEngine
         var ignore = first.UnreadableExtras is { Count: > 0 } extras
             && extras.All(s => string.Equals(s.Type, "data", StringComparison.OrdinalIgnoreCase))
             && first.VideoStreams.Concat(first.AudioStreams).All(s => s.CodecName != "unknown");
-        return new DataTracks(ignore, dropped, misplaced);
+        return new DataTracks(ignore, dropped, misplaced, OwnTracks(clips, ignore));
     }
+
+    /// <summary>
+    /// T-388: null to copy every track ffmpeg finds, as ever. Where a later clip's track could be written into another
+    /// (<see cref="CompatChecker.SpareTracksCollide"/>), the positions of clip 1's own tracks, so that no later clip adds one.
+    /// </summary>
+    private static IReadOnlyList<int>? OwnTracks(IReadOnlyList<MediaInfo?> clips, bool ignoreUnknown)
+    {
+        var known = clips.OfType<MediaInfo>().ToList();
+        if (known.Count != clips.Count || !CompatChecker.SpareTracksCollide(known))
+        {
+            return null;
+        }
+
+        var first = known[0];
+        return Enumerable.Range(0, CompatChecker.TrackCount(first))
+            .Where(at => !ignoreUnknown || first.UnreadableExtras?.Any(t => t.Index == at) != true)
+            .ToList();
+    }
+
+    private static string? SpareTracksNote(IReadOnlyList<int>? ownTracks) =>
+        ownTracks is null
+            ? null
+            : "Only clip 1's tracks were kept: the extra tracks of later clips could not be joined.";
 
     private static IEnumerable<(int Index, bool Picture)> PicturesAndSound(MediaInfo info) =>
         info.VideoStreams.Where(v => !v.IsCoverPicture).Select(v => (v.Index, true))
@@ -360,7 +386,8 @@ public sealed class JoinEngine : IJoinEngine
     /// <param name="IgnoreUnknown">True when the command is to leave unknown tracks out.</param>
     /// <param name="Dropped">The numbers (from 1) of the clips whose tracks of no known codec are not copied.</param>
     /// <param name="Misplaced">The clips whose pictures or sound are not where the first clip's are.</param>
-    private sealed record DataTracks(bool IgnoreUnknown, List<int> Dropped, List<int> Misplaced);
+    /// <param name="OwnTracks">The positions of clip 1's tracks where only they are to be copied, else null (T-388).</param>
+    private sealed record DataTracks(bool IgnoreUnknown, List<int> Dropped, List<int> Misplaced, IReadOnlyList<int>? OwnTracks);
 
     private static string TrackLayoutRefusal(IReadOnlyList<int> clips) =>
         $"{ClipNames(clips)} {(clips.Count == 1 ? "has its" : "have their")} picture or sound in other track positions than clip 1, "

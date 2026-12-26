@@ -1,3 +1,4 @@
+using System.Globalization;
 using VideoSplitJoiner.Core.Ffmpeg;
 using VideoSplitJoiner.Core.Split;
 
@@ -32,8 +33,11 @@ public static class JoinArgsBuilder
     /// <see cref="RenderConcatList"/>); <c>-safe 0</c> allows the absolute paths it holds.
     /// <paramref name="ignoreUnknown"/> (T-353) adds <c>-ignore_unknown</c>: a track of no known codec is left out in place of
     /// stopping the join.
+    /// <paramref name="tracks"/> (T-388), when given, are the tracks of the first clip to copy, each as <c>-map 0:N</c> in place of
+    /// <c>-map 0</c>: a track that only a later clip has is then in no output.
     /// </summary>
-    public static FfmpegArgs ConcatCopy(string listFilePath, string outputPath, bool ignoreUnknown = false)
+    public static FfmpegArgs ConcatCopy(
+        string listFilePath, string outputPath, bool ignoreUnknown = false, IReadOnlyList<int>? tracks = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(listFilePath);
         ArgumentException.ThrowIfNullOrWhiteSpace(outputPath);
@@ -42,8 +46,19 @@ public static class JoinArgsBuilder
             .Raw("-y")
             .Raw("-f", "concat")
             .Raw("-safe", "0")
-            .Input(listFilePath)
-            .Raw("-map", "0");
+            .Input(listFilePath);
+        if (tracks is null)
+        {
+            args.Raw("-map", "0");
+        }
+        else
+        {
+            foreach (var track in tracks)
+            {
+                args.Raw("-map", "0:" + track.ToString(CultureInfo.InvariantCulture));
+            }
+        }
+
         if (ignoreUnknown)
         {
             args.Raw("-ignore_unknown");

@@ -99,15 +99,15 @@ public class JoinEngineIntegrationTests
         run.ExitCode.Should().Be(0, run.StdErrText);
     }
 
-    /// <summary>Clip A with sound, with a cover of <paramref name="size"/> stored ahead of its video.</summary>
-    private async Task<string> CoverFirstAsync(string dir, string name, string size, string picture = "jpg")
+    /// <summary>Clip A with sound, or <paramref name="source"/>, with a cover of <paramref name="size"/> stored ahead of its video.</summary>
+    private async Task<string> CoverFirstAsync(string dir, string name, string size, string picture = "jpg", string? source = null)
     {
         var cover = Path.Combine(dir, name + "." + picture);
         var covered = Path.Combine(dir, name + "-after.mp4");
         await FfmpegAsync(
             FfmpegArgs.ForFfmpeg().Raw("-y", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc=size=" + size, "-frames:v", "1").Output(cover));
         await FfmpegAsync(
-            FfmpegArgs.ForFfmpeg().Raw("-y", "-loglevel", "error").Input(_fixtures.ClipAWithAudioPath).Input(cover)
+            FfmpegArgs.ForFfmpeg().Raw("-y", "-loglevel", "error").Input(source ?? _fixtures.ClipAWithAudioPath).Input(cover)
                 .Raw("-map", "0", "-map", "1", "-c", "copy", "-disposition:v:1", "attached_pic").Output(covered));
 
         var path = Path.Combine(dir, name + ".mp4");
@@ -436,6 +436,247 @@ public class JoinEngineIntegrationTests
         {
             TryDeleteParent(outPath);
         }
+    }
+
+    // serves-spec: SPEC-003 - T-388 repro: a clip that stores its sound ahead of its video passed the check, and the concat, which
+    // matches tracks by place, wrote each into the other's track and reported the join done.
+    [Trait("serves-spec", "SPEC-003")]
+    [SkippableTheory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Join_ASoundFirstClip_WithAVideoFirstOne_Refuses_NoFileWritten(bool soundFirstLeads)
+    {
+        if (ShouldSkip())
+        {
+            return;
+        }
+
+        var outPath = NewOutPath();
+        try
+        {
+            var soundFirst = Path.Combine(Path.GetDirectoryName(outPath)!, "sound-first.mp4");
+            await FfmpegAsync(FfmpegArgs.ForFfmpeg().Raw("-y", "-loglevel", "error").Input(_fixtures.ClipAWithAudioPath)
+                .Raw("-map", "0:a", "-map", "0:v", "-c", "copy").Output(soundFirst));
+            var clips = soundFirstLeads
+                ? new[] { soundFirst, _fixtures.ClipBWithAudioPath }
+                : new[] { _fixtures.ClipBWithAudioPath, soundFirst };
+
+            var check = await MakeEngine().CheckCompatibilityAsync(clips);
+            var result = await MakeEngine().JoinAsync(new JoinRequest(clips, outPath));
+
+            check.Mismatches.Should().ContainSingle(Describe(check)).Which.Field.Should().Be("track_positions");
+            result.Success.Should().BeFalse("each clip's sound would be written into the other's video track");
+            File.Exists(outPath).Should().BeFalse();
+        }
+        finally
+        {
+            TryDeleteParent(outPath);
+        }
+    }
+
+    // serves-spec: SPEC-003 - T-388: a later clip with tracks to spare (a second sound, a subtitle) still joins, whichever clips have them.
+    [Trait("serves-spec", "SPEC-003")]
+    [SkippableTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Join_ALaterClipWithATrackToSpare_KeepsEveryPictureAndSoundPacket(bool subtitle)
+    {
+        if (ShouldSkip())
+        {
+            return;
+        }
+
+        var outPath = NewOutPath();
+        try
+        {
+            var spare = await SpareTrackAsync(Path.GetDirectoryName(outPath)!, "spare", subtitle);
+
+            var result = await MakeEngine().JoinAsync(new JoinRequest(new[] { _fixtures.ClipAWithAudioPath, spare }, outPath));
+
+            result.Success.Should().BeTrue($"refusal={Describe(result.Refusal)}");
+            result.Warning.Should().BeNull();
+            foreach (var selector in new[] { "V:0", "a:0" })
+            {
+                var each = await PacketCountAsync(_fixtures.ClipAWithAudioPath, selector) + await PacketCountAsync(spare, selector);
+                (await PacketCountAsync(result.OutputPath!, selector)).Should().Be(each, selector);
+            }
+        }
+        finally
+        {
+            TryDeleteParent(outPath);
+        }
+    }
+
+    // serves-spec: SPEC-003 - T-388, from the reviews of T-343: two later clips with different tracks at one place beyond clip 1's.
+    // ffmpeg can take the first of them into the output while it reads ahead (seen with short cover-first clips), and then wrote the
+    // other's second sound into its subtitle track and reported the join done. Only clip 1's tracks are copied there.
+    [Trait("serves-spec", "SPEC-003")]
+    [SkippableFact]
+    public async Task Join_TwoLaterClipsWithDifferentSpareTracks_WritesNeitherIntoTheOthersTrack()
+    {
+        if (ShouldSkip())
+        {
+            return;
+        }
+
+        var outPath = NewOutPath();
+        try
+        {
+            var dir = Path.GetDirectoryName(outPath)!;
+            var first = await CoverFirstAsync(dir, "one", "160x120", source: _fixtures.ClipBWithAudioPath);
+            var second = await CoverFirstAsync(dir, "two", "160x120", source: await SpareTrackAsync(dir, "with-subtitle", subtitle: true, seconds: 2));
+            var third = await CoverFirstAsync(dir, "three", "160x120", source: await SpareTrackAsync(dir, "with-sound", subtitle: false, seconds: 2));
+
+            var result = await MakeEngine().JoinAsync(new JoinRequest(new[] { first, second, third }, outPath));
+
+            result.Success.Should().BeTrue($"refusal={Describe(result.Refusal)}");
+            // The join writes a cover as an ordinary video (T-389), so in the result the picture is the second video.
+            foreach (var (selector, inResult) in new[] { ("V:0", "v:1"), ("a:0", "a:0") })
+            {
+                var each = await PacketCountAsync(first, selector) + await PacketCountAsync(second, selector) + await PacketCountAsync(third, selector);
+                (await PacketCountAsync(result.OutputPath!, inResult)).Should().Be(each, selector);
+            }
+
+            (await PacketCountAsync(result.OutputPath!, "s")).Should().Be(0, "the third clip's sound has no place in a subtitle track");
+            (await PacketCountAsync(result.OutputPath!, "a:1")).Should().Be(0);
+            result.Warning.Should().Contain("Only clip 1's tracks were kept");
+        }
+        finally
+        {
+            TryDeleteParent(outPath);
+        }
+    }
+
+    // serves-spec: SPEC-003 - T-388, from the reviews of T-343: ffmpeg cannot write a subtitle into the track of an attached font; the
+    // join failed with ffmpeg's own error. It is refused by name before ffmpeg.
+    [Trait("serves-spec", "SPEC-003")]
+    [SkippableFact]
+    public async Task Join_ASubtitleWhereTheFirstClipHasAFont_Refuses_NoFileWritten()
+    {
+        if (ShouldSkip())
+        {
+            return;
+        }
+
+        var outPath = NewOutPath(".mkv");
+        try
+        {
+            var dir = Path.GetDirectoryName(outPath)!;
+            var font = Path.Combine(dir, "font.ttf");
+            await File.WriteAllBytesAsync(font, new byte[2000]);
+            var fonted = Path.Combine(dir, "fonted.mkv");
+            await FfmpegAsync(FfmpegArgs.ForFfmpeg().Raw("-y", "-loglevel", "error").Input(_fixtures.ClipAWithAudioPath)
+                .Raw("-c", "copy", "-attach", font, "-metadata:s:t:0", "mimetype=application/x-truetype-font").Output(fonted));
+            var words = Path.Combine(dir, "words.srt");
+            await File.WriteAllTextAsync(words, "1\n00:00:00,100 --> 00:00:01,500\nhello\n");
+            var subtitled = Path.Combine(dir, "subtitled.mkv");
+            await FfmpegAsync(FfmpegArgs.ForFfmpeg().Raw("-y", "-loglevel", "error").Input(_fixtures.ClipAWithAudioPath).Input(words)
+                .Raw("-map", "0", "-map", "1", "-c:v", "copy", "-c:a", "copy", "-c:s", "srt").Output(subtitled));
+
+            var result = await MakeEngine().JoinAsync(new JoinRequest(new[] { fonted, subtitled }, outPath));
+
+            result.Success.Should().BeFalse();
+            result.Refusal!.Mismatches.Should().ContainSingle(Describe(result.Refusal)).Which.Field.Should().Be("track_positions");
+            File.Exists(outPath).Should().BeFalse();
+        }
+        finally
+        {
+            TryDeleteParent(outPath);
+        }
+    }
+
+    // serves-spec: SPEC-003 - T-388 review: a second sound of another sample rate, or AAC 5.1 beside a mono one, was written into
+    // clip 1's second track, which then did not decode, and the join was reported done.
+    [Trait("serves-spec", "SPEC-003")]
+    [SkippableTheory]
+    [InlineData("-ar:a:1", "22050")]
+    [InlineData("-ac:a:1", "6")]
+    public async Task Join_ASecondSoundOfAnotherFormat_Refuses_NoFileWritten(string option, string value)
+    {
+        if (ShouldSkip())
+        {
+            return;
+        }
+
+        var outPath = NewOutPath();
+        try
+        {
+            var dir = Path.GetDirectoryName(outPath)!;
+            var twoSounds = await SpareTrackAsync(dir, "two-sounds", subtitle: false);
+            var other = Path.Combine(dir, "other-format.mp4");
+            await FfmpegAsync(FfmpegArgs.ForFfmpeg().Raw("-y", "-loglevel", "error").Input(_fixtures.ClipAWithAudioPath)
+                .Raw("-map", "0:v", "-map", "0:a", "-map", "0:a", "-c:v", "copy", "-c:a:0", "copy", "-c:a:1", "aac", option, value)
+                .Output(other));
+
+            var result = await MakeEngine().JoinAsync(new JoinRequest(new[] { twoSounds, other }, outPath));
+
+            result.Success.Should().BeFalse();
+            result.Refusal!.Mismatches.Should().ContainSingle(Describe(result.Refusal)).Which.Field.Should().Be("audio_track");
+            File.Exists(outPath).Should().BeFalse();
+        }
+        finally
+        {
+            TryDeleteParent(outPath);
+        }
+    }
+
+    // serves-spec: SPEC-003 - T-388 review: a join writes a cover as an ordinary video, first where the source had it first (T-389).
+    // Joining such files compared the covers and not the pictures behind them, so two codecs were written into one track.
+    [Trait("serves-spec", "SPEC-003")]
+    [SkippableFact]
+    public async Task Join_ACoverWrittenAsVideoAheadOfThePicture_ComparesThePicture()
+    {
+        if (ShouldSkip())
+        {
+            return;
+        }
+
+        var outPath = NewOutPath();
+        try
+        {
+            var dir = Path.GetDirectoryName(outPath)!;
+            var cover = Path.Combine(dir, "cover.jpg");
+            await FfmpegAsync(FfmpegArgs.ForFfmpeg().Raw("-y", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc=size=160x120", "-frames:v", "1").Output(cover));
+            var h264 = Path.Combine(dir, "h264.mp4");
+            await FfmpegAsync(FfmpegArgs.ForFfmpeg().Raw("-y", "-loglevel", "error").Input(cover).Input(_fixtures.ClipAWithAudioPath)
+                .Raw("-map", "0", "-map", "1", "-c", "copy").Output(h264));
+            var mpeg4 = Path.Combine(dir, "mpeg4.mp4");
+            await FfmpegAsync(FfmpegArgs.ForFfmpeg().Raw("-y", "-loglevel", "error").Input(cover).Input(_fixtures.ClipAWithAudioPath)
+                .Raw("-map", "0", "-map", "1", "-c", "copy", "-c:v:1", "mpeg4").Output(mpeg4));
+            var listed = ((ProbeResult.ProbeSucceeded)await MakeProbe().ProbeAsync(h264)).Info;
+            listed.VideoStreams[0].CodecName.Should().Be("mjpeg", "precondition: the cover is a plain video, stored first");
+
+            var result = await MakeEngine().JoinAsync(new JoinRequest(new[] { h264, mpeg4 }, outPath));
+
+            result.Success.Should().BeFalse();
+            result.Refusal!.Mismatches.Should().Contain(m => m.Field == "codec");
+            File.Exists(outPath).Should().BeFalse();
+        }
+        finally
+        {
+            TryDeleteParent(outPath);
+        }
+    }
+
+    /// <summary>Clip B with sound, or clip A, with one track more at the end: a subtitle, or a second sound.</summary>
+    private async Task<string> SpareTrackAsync(string dir, string name, bool subtitle, int seconds = 3)
+    {
+        var source = seconds == 2 ? _fixtures.ClipBWithAudioPath : _fixtures.ClipAWithAudioPath;
+        var path = Path.Combine(dir, name + ".mp4");
+        var args = FfmpegArgs.ForFfmpeg().Raw("-y", "-loglevel", "error").Input(source);
+        if (subtitle)
+        {
+            var words = Path.Combine(dir, name + ".srt");
+            await File.WriteAllTextAsync(words, "1\n00:00:00,100 --> 00:00:01,500\nhello\n");
+            args.Input(words).Raw("-map", "0", "-map", "1", "-c:v", "copy", "-c:a", "copy", "-c:s", "mov_text");
+        }
+        else
+        {
+            args.Raw("-map", "0:v", "-map", "0:a", "-map", "0:a", "-c", "copy");
+        }
+
+        await FfmpegAsync(args.Output(path));
+        return path;
     }
 
     /// <summary>Clip A with sound, with a cover stored after it.</summary>

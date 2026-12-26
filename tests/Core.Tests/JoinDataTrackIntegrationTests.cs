@@ -116,6 +116,69 @@ public sealed class JoinDataTrackIntegrationTests : IDisposable
         result.Warning.Should().Contain("data tracks of clips 1 and 2");
     }
 
+    /// <summary>
+    /// 3 s of picture and sound as <see cref="TimecodedAsync"/> makes them, with no timecode, and one track more: <c>a</c> a second
+    /// sound, <c>s</c> a subtitle.
+    /// </summary>
+    private async Task<string> WithASpareTrackAsync(char spare, string extension)
+    {
+        var plain = In($"plain-{spare}{extension}");
+        await MakeAsync(FfmpegArgs.ForFfmpeg().Raw("-y", "-loglevel", "error")
+            .Raw("-f", "lavfi", "-i", "testsrc=duration=3:size=320x240:rate=30")
+            .Raw("-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=3")
+            .Raw("-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac")
+            .Output(plain));
+        var path = In($"spare-{spare}{extension}");
+        var args = FfmpegArgs.ForFfmpeg().Raw("-y", "-loglevel", "error").Input(plain);
+        if (spare == 's')
+        {
+            await File.WriteAllTextAsync(In("words.srt"), "1\n00:00:00,100 --> 00:00:01,500\nhello\n");
+            args.Input(In("words.srt")).Raw("-map", "0", "-map", "1", "-c:v", "copy", "-c:a", "copy", "-c:s", "mov_text");
+        }
+        else
+        {
+            args.Raw("-map", "0:v", "-map", "0:a", "-map", "0:a", "-c", "copy");
+        }
+
+        await MakeAsync(args.Output(path));
+        return path;
+    }
+
+    // serves-spec: SPEC-003 - T-388 review: clip 1's data track is left out, but ffmpeg took a later clip's track into its place while
+    // it read ahead: the join failed with ffmpeg's error, or wrote a second sound into a subtitle track and reported it done.
+    [Trait("serves-spec", "SPEC-003")]
+    [SkippableTheory]
+    [InlineData("a")]
+    [InlineData("s")]
+    [InlineData("sa")]
+    public async Task A_later_clips_track_at_the_place_of_clip_ones_data_track_is_left_out(string spares)
+    {
+        RequireBinaries();
+        var clips = new List<string> { await TimecodedAsync(1, ".mov") };
+        foreach (var spare in spares)
+        {
+            clips.Add(await WithASpareTrackAsync(spare, ".mov"));
+        }
+
+        var result = await JoinAsync(clips.ToArray(), "joined.mov");
+
+        result.Success.Should().BeTrue(string.Join("; ", result.Refusal?.Mismatches.Select(m => m.Detail) ?? Array.Empty<string>()));
+        foreach (var selector in new[] { "v:0", "a:0" })
+        {
+            var each = 0;
+            foreach (var clip in clips)
+            {
+                each += await PacketCountAsync(clip, selector);
+            }
+
+            (await PacketCountAsync(result.OutputPath!, selector)).Should().Be(each, selector);
+        }
+
+        (await PacketCountAsync(result.OutputPath!, "a:1")).Should().Be(0);
+        (await PacketCountAsync(result.OutputPath!, "s")).Should().Be(0);
+        result.Warning.Should().Contain("Only clip 1's tracks were kept");
+    }
+
     // serves-spec: SPEC-003#I35 - clips with no such track get the command they got.
     [Trait("serves-spec", "SPEC-003")]
     [Fact]
@@ -135,6 +198,8 @@ public sealed class JoinDataTrackIntegrationTests : IDisposable
     [InlineData("v a d", "v a d", true, null, "clips 1 and 2")]
     // only a later clip has one: the first clip's tracks have no unknown one, so the command stays
     [InlineData("v a", "v a d", false, null, "clip 2")]
+    // T-388: a second sound where the first clip has its data track is to spare, and is not refused
+    [InlineData("v a d", "v a a", true, null, "clip 1")]
     // a sound track of no known codec, or a subtitle, is never left out quietly
     [InlineData("v a d u", "v a d u", false, null, null)]
     [InlineData("v a d s", "v a d s", false, null, null)]
@@ -168,6 +233,27 @@ public sealed class JoinDataTrackIntegrationTests : IDisposable
         {
             result.Warning.Should().Contain($"data tracks of {named} (");
         }
+    }
+
+    // serves-spec: SPEC-003 - T-388: where later clips disagree beyond clip 1's tracks, clip 1's are copied by their places, without
+    // its data track of no known codec.
+    [Trait("serves-spec", "SPEC-003")]
+    [Fact]
+    public async Task Where_later_clips_disagree_beyond_clip_ones_tracks_only_clip_ones_are_copied()
+    {
+        var clips = new[] { In("a.mp4"), In("b.mp4"), In("c.mp4") };
+        Array.ForEach(clips, clip => File.WriteAllText(clip, "clip"));
+        var run = new ArgsRecorder();
+        var probe = new LayoutProbe(path => Layout(Path.GetFileName(path) switch { "a.mp4" => "v a d", "b.mp4" => "v a d a", _ => "v a d d" }));
+
+        var result = await new JoinEngine(run, probe, new ErrorLogWriter(In("logs")))
+            .JoinAsync(new JoinRequest(clips, In("joined.mp4")));
+
+        result.Success.Should().BeTrue();
+        run.Args.Should().ContainInConsecutiveOrder("-map", "0:0", "-map", "0:1", "-ignore_unknown");
+        run.Args.Should().NotContain("0:2");
+        string.Join(" ", run.Args).Should().NotContain("-map 0 ");
+        result.Warning.Should().Contain("Only clip 1's tracks were kept");
     }
 
     /// <summary>One letter a track: v picture, a sound, d data of no known codec, s such a subtitle, u such a sound.</summary>
