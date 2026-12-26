@@ -1032,7 +1032,7 @@ public sealed class MediaProbe : IMediaProbe, IVideoFrameProbe, ISeekLandingProb
     /// Hidden sound no longer than this is an encoder's priming, not footage (T-348): AAC at 22.05 kHz primes 0.046 s. The priming of a
     /// lower rate is longer (0.128 s at 8 kHz), and keeping that hidden too is as right.
     /// </summary>
-    private static readonly TimeSpan HiddenPriming = TimeSpan.FromSeconds(0.05);
+    internal static readonly TimeSpan HiddenPriming = TimeSpan.FromSeconds(0.05);
 
     /// <inheritdoc />
     public async Task<HiddenEdges?> GetHiddenEdgesAsync(string path, TimeSpan end, CancellationToken ct = default)

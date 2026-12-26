@@ -8,6 +8,9 @@ goal; `0.1.0` is the first end-to-end, shippable cut.
 ## [Unreleased]
 
 ### Fixed
+- **A join keeps what a trimmed first clip hides.** An MP4 or MOV trimmed without re-encoding only hides the footage before
+  the trim. Joined alone or as the first clip, all of it came back into the new file. In an MP4 or MOV output it now stays
+  hidden, and the result no longer names that clip. A trimmed clip that comes later still shows its footage and is named.
 - **A join says when a joint may show broken pictures.** Some videos start with pictures that need footage the file does not
   hold before them: parts of many H.265 files and some H.264 and MPEG ones, as another tool's lossless cut or a split `.ts`
   writes them, and recordings that begin in the middle of a stream. Joined after a different clip they showed broken pictures,
@@ -115,8 +118,8 @@ goal; `0.1.0` is the first end-to-end, shippable cut.
   billions of years now opens, and that one time is ignored.
 - **Joining a trimmed video after another clip no longer glitches at the joint.** An MP4 or MOV cut without re-encoding
   keeps the footage before the cut and only hides it. Joined after another clip it was reported done, with a stutter at the
-  joint and the sound running late. It now joins cleanly. A joined file shows that hidden footage, and the result now says
-  which clips. A clip with uncompressed (PCM) sound, trimmed more than about a second after a keyframe and placed after
+  joint and the sound running late. It now joins cleanly. The footage a later clip hides shows in the joined file, and the
+  result now says which clips. A clip with uncompressed (PCM) sound, trimmed more than about a second after a keyframe and placed after
   another, joins cleanly into an `.mkv` file, where the hidden footage before its sound starts plays without sound. Into an MP4 or MOV it cannot, so that join is now refused with what to do
   instead, where before it wrote a file that stuttered with late sound.
 - **An Exact cut of an MXF file no longer writes timestamp errors.** On an MXF video without B-frames, a cut that starts

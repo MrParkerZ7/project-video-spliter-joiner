@@ -96,15 +96,26 @@ public sealed class JoinHiddenStartTests : IDisposable
     {
         public string List { get; private set; } = string.Empty;
 
+        public List<string> Tokens { get; private set; } = new();
+
         public Task<FfmpegResult> RunAsync(
             FfmpegArgs args, TimeSpan? totalDuration = null, IProgress<double>? progress = null, CancellationToken ct = default)
         {
             var tokens = args.ToList().ToList();
+            Tokens = tokens;
             List = File.ReadAllText(tokens[tokens.IndexOf("-i") + 1]);
             File.WriteAllText(tokens[^1], "joined");
             return Task.FromResult(new FfmpegResult(0, Array.Empty<string>()));
         }
     }
+
+    private async Task<(JoinResult Result, string[] Lines, List<string> Tokens)> JoinRunAsync(HeadProbe probe, int count, string output)
+    {
+        var (result, lines, _) = await JoinAsync(probe, count, output);
+        return (result, lines, _lastRun!.Tokens);
+    }
+
+    private ListRecorder? _lastRun;
 
     private async Task<(JoinResult Result, string[] Lines, string[] Clips)> JoinAsync(HeadProbe probe, int count, string output = "joined.mp4")
     {
@@ -115,6 +126,7 @@ public sealed class JoinHiddenStartTests : IDisposable
         }
 
         var run = new ListRecorder();
+        _lastRun = run;
         var result = await new JoinEngine(run, probe, new ErrorLogWriter(Path.Combine(_dir, "logs")))
             .JoinAsync(new JoinRequest(clips, Path.Combine(_dir, output)));
         result.Success.Should().BeTrue();
@@ -136,31 +148,100 @@ public sealed class JoinHiddenStartTests : IDisposable
             $"file {JoinArgsBuilder.QuoteConcatPath(clips[1])}",
             "inpoint -0.868");
         result.Warning.Should().Be(
-            "Clip 2 shows footage its own file hides before its start. Joining without re-encoding does not hide it.");
+            "Clip 2 shows footage its own file hides before its start. This join does not hide it.");
     }
 
-    // serves-spec: SPEC-003#I34 - the first clip, and a clip joined alone, are shown with what they hide too: named, with no
-    // inpoint, since nothing is before them.
+    // serves-spec: SPEC-003#I34 - in a name that cannot hide (T-355), the first clip and a clip joined alone show what they
+    // hide: named, with no inpoint, since nothing is before them.
     [Trait("serves-spec", "SPEC-003")]
     [Theory]
-    [InlineData(1)]
-    [InlineData(2)]
-    public async Task AFirstClipThatHidesItsStart_IsNamed_AndGetsNoInpoint(int count)
+    [InlineData(1, "joined.mkv")]
+    [InlineData(2, "joined.mkv")]
+    [InlineData(2, "joined.f4v")]
+    [InlineData(2, "joined.ts")]
+    public async Task AFirstClipThatHidesItsStart_InANameThatCannotHide_IsNamed_AndGetsNoInpoint(int count, string output)
     {
-        var (result, lines, _) = await JoinAsync(new HeadProbe(name => name == "clip1.mp4" ? Hiding : Plain), count);
+        var run = await JoinRunAsync(new HeadProbe(name => name == "clip1.mp4" ? Hiding : Plain), count, output);
 
-        lines.Should().HaveCount(count).And.OnlyContain(l => l.StartsWith("file ", StringComparison.Ordinal));
-        result.Warning.Should().StartWith("Clip 1 shows footage its own file hides");
+        run.Lines.Should().HaveCount(count).And.OnlyContain(l => l.StartsWith("file ", StringComparison.Ordinal));
+        run.Tokens.Should().NotContain("-copyts");
+        run.Result.Warning.Should().StartWith("Clip 1 shows footage its own file hides");
     }
 
-    // serves-spec: SPEC-003#I34 - several such clips are named together.
+    // serves-spec: SPEC-003#I34 - T-355: in an MP4 or QuickTime name the times are copied as they are, so the first clip keeps
+    // what it hides hidden and is not named.
     [Trait("serves-spec", "SPEC-003")]
     [Theory]
-    [InlineData(2, "Clips 1 and 2 show footage their own files hide")]
-    [InlineData(4, "Clips 1, 2, 3 and 4 show footage their own files hide")]
-    public async Task SeveralClipsThatHideTheirStart_AreNamedTogether(int count, string named)
+    [InlineData(1, "joined.mp4")]
+    [InlineData(2, "joined.MP4")]
+    [InlineData(2, "joined.mov")]
+    [InlineData(2, "joined.m4v")]
+    [InlineData(2, "joined.3gp")]
+    [InlineData(2, "joined.3g2")]
+    public async Task AFirstClipThatHidesItsStart_InAnMp4OrQuickTimeName_KeepsItsTimes_AndIsNotNamed(int count, string output)
     {
-        var (result, lines, _) = await JoinAsync(new HeadProbe(_ => Hiding), count);
+        var run = await JoinRunAsync(new HeadProbe(name => name == "clip1.mp4" ? Hiding : Plain), count, output);
+
+        run.Lines.Should().HaveCount(count).And.OnlyContain(l => l.StartsWith("file ", StringComparison.Ordinal));
+        run.Tokens.Should().ContainSingle(t => t == "-copyts");
+        JoinArgsBuilder.SatisfiesCopyInvariant(run.Tokens).Should().BeTrue();
+        run.Result.Warning.Should().BeNull();
+    }
+
+    // serves-spec: SPEC-003#I34 - T-355: what decides it is what the first clip hides before zero: pictures, or sound longer
+    // than an encoder's priming; never a later clip, a head that cannot be read or a file that is not an MP4.
+    [Trait("serves-spec", "SPEC-003")]
+    [Theory]
+    [InlineData(-0.072, Mp4, true)]
+    [InlineData(-0.046, Mp4, false)]
+    [InlineData(0.0, Mp4, false)]
+    [InlineData(-0.072, "matroska,webm", false)]
+    public async Task OnlyAFirstClipThatHidesSomething_KeepsItsTimes(double earliest, string container, bool keeps)
+    {
+        var head = new ClipHead(S(earliest), S(0), S(0));
+
+        var run = await JoinRunAsync(new HeadProbe(name => name == "clip1.mp4" ? head : Hiding, container), 2, "joined.mp4");
+
+        run.Tokens.Contains("-copyts").Should().Be(keeps);
+    }
+
+    // serves-spec: SPEC-003#I34 - T-355: a later clip that hides does not change the times, and is named as before.
+    [Trait("serves-spec", "SPEC-003")]
+    [Fact]
+    public async Task ALaterClipThatHides_DoesNotKeepTheTimes()
+    {
+        var run = await JoinRunAsync(new HeadProbe(name => name == "clip2.mp4" ? Hiding : Plain), 2, "joined.mp4");
+
+        run.Tokens.Should().NotContain("-copyts");
+        run.Result.Warning.Should().StartWith("Clip 2 shows footage");
+    }
+
+    // serves-spec: SPEC-003#I34 - T-355: a picture that also starts late (an empty edit) can still show part of what it hides,
+    // so the first clip is still named; its times are copied as they are all the same.
+    [Trait("serves-spec", "SPEC-003")]
+    [Theory]
+    [InlineData(0.5, true)]
+    [InlineData(0.01, false)]
+    public async Task AFirstClipWhosePictureStartsLate_IsStillNamed(double start, bool named)
+    {
+        var video = new[] { Picture(0, 320, 240) with { StartTime = S(start), AvgFrameRate = 30 } };
+
+        var run = await JoinRunAsync(new HeadProbe(name => name == "clip1.mp4" ? Hiding : Plain, video: video), 1, "joined.mp4");
+
+        run.Tokens.Should().Contain("-copyts");
+        (run.Result.Warning is not null).Should().Be(named);
+    }
+
+    // serves-spec: SPEC-003#I34 - several such clips are named together; in an MP4 name the first is not among them (T-355).
+    [Trait("serves-spec", "SPEC-003")]
+    [Theory]
+    [InlineData(2, "joined.mkv", "Clips 1 and 2 show footage their own files hide")]
+    [InlineData(4, "joined.mkv", "Clips 1, 2, 3 and 4 show footage their own files hide")]
+    [InlineData(2, "joined.mp4", "Clip 2 shows footage its own file hides")]
+    [InlineData(4, "joined.mp4", "Clips 2, 3 and 4 show footage their own files hide")]
+    public async Task SeveralClipsThatHideTheirStart_AreNamedTogether(int count, string output, string named)
+    {
+        var (result, lines, _) = await JoinAsync(new HeadProbe(_ => Hiding), count, output);
 
         lines.Count(l => l == "inpoint -0.868").Should().Be(count - 1);
         result.Warning.Should().StartWith(named);

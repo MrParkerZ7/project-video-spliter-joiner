@@ -381,7 +381,8 @@ public sealed class JoinHiddenStartIntegrationTests : IDisposable
         await MakeAsync(FfmpegArgs.ForFfmpeg().Raw("-y", "-loglevel", "error").Input(path)
             .Raw("-map", "0:a:0", "-f", "s16le", "-ac", "1", "-ar", "48000").Output(pcm));
         var packets = await SmartCutJointTiming.PacketsAsync(path, "a:0");
-        var clock = packets.Max(p => p.Pts + p.Duration) - packets.Min(p => p.Pts);
+        // What is hidden before zero is not played, so the clock starts where the file does.
+        var clock = packets.Max(p => p.Pts + p.Duration) - Math.Max(0, packets.Min(p => p.Pts));
         return (new FileInfo(pcm).Length / 2 / 48000.0) - clock;
     }
 
@@ -391,7 +392,7 @@ public sealed class JoinHiddenStartIntegrationTests : IDisposable
     [Trait("serves-spec", "SPEC-003")]
     [SkippableTheory]
     [InlineData("parts-swapped", ".mp4", "Clip 2 ")]
-    [InlineData("trimmed-twice", ".mp4", "Clips 1 and 2 ")]
+    [InlineData("trimmed-twice", ".mp4", "Clip 2 ")]
     [InlineData("whole-trimmed", ".mp4", "Clip 2 ")]
     [InlineData("whole-trimmed-whole", ".mp4", "Clip 2 ")]
     [InlineData("quicktime", ".mov", "Clip 2 ")]
@@ -443,20 +444,136 @@ public sealed class JoinHiddenStartIntegrationTests : IDisposable
         result.Warning.Should().BeNull();
     }
 
-    // serves-spec: SPEC-003#I34 - a trimmed clip in first place keeps its list entry, and the result says its hidden pictures
-    // are in the joined file, which they are: every packet of it is shown.
+    /// <summary>The clips of <see cref="Join_WithATrimmedClipFirst_KeepsWhatItHidesHidden"/>; the first one always hides its start.</summary>
+    private async Task<string[]> TrimmedFirstAsync(string join)
+    {
+        switch (join)
+        {
+            case "alone":
+                return new[] { await TrimmedAsync() };
+            case "ahead-of-whole":
+                return new[] { await TrimmedAsync(), await WholeAsync() };
+            case "ahead-of-trimmed":
+                {
+                    var trimmed = await TrimmedAsync();
+                    return new[] { trimmed, trimmed };
+                }
+
+            case "ahead-of-whole-and-trimmed":
+                return new[] { await TrimmedAsync(), await WholeAsync(), await TrimmedAsync() };
+            case "quicktime":
+                {
+                    var whole = In("whole.mov");
+                    await MakeAsync(FfmpegArgs.ForFfmpeg().Raw("-y", "-loglevel", "error").Input(await WholeAsync())
+                        .Raw("-map", "0", "-c", "copy").Output(whole));
+                    return new[] { await TrimmedAsync(".mov"), whole };
+                }
+
+            case "cut-on-a-keyframe":
+                {
+                    // Cut 5 s in, on a keyframe: no picture is hidden, only the sound ahead of the cut.
+                    var onKey = In("on-key.mp4");
+                    await MakeAsync(FfmpegArgs.ForFfmpeg().Raw("-y", "-loglevel", "error", "-ss", "5")
+                        .Input(await WholeAsync()).Raw("-map", "0", "-c", "copy", "-avoid_negative_ts", "disabled").Output(onKey));
+                    return new[] { onKey, await WholeAsync() };
+                }
+
+            case "uncompressed":
+                {
+                    var (whole, trimmed) = await UncompressedAsync("4");
+                    return new[] { trimmed, whole };
+                }
+
+            case "open-gop":
+                {
+                    var whole = In("open-gop.mp4");
+                    await MakeAsync(FfmpegArgs.ForFfmpeg().Raw("-y", "-loglevel", "error")
+                        .Raw("-f", "lavfi", "-i", "testsrc=duration=20:size=320x240:rate=30")
+                        .Raw("-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=20")
+                        .Raw("-c:v", "libx265", "-x265-params", "open-gop=1:keyint=75:min-keyint=75:scenecut=0:log-level=error")
+                        .Raw("-pix_fmt", "yuv420p", "-c:a", "aac").Output(whole));
+                    var trimmed = In("open-gop-trimmed.mp4");
+                    await MakeAsync(FfmpegArgs.ForFfmpeg().Raw("-y", "-loglevel", "error", "-ss", "3.3").Input(whole)
+                        .Raw("-map", "0", "-c", "copy", "-avoid_negative_ts", "disabled").Output(trimmed));
+                    return new[] { trimmed, whole };
+                }
+
+            default:
+                throw new ArgumentOutOfRangeException(nameof(join), join, null);
+        }
+    }
+
+    // serves-spec: SPEC-003#I34 - the repro of T-355, written first: a trimmed first clip, alone or ahead of another, keeps what
+    // its file hides hidden in an MP4 or MOV. The joined file shows what the first clip's file shows and all of every later
+    // clip, starting at the first picture, with nothing squeezed or held where the clips meet.
+    [Trait("serves-spec", "SPEC-003")]
+    [SkippableTheory]
+    [InlineData("alone", ".mp4")]
+    [InlineData("alone", ".mov")]
+    [InlineData("alone", ".m4v")]
+    [InlineData("alone", ".3gp")]
+    [InlineData("ahead-of-whole", ".mp4")]
+    [InlineData("ahead-of-trimmed", ".mp4")]
+    [InlineData("ahead-of-whole-and-trimmed", ".mp4")]
+    [InlineData("quicktime", ".mov")]
+    [InlineData("cut-on-a-keyframe", ".mp4")]
+    [InlineData("uncompressed", ".mov")]
+    [InlineData("open-gop", ".mp4")]
+    public async Task Join_WithATrimmedClipFirst_KeepsWhatItHidesHidden(string join, string extension)
+    {
+        RequireBinaries();
+        var clips = await TrimmedFirstAsync(join);
+
+        var (result, run) = await JoinAsync(clips, extension);
+
+        var first = await LosslessPartOracle.ReadAsync(clips[0], _dir);
+        var joined = await LosslessPartOracle.ReadAsync(result.OutputPath!, _dir);
+        var later = new List<LosslessPartOracle.Media>();
+        foreach (var clip in clips.Skip(1))
+        {
+            later.Add(await LosslessPartOracle.ReadAsync(clip, _dir));
+        }
+
+        static int Packets(LosslessPartOracle.Media media, string kind) => media.Packets.Count(p => p.Kind == kind);
+        static int Shown(LosslessPartOracle.Media media) => media.Packets.Count(p => p.Kind == "audio" && !p.Discard);
+
+        // The first clip as its file shows it; a later one shows all it holds (I34).
+        joined.Frames.Should().HaveCount(first.Frames.Count + later.Sum(m => Packets(m, "video")));
+        Shown(joined).Should().Be(Shown(first) + later.Sum(m => Packets(m, "audio")));
+        joined.Frames.Take(first.Frames.Count).Select(f => f.Hash).Should().Equal(first.Frames.Select(f => f.Hash));
+        joined.Frames[0].Seconds.Should().BeApproximately(first.Frames[0].Seconds - first.Start, 0.002);
+
+        var steps = joined.Frames.Zip(joined.Frames.Skip(1), (a, b) => b.Seconds - a.Seconds).ToList();
+        steps.Count(step => step < 0.0005).Should().Be(0, "no picture is squeezed onto another");
+        steps.Max().Should().BeLessThan(0.2, "none is held");
+        (await SmartCutJointIntegrity.DecodeAsync(result.OutputPath!)).Lines.Should().BeEmpty();
+        (await SoundPastItsClockAsync(result.OutputPath!)).Should().BeApproximately(0, 0.1);
+        run.StdErr.Split('\n').Where(l => l.Contains("onoton", StringComparison.Ordinal))
+            .Should().HaveCountLessThanOrEqualTo(join == "alone" ? 0 : 1, "one is the AAC priming of a clip that hides nothing");
+
+        _output.WriteLine(result.Warning ?? "no warning");
+        if (clips.Length == 1 || join is not ("ahead-of-trimmed" or "ahead-of-whole-and-trimmed"))
+        {
+            result.Warning.Should().BeNull("the first clip shows nothing it hid");
+        }
+        else
+        {
+            result.Warning.Should().StartWith(join == "ahead-of-trimmed" ? "Clip 2 " : "Clip 3 ");
+        }
+    }
+
+    // serves-spec: SPEC-003#I34 - Matroska has no edit list: the first clip's hidden pictures show in it, and the result says so.
     [Trait("serves-spec", "SPEC-003")]
     [SkippableFact]
-    public async Task Join_WithTheTrimmedClipFirst_ShowsWhatItHides_AndSaysSo()
+    public async Task Join_WithATrimmedClipFirst_IntoMkv_ShowsWhatItHides_AndSaysSo()
     {
         RequireBinaries();
         var clips = new[] { await TrimmedAsync(), await WholeAsync() };
 
-        var (result, run) = await JoinAsync(clips);
+        var (result, _) = await JoinAsync(clips, ".mkv");
 
-        run.List.Should().Be(JoinArgsBuilder.RenderConcatList(clips));
-        result.Warning.Should().StartWith("Clip 1 ");
-        var frames = await ((IVideoFrameProbe)Probe()).GetVideoFrameTimesAsync(result.OutputPath!, TimeSpan.Zero, TimeSpan.FromSeconds(60));
-        frames!.Count(t => t < TimeSpan.Zero).Should().Be(0, "nothing of the joined file is hidden before its start");
+        result.Warning.Should().StartWith("Clip 1 ").And.Contain("does not hide it");
+        (await LosslessBoundary.CountFramesAsync(result.OutputPath!))
+            .Should().Be(await PacketCountAsync(clips[0], "v:0") + await PacketCountAsync(clips[1], "v:0"));
     }
 }

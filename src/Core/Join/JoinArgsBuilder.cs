@@ -35,9 +35,12 @@ public static class JoinArgsBuilder
     /// stopping the join.
     /// <paramref name="tracks"/> (T-388), when given, are the tracks of the first clip to copy, each as <c>-map 0:N</c> in place of
     /// <c>-map 0</c>: a track that only a later clip has is then in no output.
+    /// <paramref name="keepTimes"/> (T-355) adds <c>-copyts</c>: the list's times are written as they are, not moved to start at
+    /// zero, so what the first clip hides before zero stays hidden behind the output's own edit list.
     /// </summary>
     public static FfmpegArgs ConcatCopy(
-        string listFilePath, string outputPath, bool ignoreUnknown = false, IReadOnlyList<int>? tracks = null)
+        string listFilePath, string outputPath, bool ignoreUnknown = false, IReadOnlyList<int>? tracks = null,
+        bool keepTimes = false)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(listFilePath);
         ArgumentException.ThrowIfNullOrWhiteSpace(outputPath);
@@ -62,6 +65,11 @@ public static class JoinArgsBuilder
         if (ignoreUnknown)
         {
             args.Raw("-ignore_unknown");
+        }
+
+        if (keepTimes)
+        {
+            args.Raw("-copyts");
         }
 
         return args

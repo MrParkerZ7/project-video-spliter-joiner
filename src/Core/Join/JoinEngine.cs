@@ -208,7 +208,7 @@ public sealed class JoinEngine : IJoinEngine
                 }));
             }
 
-            var starts = await HiddenStartsAsync(req.InputPaths, HoldsASilentStretch(outFull), ct).ConfigureAwait(false);
+            var starts = await HiddenStartsAsync(req.InputPaths, outFull, ct).ConfigureAwait(false);
             var (inpoints, hiding) = (starts.Inpoints, starts.Hiding);
 
             // T-356: a clip that cannot be joined cleanly into this output refuses the join, before ffmpeg.
@@ -225,7 +225,7 @@ public sealed class JoinEngine : IJoinEngine
             var listBody = JoinArgsBuilder.RenderConcatList(req.InputPaths, inpoints);
             await File.WriteAllTextAsync(listFile, listBody, ct).ConfigureAwait(false);
 
-            var args = JoinArgsBuilder.ConcatCopy(listFile, tempOut, data.IgnoreUnknown, data.OwnTracks);
+            var args = JoinArgsBuilder.ConcatCopy(listFile, tempOut, data.IgnoreUnknown, data.OwnTracks, starts.KeepsTimes);
 
             // Enforce the copy invariant at runtime, not just in tests.
             if (!JoinArgsBuilder.SatisfiesCopyInvariant(args.ToList()))
@@ -418,10 +418,19 @@ public sealed class JoinEngine : IJoinEngine
     /// after another clip those packets fell before the joint and were squeezed into it. Such a clip after the first starts at
     /// its earliest packet of picture or sound, and every such packet lands after the clip before. The first clip needs no inpoint: nothing
     /// is before it. A clip whose head cannot be read is left as it is, and is not named.
+    ///
+    /// <para><b>The first clip (T-355).</b> What it hides before its start is at times below zero, and ffmpeg moves a join's times
+    /// up to zero, which showed it all. Where <paramref name="outFull"/> names a file that can hide it (an MP4 or QuickTime
+    /// name), the times are copied as they are instead, so the first clip keeps its hidden pictures and sound hidden; it is
+    /// then not named, unless its picture also starts a frame or more after the file does, where part of what it hides can
+    /// still be shown.</para>
     /// </summary>
     private async Task<HiddenStarts> HiddenStartsAsync(
-        IReadOnlyList<string> inputPaths, bool holdsASilentStretch, CancellationToken ct)
+        IReadOnlyList<string> inputPaths, string outFull, CancellationToken ct)
     {
+        var holdsASilentStretch = HoldsASilentStretch(outFull);
+        var canHide = SplitArgsBuilder.HidesHiddenFootage(Path.GetExtension(outFull));
+        var keepsTimes = false;
         var inpoints = new TimeSpan?[inputPaths.Count];
         var hiding = new List<int>();
         var unjoined = new List<int>();
@@ -431,7 +440,7 @@ public sealed class JoinEngine : IJoinEngine
         var matroskaRefuses = false;
         if (_heads is null)
         {
-            return new HiddenStarts(inpoints, hiding, unjoined, gapped, extraTracks, soundEnded, matroskaRefuses);
+            return new HiddenStarts(inpoints, hiding, unjoined, gapped, extraTracks, soundEnded, matroskaRefuses, keepsTimes);
         }
 
         for (var i = 0; i < inputPaths.Count; i++)
@@ -461,7 +470,14 @@ public sealed class JoinEngine : IJoinEngine
                 continue;
             }
 
-            if (SplitArgsBuilder.HidesPicturesBeforeItsStart(info, head.FirstPicture, picture))
+            var hidesPictures = SplitArgsBuilder.HidesPicturesBeforeItsStart(info, head.FirstPicture, picture);
+            if (i == 0)
+            {
+                // Hidden sound alone counts too (a cut on a keyframe), but not an encoder's priming.
+                keepsTimes = canHide && (hidesPictures || head.EarliestPacket < info.StartTime - MediaProbe.HiddenPriming);
+            }
+
+            if (hidesPictures)
             {
                 if (head.LeavesAGap)
                 {
@@ -487,13 +503,21 @@ public sealed class JoinEngine : IJoinEngine
 
             // Named only when the keyframe the clip opens on is itself hidden, a trim. An open-GOP part has pictures before its
             // keyframe and nothing its owner cut away.
-            if (SplitArgsBuilder.HidesPicturesBeforeItsStart(info, head.OpeningPicture, picture))
+            if (SplitArgsBuilder.HidesPicturesBeforeItsStart(info, head.OpeningPicture, picture)
+                && !(i == 0 && keepsTimes && !StartsLate(info, picture)))
             {
                 hiding.Add(i + 1);
             }
         }
 
-        return new HiddenStarts(inpoints, hiding, unjoined, gapped, extraTracks, soundEnded, matroskaRefuses);
+        return new HiddenStarts(inpoints, hiding, unjoined, gapped, extraTracks, soundEnded, matroskaRefuses, keepsTimes);
+    }
+
+    /// <summary>True when the picture starts a frame or more after its file does (an empty edit delays it).</summary>
+    private static bool StartsLate(MediaInfo info, StreamInfo picture)
+    {
+        var frame = TimeSpan.FromSeconds(picture.FrameRate is > 0 and var fps ? 1 / fps : 0.04);
+        return (picture.StartTime ?? info.StartTime) - info.StartTime >= frame;
     }
 
     /// <summary>The main picture: the largest that is not a cover picture. A cover or a small thumbnail track can be listed first.</summary>
@@ -547,9 +571,10 @@ public sealed class JoinEngine : IJoinEngine
     /// <param name="ExtraTracks">True when a clip has a track that is neither a picture nor sound.</param>
     /// <param name="SoundEnded">True when a sound track of such a clip ended before its picture starts.</param>
     /// <param name="MatroskaRefuses">True when such a clip has uncompressed sound that Matroska does not take.</param>
+    /// <param name="KeepsTimes">True when the times are copied as they are, so the first clip's hidden footage stays hidden.</param>
     private sealed record HiddenStarts(
         TimeSpan?[] Inpoints, List<int> Hiding, List<int> Unjoined, int Gapped, bool ExtraTracks, bool SoundEnded,
-        bool MatroskaRefuses);
+        bool MatroskaRefuses, bool KeepsTimes);
 
     /// <summary>The uncompressed formats ffmpeg writes into Matroska; it refuses others, such as pcm_f32be and pcm_s8.</summary>
     private static readonly HashSet<string> MatroskaPcm = new(StringComparer.OrdinalIgnoreCase)
@@ -606,7 +631,7 @@ public sealed class JoinEngine : IJoinEngine
         var named = clips.Count == 1
             ? $"Clip {clips[0]} shows footage its own file hides before its start."
             : $"Clips {string.Join(", ", clips.Take(clips.Count - 1))} and {clips[^1]} show footage their own files hide before their start.";
-        return named + " Joining without re-encoding does not hide it.";
+        return named + " This join does not hide it.";
     }
 
     /// <summary>
