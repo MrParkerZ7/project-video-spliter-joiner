@@ -8,6 +8,11 @@ goal; `0.1.0` is the first end-to-end, shippable cut.
 ## [Unreleased]
 
 ### Fixed
+- **A join says when a joint may show broken pictures.** Some videos start with pictures that need footage the file does not
+  hold before them: parts of many H.265 files and some H.264 and MPEG ones, as another tool's lossless cut or a split `.ts`
+  writes them, and recordings that begin in the middle of a stream. Joined after a different clip they showed broken pictures,
+  and the join was reported done with no word about it. The result now names such a clip and says the joint may show some,
+  unless the clip ahead of it is the part it was cut after.
 - **A video whose cover picture is stored before it is cut on keyframes.** Some `.wmv` and `.mp4` files store their cover art ahead of
   the video. The app took the cover for the video: it found no keyframes, so no cut could snap to one, and a part you picked could
   start or end in the wrong place. Such a file is now cut like any other, and the screens name its video, not its cover.

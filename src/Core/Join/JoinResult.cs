@@ -16,8 +16,8 @@ namespace VideoSplitJoiner.Core.Join;
 /// <param name="LogFilePath">Saved full-log path when an ffmpeg run failed; otherwise null.</param>
 /// <param name="FullStdErr">Complete stderr of the failed ffmpeg run; otherwise null.</param>
 /// <param name="Warning">
-/// On success, what there is to say about the result: the clips whose hidden start it shows (T-347), and an earlier output that
-/// could not be deleted and where it is; otherwise null.
+/// On success, what there is to say about the result: the clips whose hidden start it shows (T-347), those whose joint may show
+/// broken pictures (T-354), and an earlier output that could not be deleted and where it is; otherwise null.
 /// </param>
 public sealed record JoinResult(
     bool Success,

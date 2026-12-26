@@ -13,6 +13,19 @@ internal enum H264PictureKind
     NonIdr,
 }
 
+/// <summary>How a picture is coded, as far as a Join asks of it (T-354): from itself, from earlier pictures, or from both sides.</summary>
+internal enum PictureCoding
+{
+    /// <summary>An I picture: it needs no other.</summary>
+    Intra,
+
+    /// <summary>A P picture, or one of its kind.</summary>
+    Predicted,
+
+    /// <summary>A B picture: a leading one, shown before its keyframe, is one.</summary>
+    Bidirectional,
+}
+
 /// <summary>
 /// Reads the kind of the first picture of one H.264 packet from its bytes (T-223, SPEC-001 I70). A keyframe flag is not enough
 /// to cut at: ffmpeg's parser also flags a non-IDR I-frame with a recovery-point SEI (what x264 <c>open-gop=1</c> writes for every
@@ -119,20 +132,56 @@ internal static class H264Packet
     /// </summary>
     internal static H264PictureKind FirstPictureKind(ReadOnlySpan<byte> data, int nalLengthSize, long packetSize)
     {
+        var at = FirstPictureAt(data, nalLengthSize, packetSize);
+        return at < 0 ? H264PictureKind.Unknown : PictureOf(data[at]) ?? H264PictureKind.Unknown;
+    }
+
+    /// <summary>
+    /// How the first slice of a packet's first picture is coded, by the <c>slice_type</c> of its header (T-354); null where
+    /// <see cref="FirstPictureKind"/> would say Unknown, or the header is cut short. The framing is told as there.
+    /// </summary>
+    internal static PictureCoding? FirstSliceCoding(ReadOnlySpan<byte> data, int nalLengthSize, long packetSize)
+    {
+        const int headerBytesRead = 16;
+        var at = FirstPictureAt(data, nalLengthSize, packetSize);
+        if (at < 0)
+        {
+            return null;
+        }
+
+        // slice_header: first_mb_in_slice ue(v), then slice_type ue(v), behind the unit's header byte.
+        var bits = Unescape(data.Slice(at + 1, Math.Min(headerBytesRead, data.Length - at - 1)));
+        var bit = 0;
+        if (ExpGolomb(bits, ref bit) is null || ExpGolomb(bits, ref bit) is not { } type)
+        {
+            return null;
+        }
+
+        return (type % 5) switch
+        {
+            0 or 3 => PictureCoding.Predicted,
+            1 => PictureCoding.Bidirectional,
+            _ => PictureCoding.Intra,
+        };
+    }
+
+    /// <summary>Where the header byte of the first slice unit is, or -1 where no picture can be read.</summary>
+    private static int FirstPictureAt(ReadOnlySpan<byte> data, int nalLengthSize, long packetSize)
+    {
         if (data.Length == 0 || packetSize < data.Length)
         {
-            return H264PictureKind.Unknown; // the declared size cannot be smaller than what was read
+            return -1; // the declared size cannot be smaller than what was read
         }
 
         return nalLengthSize switch
         {
             0 => WalkAnnexB(data),
             >= 1 and <= 4 => WalkLengthPrefixed(data, nalLengthSize, packetSize),
-            _ => H264PictureKind.Unknown,
+            _ => -1,
         };
     }
 
-    private static H264PictureKind WalkLengthPrefixed(ReadOnlySpan<byte> data, int lengthSize, long packetSize)
+    private static int WalkLengthPrefixed(ReadOnlySpan<byte> data, int lengthSize, long packetSize)
     {
         long pos = 0;
         while (pos + lengthSize + 1 <= data.Length)
@@ -145,47 +194,45 @@ internal static class H264Packet
 
             if (length < 2 || pos + lengthSize + length > packetSize)
             {
-                return H264PictureKind.Unknown; // a unit has a header and a payload, and it lies inside the packet
+                return -1; // a unit has a header and a payload, and it lies inside the packet
             }
 
             var header = data[(int)pos + lengthSize];
-            var picture = PictureOf(header);
-            if (picture is not null)
+            if (PictureOf(header) is not null)
             {
-                return picture.Value;
+                return (int)pos + lengthSize;
             }
 
             if (!IsSkippable(header) || pos + lengthSize + length > data.Length)
             {
-                return H264PictureKind.Unknown; // not a unit this walk steps over, or one that runs past what was read
+                return -1; // not a unit this walk steps over, or one that runs past what was read
             }
 
             pos += lengthSize + length;
         }
 
-        return H264PictureKind.Unknown;
+        return -1;
     }
 
-    private static H264PictureKind WalkAnnexB(ReadOnlySpan<byte> data)
+    private static int WalkAnnexB(ReadOnlySpan<byte> data)
     {
         var pos = StartCodeEnd(data, 0, requireAtStart: true);
         while (pos >= 0 && pos < data.Length)
         {
-            var picture = PictureOf(data[pos]);
-            if (picture is not null)
+            if (PictureOf(data[pos]) is not null)
             {
-                return picture.Value;
+                return pos;
             }
 
             if (!IsSkippable(data[pos]))
             {
-                return H264PictureKind.Unknown;
+                return -1;
             }
 
             pos = StartCodeEnd(data, pos + 1, requireAtStart: false);
         }
 
-        return H264PictureKind.Unknown;
+        return -1;
     }
 
     private const int Sei = 6;
@@ -322,16 +369,24 @@ internal static class H264Packet
     /// <summary>The first unsigned Exp-Golomb number (<c>ue(v)</c>) of <paramref name="bits"/>, or null when it does not fit.</summary>
     private static int? ExpGolomb(ReadOnlySpan<byte> bits)
     {
+        var bit = 0;
+        return ExpGolomb(bits, ref bit);
+    }
+
+    /// <summary>The <c>ue(v)</c> number that starts at bit <paramref name="bit"/>, which is moved past it; null when it does not fit.</summary>
+    private static int? ExpGolomb(ReadOnlySpan<byte> bits, ref int bit)
+    {
         static int Bit(ReadOnlySpan<byte> from, int i) => (from[i / 8] >> (7 - (i % 8))) & 1;
 
         var total = bits.Length * 8;
+        var from = bit;
         var zeros = 0;
-        while (zeros < total && Bit(bits, zeros) == 0)
+        while (from + zeros < total && Bit(bits, from + zeros) == 0)
         {
             zeros++;
         }
 
-        if (zeros > 24 || (2 * zeros) + 1 > total)
+        if (zeros > 24 || from + (2 * zeros) + 1 > total)
         {
             return null;
         }
@@ -339,9 +394,10 @@ internal static class H264Packet
         var value = 0;
         for (var i = 0; i < zeros; i++)
         {
-            value = (value << 1) | Bit(bits, zeros + 1 + i);
+            value = (value << 1) | Bit(bits, from + zeros + 1 + i);
         }
 
+        bit = from + (2 * zeros) + 1;
         return (1 << zeros) - 1 + value;
     }
 

@@ -36,3 +36,19 @@ public interface ICutKeyframeProbe
     /// </summary>
     Task<CutKeyframe?> GetCutKeyframeAsync(string path, string codec, TimeSpan keyframe, CancellationToken ct = default);
 }
+
+/// <summary>
+/// The question a Join asks of each clip it puts after another (T-354, SPEC-003 I39): do its first pictures need pictures from before
+/// it? <see cref="MediaProbe"/> implements it, and a probe that does not leaves the join saying nothing of it.
+/// </summary>
+public interface IOpeningKeyframeProbe
+{
+    /// <summary>
+    /// True when the file opens in the middle of a group by the first two packets of its video stream
+    /// <paramref name="videoStreamIndex"/>: an open group whose pictures shown before the opening keyframe are stored after it, a
+    /// keyframe that is only a recovery point, or a first picture that is no keyframe and is coded from others. False when nothing
+    /// of it needs what came before. Null for a codec not in <see cref="CutKeyframes"/>, or when it cannot be said; never an error
+    /// but the caller's own cancellation. Reads the start of the file only.
+    /// </summary>
+    Task<bool?> OpensMidGroupAsync(string path, int videoStreamIndex, string codec, CancellationToken ct = default);
+}

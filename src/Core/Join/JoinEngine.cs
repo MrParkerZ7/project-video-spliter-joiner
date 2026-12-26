@@ -45,6 +45,7 @@ public sealed class JoinEngine : IJoinEngine
     private readonly IFfmpegRunner _runner;
     private readonly IMediaProbe _probe;
     private readonly IClipHeadProbe? _heads;
+    private readonly IOpeningKeyframeProbe? _openings;
     private readonly ErrorLogWriter _logWriter;
 
     /// <summary>How the temp sweep and a refused last step wait between tries (T-295, T-304); a test replaces it.</summary>
@@ -68,6 +69,7 @@ public sealed class JoinEngine : IJoinEngine
         _runner = runner ?? throw new ArgumentNullException(nameof(runner));
         _probe = probe ?? throw new ArgumentNullException(nameof(probe));
         _heads = probe as IClipHeadProbe; // MediaProbe is one; a probe that is not leaves the list without inpoints
+        _openings = probe as IOpeningKeyframeProbe; // and one that cannot say how a clip opens leaves the result without that note
         _logWriter = logWriter ?? throw new ArgumentNullException(nameof(logWriter));
     }
 
@@ -218,6 +220,8 @@ public sealed class JoinEngine : IJoinEngine
                 }));
             }
 
+            var midGroup = await MidGroupStartsAsync(req.InputPaths, ct).ConfigureAwait(false);
+
             var listBody = JoinArgsBuilder.RenderConcatList(req.InputPaths, inpoints);
             await File.WriteAllTextAsync(listFile, listBody, ct).ConfigureAwait(false);
 
@@ -291,7 +295,10 @@ public sealed class JoinEngine : IJoinEngine
 
             progress?.Report(1.0);
             status?.Report(new OperationStatus("Done", null, 1.0));
-            var notes = new[] { HiddenStartNote(hiding), DataTrackNote(data.Dropped), SpareTracksNote(data.OwnTracks), warning }
+            var notes = new[]
+                {
+                    HiddenStartNote(hiding), MidGroupNote(midGroup), DataTrackNote(data.Dropped), SpareTracksNote(data.OwnTracks), warning,
+                }
                 .Where(n => n is not null)
                 .ToList();
             return JoinResult.Ok(name, notes.Count == 0 ? null : string.Join(" ", notes));
@@ -440,10 +447,7 @@ public sealed class JoinEngine : IJoinEngine
                 continue;
             }
 
-            // The main picture: the largest that is not a cover picture. A cover or a small thumbnail track can be listed first.
-            var picture = info.VideoStreams
-                .Where(v => !v.IsCoverPicture)
-                .MaxBy(v => (long)(v.Width ?? 0) * (v.Height ?? 0));
+            var picture = MainPicture(info);
             // Uncompressed sound has no way to hold a silent stretch in an MP4 or MOV: the muxer writes its samples end to end,
             // so a stretch without them moves everything after it earlier.
             var uncompressed = info.AudioStreams
@@ -491,6 +495,49 @@ public sealed class JoinEngine : IJoinEngine
 
         return new HiddenStarts(inpoints, hiding, unjoined, gapped, extraTracks, soundEnded, matroskaRefuses);
     }
+
+    /// <summary>The main picture: the largest that is not a cover picture. A cover or a small thumbnail track can be listed first.</summary>
+    private static StreamInfo? MainPicture(MediaInfo info) =>
+        info.VideoStreams
+            .Where(v => !v.IsCoverPicture)
+            .MaxBy(v => (long)(v.Width ?? 0) * (v.Height ?? 0));
+
+    /// <summary>
+    /// T-354: the numbers (from 1) of the clips after the first that open in the middle of a group (an open GOP, as a part split
+    /// from an x265 file has): their first pictures need pictures of the video they were cut from. A copy keeps them, and the decoder
+    /// reads them against the clip ahead of them in this join. Nothing drops them, since a join of the parts in order needs them. A
+    /// clip that cannot be read is not named.
+    /// </summary>
+    private async Task<List<int>> MidGroupStartsAsync(IReadOnlyList<string> inputPaths, CancellationToken ct)
+    {
+        var midGroup = new List<int>();
+        if (_openings is null)
+        {
+            return midGroup;
+        }
+
+        for (var i = 1; i < inputPaths.Count; i++)
+        {
+            if (await _probe.ProbeAsync(inputPaths[i], ct).ConfigureAwait(false) is ProbeResult.ProbeSucceeded { Info: var info }
+                && MainPicture(info) is { } picture
+                && await _openings.OpensMidGroupAsync(inputPaths[i], picture.Index, picture.CodecName, ct).ConfigureAwait(false) == true)
+            {
+                midGroup.Add(i + 1);
+            }
+        }
+
+        return midGroup;
+    }
+
+    private static string? MidGroupNote(IReadOnlyList<int> clips) =>
+        clips.Count switch
+        {
+            0 => null,
+            1 => $"Clip {clips[0]} opens on pictures that need what came before them in the video it was cut from. "
+                + "Unless the clip ahead of it here is that part, the joint may show a few broken pictures.",
+            _ => $"{ClipNames(clips)} open on pictures that need what came before them in the videos they were cut from. "
+                + "Unless the clip ahead of each here is that part, the joints may show a few broken pictures.",
+        };
 
     /// <summary>What <see cref="HiddenStartsAsync"/> found in the clips of a join.</summary>
     /// <param name="Inpoints">One per input, null for a clip as it is.</param>

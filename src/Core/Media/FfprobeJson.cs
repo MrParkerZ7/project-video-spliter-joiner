@@ -145,6 +145,10 @@ internal sealed class FfprobeNalFraming
 
     [JsonPropertyName("nal_length_size")]
     public string? NalLengthSize { get; set; }
+
+    // The stream's extradata as ffprobe's -show_data hex dump; only the opening read asks for it, for HEVC's framing (T-354).
+    [JsonPropertyName("extradata")]
+    public string? Extradata { get; set; }
 }
 
 internal sealed class FfprobePacket

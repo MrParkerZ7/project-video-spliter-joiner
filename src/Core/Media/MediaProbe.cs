@@ -68,7 +68,7 @@ public interface IMediaProbe
 public sealed record KeyframeScanCall(Task<IReadOnlyList<TimeSpan>> Keyframes, Task Ended);
 
 /// <inheritdoc cref="IMediaProbe" />
-public sealed class MediaProbe : IMediaProbe, IVideoFrameProbe, ISeekLandingProbe, IHeadKeyframeProbe, IClipHeadProbe, ISoundPacketProbe, IKeyframePacketProbe, IHiddenEdgesProbe, ICutKeyframeProbe
+public sealed class MediaProbe : IMediaProbe, IVideoFrameProbe, ISeekLandingProbe, IHeadKeyframeProbe, IClipHeadProbe, ISoundPacketProbe, IKeyframePacketProbe, IHiddenEdgesProbe, ICutKeyframeProbe, IOpeningKeyframeProbe
 {
     /// <summary>
     /// The picture, for every read of its packets: the first video stream that is not a cover picture (ffmpeg's <c>V</c>). ffprobe's
@@ -1146,10 +1146,16 @@ public sealed class MediaProbe : IMediaProbe, IVideoFrameProbe, ISeekLandingProb
             return null;
         }
 
+        return KindOf(codec, packet);
+    }
+
+    /// <summary>What a keyframe packet of <paramref name="codec"/> is by its bytes and the packet stored after it; null when it cannot be said.</summary>
+    private static CutKeyframe? KindOf(string codec, (byte[] Data, int? NalLengthSize, long Size, byte[] Next) packet)
+    {
         if (!string.Equals(codec, "h264", StringComparison.OrdinalIgnoreCase))
         {
             var open = string.Equals(codec, "hevc", StringComparison.OrdinalIgnoreCase)
-                ? HevcPacket.IsOpen(packet.Data, packet.Next)
+                ? HevcPacket.IsOpen(packet.Data, packet.Next, packet.NalLengthSize ?? 0)
                 : MpegGroupHeader.IsOpen(packet.Data, packet.Next, codec);
             return open switch
             {
@@ -1172,6 +1178,147 @@ public sealed class MediaProbe : IMediaProbe, IVideoFrameProbe, ISeekLandingProb
                 : CutKeyframe.Open,
             _ => null,
         };
+    }
+
+    /// <inheritdoc />
+    public async Task<bool?> OpensMidGroupAsync(string path, int videoStreamIndex, string codec, CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(path) || !File.Exists(path) || videoStreamIndex < 0 || !CutKeyframes.Reads(codec))
+        {
+            return null;
+        }
+
+        // The first two packets of the picture, with no seek: what the file opens on and the picture stored after it.
+        var args = FfmpegArgs.ForFfprobe()
+            .Raw(
+                "-v", "error",
+                "-select_streams", videoStreamIndex.ToString(CultureInfo.InvariantCulture),
+                "-read_intervals", "%+#2",
+                "-show_entries", "packet=pts_time,dts_time,flags,size,data:stream=is_avc,nal_length_size,extradata",
+                "-show_data",
+                "-print_format", "json")
+            .WithPresentationTimes(path)
+            .Input(path);
+
+        FfprobePacketsRoot? root;
+        try
+        {
+            root = JsonDeserialize<FfprobePacketsRoot>(await _ffprobe.RunJsonAsync(args, ct).ConfigureAwait(false));
+        }
+        catch (Exception ex) when (ex is FfprobeException or JsonException)
+        {
+            return null;
+        }
+
+        if (root?.Packets is not { Count: > 0 } packets
+            || !long.TryParse(packets[0].Size, NumberStyles.None, CultureInfo.InvariantCulture, out var size))
+        {
+            return null;
+        }
+
+        var next = packets.Count > 1 ? packets[1] : null;
+        var hevc = string.Equals(codec, "hevc", StringComparison.OrdinalIgnoreCase);
+        var h264 = string.Equals(codec, "h264", StringComparison.OrdinalIgnoreCase);
+        var framing = hevc ? HevcLengthSize(root) : NalLengthSize(root);
+        var first = PacketBytes(packets[0]);
+
+        if (!IsKeyframeFlag(packets[0].Flags))
+        {
+            // A file that starts between keyframes (the tail of a capture): a picture coded from others has none of them here.
+            var coding = h264
+                ? framing is { } lengths ? H264Packet.FirstSliceCoding(first, lengths, size) : null
+                : hevc ? HevcPacket.Coding(first, framing ?? 0) : MpegGroupHeader.Coding(first, codec);
+            return coding is null ? null : coding != PictureCoding.Intra;
+        }
+
+        var following = PacketBytes(next);
+        var kind = KindOf(codec, (first, framing, size, following));
+        var mpeg12 = string.Equals(codec, "mpeg1video", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(codec, "mpeg2video", StringComparison.OrdinalIgnoreCase);
+        if (mpeg12 && kind != CutKeyframe.Clean)
+        {
+            // MPEG-1 and MPEG-2's group header is optional, and a B picture stored right behind an I picture is shown before it.
+            var behind = MpegGroupHeader.Coding(following, codec);
+            return behind is null && kind is null ? null : behind == PictureCoding.Bidirectional;
+        }
+
+        if (kind != CutKeyframe.Open)
+        {
+            return kind is null ? null : kind == CutKeyframe.Recovery;
+        }
+
+        // An open group costs something only where a picture shown before the keyframe is in the file: the app's own MP4 and
+        // Matroska parts hold none (T-372). HEVC's and MPEG-4's reading has already seen one stored next.
+        return !h264 || (next is not null && IsLeading(packets[0], next, following, framing));
+    }
+
+    /// <summary>
+    /// Whether the H.264 picture stored after a keyframe is shown before it. Its time says so where it is the earlier one. Where
+    /// the times cannot tell the order shown (none, no decoding time beside them, or each one its decoding time, as an AVI copied
+    /// into an MP4 or Matroska file holds them), a B picture stored next is taken for a leading one.
+    /// </summary>
+    private static bool IsLeading(FfprobePacket keyframe, FfprobePacket next, byte[] bytes, int? framing)
+    {
+        var timed = TryParseSeconds(keyframe.PtsTime, out var opening) & TryParseSeconds(next.PtsTime, out var after);
+        if (timed && after <= opening)
+        {
+            return true;
+        }
+
+        var ordered = timed
+            && TryParseSeconds(keyframe.DtsTime, out var decoded)
+            && TryParseSeconds(next.DtsTime, out var decodedNext)
+            && !(decoded == opening && decodedNext == after);
+        return !ordered
+            && framing is { } lengths
+            && long.TryParse(next.Size, NumberStyles.None, CultureInfo.InvariantCulture, out var size)
+            && H264Packet.FirstSliceCoding(bytes, lengths, size) == PictureCoding.Bidirectional;
+    }
+
+    /// <summary>The leading bytes of a packet read with <c>-show_data</c>; empty when there is none.</summary>
+    private static byte[] PacketBytes(FfprobePacket? packet) =>
+        H264Packet.BytesFromHexDump(packet?.Data, KeyframeBytesRead) ?? Array.Empty<byte>();
+
+    /// <summary>An H.264 stream's framing by <c>is_avc</c> and <c>nal_length_size</c>: the bytes of a unit's length, 0 for start codes, null when not said.</summary>
+    private static int? NalLengthSize(FfprobePacketsRoot root)
+    {
+        if (root.Streams is not { Count: > 0 } streams)
+        {
+            return null;
+        }
+
+        var framing = streams[0];
+        if (framing.IsAvc == "false")
+        {
+            return 0;
+        }
+
+        return framing.IsAvc == "true"
+            && int.TryParse(framing.NalLengthSize, NumberStyles.None, CultureInfo.InvariantCulture, out var n)
+            && n is >= 1 and <= 4
+                ? n
+                : null;
+    }
+
+    /// <summary>
+    /// An HEVC stream's framing by its extradata (T-354): an hvcC record (version 1) says how many bytes each unit's length takes;
+    /// anything else starts with start codes (0). Null when there is no extradata to say.
+    /// </summary>
+    private static int? HevcLengthSize(FfprobePacketsRoot root)
+    {
+        const int lengthSizeAt = 21;
+        if (root.Streams is not { Count: > 0 } streams
+            || H264Packet.BytesFromHexDump(streams[0].Extradata, lengthSizeAt + 1) is not { } extradata)
+        {
+            return null;
+        }
+
+        if (extradata[0] != 1)
+        {
+            return 0;
+        }
+
+        return extradata.Length > lengthSizeAt ? (extradata[lengthSizeAt] & 3) + 1 : null;
     }
 
     /// <summary>The most packets read for the keyframe of a file whose packets carry no time to walk by.</summary>
@@ -1276,34 +1423,16 @@ public sealed class MediaProbe : IMediaProbe, IVideoFrameProbe, ISeekLandingProb
         }
 
         var packet = root.Packets[index];
-        var next = index + 1 < root.Packets.Count
-            ? H264Packet.BytesFromHexDump(root.Packets[index + 1].Data, KeyframeBytesRead) ?? Array.Empty<byte>()
-            : Array.Empty<byte>();
+        var next = PacketBytes(index + 1 < root.Packets.Count ? root.Packets[index + 1] : null);
 
         // The packet's framing comes from the stream (is_avc, nal_length_size) and its size from the packet: the bytes are read in
         // that one framing only, with every length held against the size (H264Packet). A stream that says neither is no answer.
-        int? lengthSize = null;
-        if (root.Streams is { Count: > 0 } streams)
-        {
-            var framing = streams[0];
-            if (framing.IsAvc == "false")
-            {
-                lengthSize = 0;
-            }
-            else if (framing.IsAvc == "true"
-                     && int.TryParse(framing.NalLengthSize, NumberStyles.None, CultureInfo.InvariantCulture, out var n)
-                     && n is >= 1 and <= 4)
-            {
-                lengthSize = n;
-            }
-        }
-
         if (!long.TryParse(packet.Size, NumberStyles.None, CultureInfo.InvariantCulture, out var packetSize))
         {
             return null;
         }
 
-        return (H264Packet.BytesFromHexDump(packet.Data, KeyframeBytesRead) ?? Array.Empty<byte>(), lengthSize, packetSize, next);
+        return (PacketBytes(packet), NalLengthSize(root), packetSize, next);
     }
 
     // T-305: most files have their second keyframe within a few seconds, and 30 s of a 4K file is hundreds of megabytes.

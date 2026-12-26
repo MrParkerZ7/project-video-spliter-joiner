@@ -67,6 +67,50 @@ internal static class MpegGroupHeader
         return ((keyframe[picture + 4] << 2) | (keyframe[picture + 5] >> 6)) > 0;
     }
 
+    /// <summary>
+    /// How the first picture of a packet is coded (T-354): MPEG-1 and MPEG-2 by <c>picture_coding_type</c>, MPEG-4 part 2 by
+    /// <c>vop_coding_type</c>; null for another codec or when no picture header is reached.
+    /// </summary>
+    internal static PictureCoding? Coding(ReadOnlySpan<byte> data, string codec)
+    {
+        if (string.Equals(codec, "mpeg4", StringComparison.OrdinalIgnoreCase))
+        {
+            var vop = StartCode(data, Mpeg4Picture, null);
+            if (vop < 0 || vop + 4 >= data.Length)
+            {
+                return null;
+            }
+
+            return (data[vop + 4] >> 6) switch
+            {
+                0 => PictureCoding.Intra,
+                BPicture => PictureCoding.Bidirectional,
+                _ => PictureCoding.Predicted,
+            };
+        }
+
+        if (!string.Equals(codec, "mpeg1video", StringComparison.OrdinalIgnoreCase)
+            && !string.Equals(codec, "mpeg2video", StringComparison.OrdinalIgnoreCase))
+        {
+            return null;
+        }
+
+        var picture = StartCode(data, MpegPicture, null);
+        if (picture < 0 || picture + 5 >= data.Length)
+        {
+            return null;
+        }
+
+        // temporal_reference is 10 bits, then picture_coding_type: 1 I, 2 P, 3 B.
+        return ((data[picture + 5] >> 3) & 7) switch
+        {
+            1 => PictureCoding.Intra,
+            2 => PictureCoding.Predicted,
+            3 => PictureCoding.Bidirectional,
+            _ => null,
+        };
+    }
+
     /// <summary>Where the first start code of <paramref name="code"/> begins, or -1: none, or a <paramref name="stopAt"/> code comes first.</summary>
     private static int StartCode(ReadOnlySpan<byte> data, byte code, byte? stopAt)
     {
