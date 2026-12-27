@@ -8,6 +8,10 @@ goal; `0.1.0` is the first end-to-end, shippable cut.
 ## [Unreleased]
 
 ### Fixed
+- **A recording that was never finished can be split.** An AVI left behind by a recorder that was stopped or crashed showed no
+  length and could not be split, and one written to a pipe showed hours for a few seconds. The app now reads such a file's length
+  from its contents: the timeline and the preview work as for any video, and a join puts the next clip right after it. Loading one
+  takes longer, since the whole file has to be read to find its length.
 - **A `.ts` with long still stretches is split where you cut.** A screen or camera recording saved as `.ts` or `.m2ts`, where the
   picture stands still for over 10 seconds at a time: a part held only a few pictures of the wrong stretch, or two or three
   stretches, and the split still said it was done; other parts, and a split into all of them, failed. Each part now holds its own

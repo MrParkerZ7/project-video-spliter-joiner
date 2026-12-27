@@ -166,6 +166,10 @@ internal sealed class FfprobePacket
     [JsonPropertyName("dts_time")]
     public string? DtsTime { get; set; }
 
+    // How long the packet lasts; only the length read of a never-finished AVI asks for it (T-380).
+    [JsonPropertyName("duration_time")]
+    public string? DurationTime { get; set; }
+
     // ffprobe prints packet flags as a fixed-width string, e.g. "K__" for a keyframe,
     // "___" for a non-keyframe. The 'K' marker (any position) means keyframe.
     [JsonPropertyName("flags")]

@@ -90,7 +90,8 @@ public sealed class PreviewTimeline
 
     /// <summary>
     /// Take the newly opened file's figures. <paramref name="writer"/> is the container's <c>encoder</c> tag,
-    /// <paramref name="container"/> its format name (<c>mpegts</c>).
+    /// <paramref name="container"/> its format name (<c>mpegts</c>). <paramref name="readLength"/> (T-380) is the length read from the
+    /// packets of a file whose header cannot state it: it is the timeline's, and none of the header's lengths is used.
     /// </summary>
     public void Open(
         TimeSpan? naturalDuration,
@@ -98,10 +99,23 @@ public sealed class PreviewTimeline
         TimeSpan containerDuration,
         IEnumerable<PreviewStream> streams,
         string? writer = null,
-        string? container = null)
+        string? container = null,
+        TimeSpan? readLength = null)
     {
         var byFfmpeg = writer?.StartsWith("Lavf", StringComparison.OrdinalIgnoreCase) == true;
         Reset();
+        if (readLength is { } read)
+        {
+            Duration = read;
+            if (streams.FirstOrDefault(IsPicture) is { } moving)
+            {
+                _frame = FrameOf(moving);
+                _endOfPicture = read;
+            }
+
+            return;
+        }
+
         Duration = naturalDuration;
         _start = MediaInfo.TimelineStartOf(container, containerStart);
 
@@ -118,13 +132,13 @@ public sealed class PreviewTimeline
         }
 
         var all = streams.ToList();
-        var picture = all.FirstOrDefault(s => IsKind(s, "video") && (s.Disposition & StillPictureDispositions) == 0);
+        var picture = all.FirstOrDefault(IsPicture);
         if (picture is null)
         {
             return;
         }
 
-        _frame = TimeSpan.FromSeconds(1 / (picture.Fps > 0 ? picture.Fps : 30));
+        _frame = FrameOf(picture);
         var pictureStreamEnd = EndOf(picture, byFfmpeg);
 
         // T-312: FFME seeks an MP4 or MKV by itself and stops short of the last frame there too, as it does on a transport
@@ -259,6 +273,11 @@ public sealed class PreviewTimeline
         var position = elementPosition - _start;
         return position > TimeSpan.Zero ? position : TimeSpan.Zero;
     }
+
+    private static bool IsPicture(PreviewStream stream) =>
+        IsKind(stream, "video") && (stream.Disposition & StillPictureDispositions) == 0;
+
+    private static TimeSpan FrameOf(PreviewStream picture) => TimeSpan.FromSeconds(1 / (picture.Fps > 0 ? picture.Fps : 30));
 
     private static bool IsKind(PreviewStream stream, string kind) =>
         string.Equals(stream.Kind, kind, StringComparison.OrdinalIgnoreCase);

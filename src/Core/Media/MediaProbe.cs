@@ -68,7 +68,7 @@ public interface IMediaProbe
 public sealed record KeyframeScanCall(Task<IReadOnlyList<TimeSpan>> Keyframes, Task Ended);
 
 /// <inheritdoc cref="IMediaProbe" />
-public sealed class MediaProbe : IMediaProbe, IVideoFrameProbe, ISeekLandingProbe, IHeadKeyframeProbe, IClipHeadProbe, ISoundPacketProbe, IKeyframePacketProbe, IHiddenEdgesProbe, ICutKeyframeProbe, IOpeningKeyframeProbe
+public sealed class MediaProbe : IMediaProbe, IReadLengthProbe, IVideoFrameProbe, ISeekLandingProbe, IHeadKeyframeProbe, IClipHeadProbe, ISoundPacketProbe, IKeyframePacketProbe, IHiddenEdgesProbe, ICutKeyframeProbe, IOpeningKeyframeProbe
 {
     /// <summary>
     /// The picture, for every read of its packets: the first video stream that is not a cover picture (ffmpeg's <c>V</c>). ffprobe's
@@ -311,8 +311,22 @@ public sealed class MediaProbe : IMediaProbe, IVideoFrameProbe, ISeekLandingProb
         // T-219: the time base of ffmpeg's input -ss (an offset from format.start_time); zero when absent or unparsable.
         var startTime = TryParseSeconds(root.Format?.StartTime, out var st) ? st : TimeSpan.Zero;
 
+        // T-380: an AVI that was never finished states no length, or a wrong one; one that states none at all is read the same way.
+        var lengthFromPackets = container == "avi" && (duration <= TimeSpan.Zero || AviHeader.NeverFinished(path));
+        if (lengthFromPackets)
+        {
+            if (await ReadLengthFromPacketsAsync(path, startTime, ct).ConfigureAwait(false) is not { } read)
+            {
+                return ProbeResult.Failure(
+                    $"'{path}' is a recording that was never finished, and its length could not be read from it.");
+            }
+
+            duration = read;
+        }
+
         var info2 = new MediaInfo(
-            duration, container, video.AsReadOnly(), audio.AsReadOnly(), startTime, extraStreams, unreadable.AsReadOnly(), others.AsReadOnly());
+            duration, container, video.AsReadOnly(), audio.AsReadOnly(), startTime, extraStreams, unreadable.AsReadOnly(), others.AsReadOnly(),
+            LengthFromPackets: lengthFromPackets);
         var success = new ProbeResult.ProbeSucceeded(info2);
         if (hasKey)
         {
@@ -320,6 +334,63 @@ public sealed class MediaProbe : IMediaProbe, IVideoFrameProbe, ISeekLandingProb
         }
 
         return success;
+    }
+
+    /// <summary>
+    /// T-380: how long the file is by its packets: the last moment a packet of any stream reaches (its presentation time, else its
+    /// decoding time, plus its length), counted from <paramref name="startTime"/>. A demux-level read of the whole file, since such a
+    /// file has no index to seek by. Null when ffprobe cannot read it or no packet ends after the start.
+    /// </summary>
+    private async Task<TimeSpan?> ReadLengthFromPacketsAsync(string path, TimeSpan startTime, CancellationToken ct)
+    {
+        var args = FfmpegArgs.ForFfprobe()
+            .Raw("-v", "error", "-show_entries", "packet=pts_time,dts_time,duration_time", "-print_format", "json=compact=1")
+            .Input(path);
+
+        FfprobePacketsRoot? root;
+        try
+        {
+            root = JsonDeserialize<FfprobePacketsRoot>(await _ffprobe.RunJsonAsync(args, ct).ConfigureAwait(false));
+        }
+        catch (Exception ex) when (ex is FfprobeException or JsonException)
+        {
+            return null;
+        }
+
+        var end = TimeSpan.Zero;
+        foreach (var packet in root?.Packets ?? new List<FfprobePacket>())
+        {
+            if (!TryParseSeconds(packet.PtsTime, out var reaches) && !TryParseSeconds(packet.DtsTime, out reaches))
+            {
+                continue;
+            }
+
+            if (TryParseSeconds(packet.DurationTime, out var lasts) && lasts > TimeSpan.Zero)
+            {
+                reaches += lasts;
+            }
+
+            if (reaches > end)
+            {
+                end = reaches;
+            }
+        }
+
+        return end > startTime ? end - startTime : null;
+    }
+
+    /// <inheritdoc />
+    public async Task<TimeSpan?> GetReadLengthAsync(string path, CancellationToken ct = default)
+    {
+        // Off the caller's thread: the player asks from the UI thread. Only an AVI can be one, and its probe is cached.
+        if (!await Task.Run(() => AviHeader.Is(path), ct).ConfigureAwait(false))
+        {
+            return null;
+        }
+
+        return await ProbeAsync(path, ct).ConfigureAwait(false) is ProbeResult.ProbeSucceeded { Info: { LengthFromPackets: true } info }
+            ? info.Duration
+            : null;
     }
 
     /// <inheritdoc />

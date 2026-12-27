@@ -7,6 +7,7 @@ using Unosquare.FFME;
 using Unosquare.FFME.Common;
 using VideoSplitJoiner.Core.Errors;
 using IHeadKeyframeProbe = VideoSplitJoiner.Core.Media.IHeadKeyframeProbe;
+using IReadLengthProbe = VideoSplitJoiner.Core.Media.IReadLengthProbe;
 
 namespace VideoSplitJoiner.App.Media;
 
@@ -35,6 +36,9 @@ public sealed class FfmeMediaPlayer : IMediaPlayer, IReopenTarget
     /// split still runs at full source resolution (it is <c>-c copy</c>, never decoded).
     /// </summary>
     private const int MaxPreviewHeight = 1080;
+
+    // T-380: past this the length read is taking long enough for the file before it to be heard playing on.
+    private static readonly TimeSpan LongLengthRead = TimeSpan.FromMilliseconds(150);
 
     private MediaElement? _element;
     private bool _isPlaying;
@@ -71,6 +75,10 @@ public sealed class FfmeMediaPlayer : IMediaPlayer, IReopenTarget
     private readonly IHeadKeyframeProbe? _keyframes;
     private string? _path;
 
+    // T-380: the length of the file being opened where its header cannot state it (an AVI never finished), else null.
+    private readonly IReadLengthProbe? _lengths;
+    private TimeSpan? _readLength;
+
     // T-198: cancelled when the file is replaced or unloaded, so that the wait for its keyframes does not keep their scan running.
     private CancellationTokenSource _sourceGone = new();
 
@@ -102,10 +110,12 @@ public sealed class FfmeMediaPlayer : IMediaPlayer, IReopenTarget
     /// <summary>
     /// Create an unattached player; call <see cref="Attach"/> once the element exists. <paramref name="keyframes"/> says where
     /// a transport or program stream's first keyframe interval ends (T-305); without it only the first seconds are handled.
+    /// <paramref name="lengths"/> says how long a file is whose header cannot (T-380); without it such a file has no timeline.
     /// </summary>
-    public FfmeMediaPlayer(IHeadKeyframeProbe? keyframes = null)
+    public FfmeMediaPlayer(IHeadKeyframeProbe? keyframes = null, IReadLengthProbe? lengths = null)
     {
         _keyframes = keyframes;
+        _lengths = lengths;
         _reopenGuard = new MediaReopenGuard(this);
         _openGate = new MediaOpenGate(_reopenGuard);
         _openSender = new MediaOpenSender(
@@ -118,8 +128,8 @@ public sealed class FfmeMediaPlayer : IMediaPlayer, IReopenTarget
     }
 
     /// <summary>Create a player already bound to <paramref name="element"/>.</summary>
-    public FfmeMediaPlayer(MediaElement element, IHeadKeyframeProbe? keyframes = null)
-        : this(keyframes)
+    public FfmeMediaPlayer(MediaElement element, IHeadKeyframeProbe? keyframes = null, IReadLengthProbe? lengths = null)
+        : this(keyframes, lengths)
     {
         Attach(element);
     }
@@ -275,6 +285,8 @@ public sealed class FfmeMediaPlayer : IMediaPlayer, IReopenTarget
     {
         try
         {
+            // Before the wait for the element, so that a newer open or an unload meanwhile still supersedes this one.
+            var readLength = await ReadLengthAsync(path).ConfigureAwait(true);
             var decision = await _reopenGuard.WaitUntilReopenableAsync(gen).ConfigureAwait(true);
 
             switch (decision)
@@ -293,6 +305,8 @@ public sealed class FfmeMediaPlayer : IMediaPlayer, IReopenTarget
                     {
                         return;
                     }
+
+                    _readLength = readLength;   // T-380: of the open sent now, whose MediaOpened the gate reports
 
                     // T-131: a UNC path whose SERVER NAME is not a legal URI hostname (a space, as on
                     // many consumer NAS boxes) makes new Uri throw, and the catch below used to surface
@@ -327,6 +341,32 @@ public sealed class FfmeMediaPlayer : IMediaPlayer, IReopenTarget
         catch (Exception ex)
         {
             RaiseFailed(ex.Message);
+        }
+    }
+
+    // T-380: null for every file whose header is to be trusted, for one replaced while it was asked about, and when it cannot be said:
+    // the preview then opens as before. A long read (a large unfinished file not probed yet) pauses the file before it meanwhile.
+    private async Task<TimeSpan?> ReadLengthAsync(string path)
+    {
+        if (_lengths is null)
+        {
+            return null;
+        }
+
+        try
+        {
+            var source = _source;
+            var reading = _lengths.GetReadLengthAsync(path, _sourceGone.Token);
+            if (await Task.WhenAny(reading, Task.Delay(LongLengthRead)).ConfigureAwait(true) != reading && source == _source)
+            {
+                Run(SendPause);
+            }
+
+            return await reading.ConfigureAwait(true);
+        }
+        catch (Exception)
+        {
+            return null;
         }
     }
 
@@ -863,6 +903,12 @@ public sealed class FfmeMediaPlayer : IMediaPlayer, IReopenTarget
             return;
         }
 
+        // T-380: a file whose header states no length, or a wrong one, is given the one read from its packets, or FFME cannot seek it.
+        if (_readLength is { } read && _element is { } element)
+        {
+            FfmeStreamLength.Set(element, read);
+        }
+
         // T-284: FFME's natural duration is the picture's length; the container and stream figures say whether sound runs past it.
         _timeline.Open(
             _element?.NaturalDuration,
@@ -872,7 +918,8 @@ public sealed class FfmeMediaPlayer : IMediaPlayer, IReopenTarget
                 s.CodecTypeName, s.StartTime, s.Duration, s.Disposition, s.FPS, s.Metadata))
             ?? Enumerable.Empty<PreviewStream>(),
             e.Info?.Metadata?.FirstOrDefault(t => t.Key.Equals("encoder", StringComparison.OrdinalIgnoreCase)).Value,
-            e.Info?.Format);
+            e.Info?.Format,
+            _readLength);
 
         if (e.Info is { } info && _headIndexes.TryGetValue(info, out var index)
             && info.Streams?.Values.FirstOrDefault(s => s.StreamIndex == index.Index.StreamIndex) is { } picture)

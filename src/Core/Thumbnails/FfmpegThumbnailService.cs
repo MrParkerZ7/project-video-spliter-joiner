@@ -104,11 +104,12 @@ public sealed class FfmpegThumbnailService : IThumbnailService
     /// 1 is the layout without a version folder (<c>thumb-cache/&lt;hash&gt;/</c>), which every build before T-243 wrote; 2 is the
     /// first versioned one, and also the one that carries the T-227 MPEG-TS frame fix; 3 carries T-338's frame at the start of an FLV,
     /// AVI or ASF file; 4 carries T-358's frame at the time on an MPEG program stream and an MPEG video elementary stream; 5 carries
-    /// T-361's frame at an exact time between two keyframes on an MPEG transport or program stream.
+    /// T-361's frame at an exact time between two keyframes on an MPEG transport or program stream; 6 carries T-380's frame before the
+    /// second keyframe of an AVI that was never finished.
     /// </summary>
-    public const int CacheVersion = 5;
+    public const int CacheVersion = 6;
 
-    /// <summary>The version folder under <see cref="CacheFolderName"/>: <c>v5</c> for <see cref="CacheVersion"/> 5.</summary>
+    /// <summary>The version folder under <see cref="CacheFolderName"/>: <c>v6</c> for <see cref="CacheVersion"/> 6.</summary>
     public static readonly string CacheVersionFolderName = "v" + CacheVersion.ToString(CultureInfo.InvariantCulture);
 
     /// <summary>
@@ -139,6 +140,7 @@ public sealed class FfmpegThumbnailService : IThumbnailService
 
     private readonly IFfmpegRunner _runner;
     private readonly Func<string, CancellationToken, Task<TimeSpan?>>? _startTimeOf;
+    private readonly Func<string, CancellationToken, Task<TimeSpan?>>? _readFromStartUnder;
     private readonly string _cacheRoot;
     private readonly TimeSpan _bucketGranularity;
     private readonly int _maxEntries;
@@ -164,9 +166,16 @@ public sealed class FfmpegThumbnailService : IThumbnailService
     /// <summary>
     /// As above, with the source of a file's probed format start time that lets a zero-start MP4/MOV grab skip the stream-info decode
     /// (T-226, SPEC-005 I27). The app passes the shared probe's cached <c>MediaInfo.StartTime</c>; a null result means "unknown".
+    /// <paramref name="readFromStartUnder"/> (T-380, SPEC-005 I40) gives the time under which a grab of a file is read from its start:
+    /// the second keyframe of an AVI that was never finished, null for every other file.
     /// </summary>
-    public FfmpegThumbnailService(IFfmpegRunner runner, Func<string, CancellationToken, Task<TimeSpan?>>? startTimeOf)
-        : this(runner, DefaultCacheRoot(), DefaultBucketGranularity, DefaultMaxEntries, startTimeOf, DefaultCacheBase())
+    public FfmpegThumbnailService(
+        IFfmpegRunner runner,
+        Func<string, CancellationToken, Task<TimeSpan?>>? startTimeOf,
+        Func<string, CancellationToken, Task<TimeSpan?>>? readFromStartUnder = null)
+        : this(
+            runner, DefaultCacheRoot(), DefaultBucketGranularity, DefaultMaxEntries, startTimeOf, DefaultCacheBase(),
+            readFromStartUnder: readFromStartUnder)
     {
     }
 
@@ -200,8 +209,9 @@ public sealed class FfmpegThumbnailService : IThumbnailService
         string cacheRoot,
         TimeSpan? bucketGranularity = null,
         int maxEntries = DefaultMaxEntries,
-        Func<string, CancellationToken, Task<TimeSpan?>>? startTimeOf = null)
-        : this(runner, cacheRoot, bucketGranularity, maxEntries, startTimeOf, sweepBase: null)
+        Func<string, CancellationToken, Task<TimeSpan?>>? startTimeOf = null,
+        Func<string, CancellationToken, Task<TimeSpan?>>? readFromStartUnder = null)
+        : this(runner, cacheRoot, bucketGranularity, maxEntries, startTimeOf, sweepBase: null, readFromStartUnder: readFromStartUnder)
     {
     }
 
@@ -212,10 +222,12 @@ public sealed class FfmpegThumbnailService : IThumbnailService
         int maxEntries,
         Func<string, CancellationToken, Task<TimeSpan?>>? startTimeOf,
         string? sweepBase,
-        Func<string, int>? sweep = null)
+        Func<string, int>? sweep = null,
+        Func<string, CancellationToken, Task<TimeSpan?>>? readFromStartUnder = null)
     {
         _runner = runner ?? throw new ArgumentNullException(nameof(runner));
         _startTimeOf = startTimeOf;
+        _readFromStartUnder = readFromStartUnder;
         _cacheRoot = cacheRoot ?? throw new ArgumentNullException(nameof(cacheRoot));
 
         var g = bucketGranularity ?? DefaultBucketGranularity;
@@ -324,7 +336,9 @@ public sealed class FfmpegThumbnailService : IThumbnailService
             // Off the caller's thread: a chip asks from the UI thread, and a network share can be slow to open.
             var head = await Task.Run(() => ProgramStream.Head(inputPath), ct).ConfigureAwait(false);
             var programStream = ProgramStream.IsHead(head);
-            var readFromStart = MpegVideoStream.IsHead(head) || (programStream && seek < SplitArgsBuilder.FfmpegSeekOffset);
+            var readFromStart = MpegVideoStream.IsHead(head) || (programStream && seek < SplitArgsBuilder.FfmpegSeekOffset)
+                // T-380, SPEC-005 I40: asked of no grab at zero, which has no seek.
+                || (seek > TimeSpan.Zero && seek < await ReadFromStartUnderAsync(inputPath, ct).ConfigureAwait(false));
 
             // T-227, T-358, T-361: a grab on an MPEG transport or program stream whose start time is known seeks early and trims by absolute
             // time, the exact request too (its time is often no keyframe: a player or profile time); any doubt is today's args.
@@ -506,6 +520,28 @@ public sealed class FfmpegThumbnailService : IThumbnailService
     /// The probed format start time of an input that takes the early seek (T-227, T-358, SPEC-005 I34, I39), or null: no start-time source
     /// was given, it does not know the start, or it threw. A cancellation propagates.
     /// </summary>
+    // T-380: null when no source was given, the file is no such file, or it cannot be said.
+    private async Task<TimeSpan?> ReadFromStartUnderAsync(string inputPath, CancellationToken ct)
+    {
+        if (_readFromStartUnder is null)
+        {
+            return null;
+        }
+
+        try
+        {
+            return await _readFromStartUnder(inputPath, ct).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
     private async Task<TimeSpan?> ProbedStartAsync(string inputPath, CancellationToken ct)
     {
         if (_startTimeOf is null)

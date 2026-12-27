@@ -81,7 +81,11 @@ public sealed class MainViewModel : ObservableObject
         // T-226: the shared probe's cached format start time lets a zero-start MP4/MOV grab skip the stream-info decode (no extra process).
         var thumbnailService = new FfmpegThumbnailService(
             ffmpegRunner,
-            async (path, ct) => await probe.ProbeAsync(path, ct).ConfigureAwait(false) is ProbeResult.ProbeSucceeded ok ? ok.Info.StartTime : null);
+            async (path, ct) => await probe.ProbeAsync(path, ct).ConfigureAwait(false) is ProbeResult.ProbeSucceeded ok ? ok.Info.StartTime : null,
+            // T-380: an AVI never finished has no index, so a grab before its second keyframe is read from its start.
+            async (path, ct) => await probe.GetReadLengthAsync(path, ct).ConfigureAwait(false) is null
+                ? null
+                : await probe.GetSecondKeyframeAsync(path, ct).ConfigureAwait(false));
 
         // T-084/D-002: the audio-waveform source — a separate ffmpeg CLI pass that extracts a downsampled
         // mono PCM temp file and reduces it to a normalized peak array (own per-file LRU cache), built over
@@ -114,7 +118,7 @@ public sealed class MainViewModel : ObservableObject
         // side is that forgetting it HERE leaves the feature inert in the shipped app while every test
         // still passes, which is exactly what happened on the first pass of T-162.
         Split = new SplitViewModel(
-            probe, splitEngine, new FfmeMediaPlayer(probe), settings, thumbnailService, waveformService,
+            probe, splitEngine, new FfmeMediaPlayer(probe, probe), settings, thumbnailService, waveformService,
             originalDisposer: new RecycleBinOriginalDisposer());
         Join = new JoinViewModel(joinEngine, probe, settings);
 
@@ -126,7 +130,7 @@ public sealed class MainViewModel : ObservableObject
         // time by re-encoding ~1 GOP; without it the mode silently stays lossless.
         BulkCut = new BulkCutViewModel(
             probe, splitEngine, thumbnailService, settings,
-            player: new FfmeMediaPlayer(probe),
+            player: new FfmeMediaPlayer(probe, probe),
             smartCut: new SmartCutEngine(ffmpegRunner, probe),
             // T-144: the disposer for "Delete originals". Passed HERE rather than defaulted inside the
             // view model on purpose - null means the feature is unavailable, so a test that forgets to

@@ -128,6 +128,6 @@ public sealed class ThumbnailStartOfFileTests : IDisposable
     [Fact]
     public void ThePicturesOfOlderBuilds_AreInAnotherVersionFolder()
     {
-        FfmpegThumbnailService.CacheVersionFolderName.Should().Be("v5");
+        FfmpegThumbnailService.CacheVersionFolderName.Should().Be("v6");
     }
 }

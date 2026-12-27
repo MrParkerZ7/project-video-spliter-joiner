@@ -83,9 +83,11 @@ public static class JoinArgsBuilder
     /// single-quote inside a path is escaped the concat-demuxer way — close the quote, emit an
     /// escaped quote, reopen — e.g. <c>a'b</c> → <c>'a'\''b'</c>. Lines are joined with <c>\n</c>.
     /// <paramref name="inpoints"/> (T-347), one per input when given, adds an <c>inpoint</c> line under each input that has one:
-    /// the time of a source that the concat demuxer starts that clip at.
+    /// the time of a source that the concat demuxer starts that clip at. <paramref name="lengths"/> (T-380), likewise, adds a
+    /// <c>duration</c> line: how long that clip is, for a file whose header states another length. The demuxer places the next clip by it.
     /// </summary>
-    public static string RenderConcatList(IReadOnlyList<string> inputPaths, IReadOnlyList<TimeSpan?>? inpoints = null)
+    public static string RenderConcatList(
+        IReadOnlyList<string> inputPaths, IReadOnlyList<TimeSpan?>? inpoints = null, IReadOnlyList<TimeSpan?>? lengths = null)
     {
         ArgumentNullException.ThrowIfNull(inputPaths);
 
@@ -97,6 +99,11 @@ public static class JoinArgsBuilder
             if (inpoints?[i] is { } inpoint)
             {
                 lines.Add($"inpoint {SplitPlanner.ToFfmpegSeconds(inpoint)}");
+            }
+
+            if (lengths?[i] is { } length)
+            {
+                lines.Add($"duration {SplitPlanner.ToFfmpegSeconds(length)}");
             }
         }
 

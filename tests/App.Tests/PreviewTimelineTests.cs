@@ -680,4 +680,62 @@ public class PreviewTimelineTests
     [InlineData(2.0, false)]        // its end is the next frame's
     public void A_position_is_inside_the_frame_drawn_for_it(double position, bool inside) =>
         PreviewTimeline.IsFrameAt(S(position), S(1.9667), S(2.0)).Should().Be(inside);
+
+    // serves-spec: SPEC-013#I127 - T-380: an AVI never finished. The length read from its packets is the timeline's, whatever
+    // the header states: none (a killed recording), or the pipe's placeholder, 4791 s for 12.
+    [Trait("serves-spec", "SPEC-013")]
+    [Theory]
+    [InlineData(double.NaN, double.NaN)]
+    [InlineData(4791.56, 3129.18)]
+    public void The_length_read_from_the_packets_is_the_timeline_of_a_file_whose_header_cannot_state_it(double picture, double sound)
+    {
+        var timeline = new PreviewTimeline();
+
+        timeline.Open(
+            double.IsNaN(picture) ? null : S(picture), TimeSpan.Zero, double.IsNaN(picture) ? NoValue : S(picture),
+            new[] { Video(0, picture), Audio(0, sound) }, container: "avi", readLength: S(12));
+
+        timeline.Duration.Should().Be(S(12));
+        timeline.PictureEnd.Should().BeNull();
+        timeline.LastFrameAt.Should().BeNull();
+        timeline.Clamp(S(99)).Should().Be(S(12));
+        timeline.Seek(S(5)).Should().Be(S(5));
+        timeline.LastFrameSeek.Should().BeNull();
+        timeline.Seek(S(12));
+        timeline.LastFrameSeek.Should().Be(S(12) - TimeSpan.FromSeconds(1d / 30 / 2));
+    }
+
+    // serves-spec: SPEC-013#I127 - with no picture there is no last frame to seek to.
+    [Trait("serves-spec", "SPEC-013")]
+    [Fact]
+    public void The_length_read_from_the_packets_of_a_file_with_no_picture_has_no_last_frame()
+    {
+        var timeline = new PreviewTimeline();
+
+        timeline.Open(null, TimeSpan.Zero, TimeSpan.Zero, new[] { Audio(0, double.NaN) }, readLength: S(12));
+        timeline.Seek(S(12));
+
+        timeline.Duration.Should().Be(S(12));
+        timeline.LastFrameSeek.Should().BeNull();
+        timeline.HasPictureEnd.Should().BeFalse();
+    }
+
+    // serves-spec: SPEC-013#I127 - the composition root hands both players and the thumbnails the shared probe's read length; without
+    // it every other test still passes and the shipped app has no timeline for such a file. Asserted on its SOURCE, as
+    // TheCompositionRoot_BuildsTheExactEngineOverTheSharedMediaProbe is.
+    [Trait("serves-spec", "SPEC-013")]
+    [Fact]
+    public void The_composition_root_gives_both_players_and_the_thumbnails_the_read_length()
+    {
+        var text = System.IO.File.ReadAllText(RepoPaths.Source("src", "App", "ViewModels", "MainViewModel.cs"));
+
+        System.Text.RegularExpressions.Regex.Matches(text, @"new\s+FfmeMediaPlayer\(\s*probe\s*,\s*probe\s*\)").Count.Should().Be(2);
+        text.Should().MatchRegex(@"probe\.GetReadLengthAsync\(path, ct\)[\s\S]{0,200}probe\.GetSecondKeyframeAsync\(path, ct\)");
+    }
+
+    // serves-spec: SPEC-013#I127 - another FFME that loses a member the length is given by fails here.
+    [Trait("serves-spec", "SPEC-013")]
+    [Fact]
+    public void FFME_has_the_members_the_read_length_is_given_by() =>
+        FfmeStreamLength.IsSupported.Should().BeTrue("another FFME needs the way an unfinished AVI is sought looked at again");
 }

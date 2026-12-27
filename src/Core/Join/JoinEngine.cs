@@ -222,7 +222,7 @@ public sealed class JoinEngine : IJoinEngine
 
             var midGroup = await MidGroupStartsAsync(req.InputPaths, ct).ConfigureAwait(false);
 
-            var listBody = JoinArgsBuilder.RenderConcatList(req.InputPaths, inpoints);
+            var listBody = JoinArgsBuilder.RenderConcatList(req.InputPaths, inpoints, data.Lengths);
             await File.WriteAllTextAsync(listFile, listBody, ct).ConfigureAwait(false);
 
             var args = JoinArgsBuilder.ConcatCopy(listFile, tempOut, data.IgnoreUnknown, data.OwnTracks, starts.KeepsTimes);
@@ -344,7 +344,7 @@ public sealed class JoinEngine : IJoinEngine
 
         if (dropped.Count == 0 || clips[0] is not { } first)
         {
-            return new DataTracks(false, dropped, misplaced, OwnTracks(clips, ignoreUnknown: false));
+            return new DataTracks(false, dropped, misplaced, OwnTracks(clips, ignoreUnknown: false), ReadLengths(clips));
         }
 
         var wanted = PicturesAndSound(first).ToList();
@@ -359,7 +359,7 @@ public sealed class JoinEngine : IJoinEngine
         var ignore = first.UnreadableExtras is { Count: > 0 } extras
             && extras.All(s => string.Equals(s.Type, "data", StringComparison.OrdinalIgnoreCase))
             && first.VideoStreams.Concat(first.AudioStreams).All(s => s.CodecName != "unknown");
-        return new DataTracks(ignore, dropped, misplaced, OwnTracks(clips, ignore));
+        return new DataTracks(ignore, dropped, misplaced, OwnTracks(clips, ignore), ReadLengths(clips));
     }
 
     /// <summary>
@@ -380,6 +380,13 @@ public sealed class JoinEngine : IJoinEngine
             .ToList();
     }
 
+    /// <summary>
+    /// T-380 (SPEC-003 I40): the length of each clip whose header cannot state it (a never-finished AVI), read from its packets; null
+    /// for every other clip. The concat demuxer would place the next clip by the header's figure.
+    /// </summary>
+    private static IReadOnlyList<TimeSpan?> ReadLengths(IReadOnlyList<MediaInfo?> clips) =>
+        clips.Select(c => c is { LengthFromPackets: true } ? c.Duration : (TimeSpan?)null).ToList();
+
     private static string? SpareTracksNote(IReadOnlyList<int>? ownTracks) =>
         ownTracks is null
             ? null
@@ -394,7 +401,8 @@ public sealed class JoinEngine : IJoinEngine
     /// <param name="Dropped">The numbers (from 1) of the clips whose tracks of no known codec are not copied.</param>
     /// <param name="Misplaced">The clips whose pictures or sound are not where the first clip's are.</param>
     /// <param name="OwnTracks">The positions of clip 1's tracks where only they are to be copied, else null (T-388).</param>
-    private sealed record DataTracks(bool IgnoreUnknown, List<int> Dropped, List<int> Misplaced, IReadOnlyList<int>? OwnTracks);
+    private sealed record DataTracks(
+        bool IgnoreUnknown, List<int> Dropped, List<int> Misplaced, IReadOnlyList<int>? OwnTracks, IReadOnlyList<TimeSpan?> Lengths);
 
     private static string TrackLayoutRefusal(IReadOnlyList<int> clips) =>
         $"{ClipNames(clips)} {(clips.Count == 1 ? "has its" : "have their")} picture or sound in other track positions than clip 1, "

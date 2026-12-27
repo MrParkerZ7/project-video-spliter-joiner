@@ -28,6 +28,10 @@ namespace VideoSplitJoiner.Core.Media;
 /// T-343: those of the <see cref="ExtraStreams"/> that are not cover pictures (subtitle, data and attachment streams), in container
 /// order. A join reads their places (SPEC-003 I36, I37). Null or empty for none.
 /// </param>
+/// <param name="LengthFromPackets">
+/// T-380: the file is an AVI that was never finished, so <see cref="Duration"/> was read from its packets and what its header states
+/// is not to be used (SPEC-004 I69).
+/// </param>
 public sealed record MediaInfo(
     TimeSpan Duration,
     string Container,
@@ -36,7 +40,8 @@ public sealed record MediaInfo(
     TimeSpan StartTime = default,
     int ExtraStreams = 0,
     IReadOnlyList<StreamInfo>? UnreadableExtras = null,
-    IReadOnlyList<StreamInfo>? OtherTracks = null)
+    IReadOnlyList<StreamInfo>? OtherTracks = null,
+    bool LengthFromPackets = false)
 {
     /// <summary>True when the file has at least one video stream.</summary>
     public bool HasVideo => VideoStreams.Count > 0;
