@@ -47,6 +47,7 @@ public sealed class SplitEngine : ISplitEngine
     private readonly IKeyframePacketProbe? _packets; // T-330: which video packet each keyframe is, for an AVI the muxer cannot time
     private readonly IHiddenEdgesProbe? _edges; // T-348: what an MP4 or QuickTime file hides at its end, and in its sound
     private readonly ICutKeyframeProbe? _cuts; // T-378: what a cut on a keyframe leaves behind, from its bytes
+    private readonly IEditPiecesProbe? _pieces; // T-349: where a video put together from several pieces can be cut
     private readonly ErrorLogWriter _logWriter;
     private readonly IDiskSpaceProbe _diskProbe;
     private readonly IOriginalDisposer _originalDisposer;
@@ -107,6 +108,7 @@ public sealed class SplitEngine : ISplitEngine
         _packets = probe as IKeyframePacketProbe;
         _edges = probe as IHiddenEdgesProbe;
         _cuts = probe as ICutKeyframeProbe;
+        _pieces = probe as IEditPiecesProbe;
         _logWriter = logWriter ?? throw new ArgumentNullException(nameof(logWriter));
         _diskProbe = diskProbe ?? throw new ArgumentNullException(nameof(diskProbe));
         _originalDisposer = originalDisposer ?? throw new ArgumentNullException(nameof(originalDisposer));
@@ -185,6 +187,9 @@ public sealed class SplitEngine : ISplitEngine
         // request is exactly that.
         EnsureSelectedOutputNamesDiffer(req, selected);
 
+        // --- T-349: refuse a cut at a time that names two places of the file, before anything is written. ---
+        var pieceWarnings = await CheckPiecesAsync(req, ok.Info, keyframes, plan, selected, ct).ConfigureAwait(false);
+
         // --- Refuse to clobber existing outputs unless Overwrite (only the SELECTED outputs). ---
         if (!req.Overwrite)
         {
@@ -227,7 +232,7 @@ public sealed class SplitEngine : ISplitEngine
             // T-337: not the muxer for an ASF file. The muxer cuts on no packet without a presentation time, and a .wmv with a video
             // delay (Windows' own encoder writes one) has none, so it came out as one file. Without a keyframe list (sound only, a cover
             // stored before the video) a part cannot be cut at one, and the muxer is still the better of the two.
-            var warnings = new List<string>(plan.Warnings);
+            var warnings = new List<string>(plan.Warnings.Concat(pieceWarnings));
             var hidden = HiddenIn(req, ok.Info, copyStart, edges, selected, plan.Segments.Count, warnings);
             // T-371: the muxer starts a part at its keyframe's place in the file, after sound shown up to one lag later, so a set with a
             // cut that lags is written one run a part, when every part's seek can be settled first. T-372: so is a set with a cut whose
@@ -322,6 +327,80 @@ public sealed class SplitEngine : ISplitEngine
         keepStart |= edges.SoundBeforeStart && SplitArgsBuilder.HidesHiddenFootage(ext);
 
         return new Hidden(keepStart, last ? edges.HiddenFrom : null);
+    }
+
+    /// <summary>
+    /// T-349 (SPEC-001 I87): an MP4 or QuickTime video whose edit list plays several pieces of its media. Beside a joint one time can name
+    /// two places, and neither the segment muxer nor a seek can be told which is meant, so a cut there is refused with the nearest places
+    /// that can be cut: moved quietly, it could fall together with another cut and change which part a number names. Only the cuts a
+    /// written part starts or ends on are looked at. A part over a joint is written whole, but shows what the video hides there: that is
+    /// the returned warning.
+    /// </summary>
+    private async Task<IReadOnlyList<string>> CheckPiecesAsync(
+        SplitRequest req,
+        MediaInfo info,
+        IReadOnlyList<TimeSpan> keyframes,
+        SplitPlan plan,
+        IReadOnlyList<SelectedSegment> selected,
+        CancellationToken ct)
+    {
+        var path = req.InputPath;
+        if (_pieces is null || keyframes.Count == 0 || !SplitArgsBuilder.IsMovContainer(info.Container) || !_pieces.HasSeveralPieces(path))
+        {
+            return Array.Empty<string>();
+        }
+
+        if (await AskAsync(() => _pieces.GetEditPiecesAsync(path, ct)).ConfigureAwait(false) is not { } pieces)
+        {
+            throw new SplitException(
+                "This video is put together from several pieces of footage, and where it can be cut could not be read. Nothing was written. Try again.");
+        }
+
+        string At(TimeSpan source) => (source - info.TimelineStart).TotalSeconds.ToString("0.###", CultureInfo.InvariantCulture) + " s";
+        var places = pieces.CleanKeyframes.Where(k => !SplitPlanner.SnapsToFileStart(k, keyframes)).ToList();
+        for (var i = 0; i < plan.InteriorSnappedCuts.Count; i++)
+        {
+            // Cut i ends part i + 1 and starts part i + 2.
+            var cut = plan.InteriorSnappedCuts[i];
+            if (!selected.Any(s => s.OneBasedIndex == i + 1 || s.OneBasedIndex == i + 2)
+                || places.Any(p => (p - cut).Duration() <= SeekAim.LandingTolerance))
+            {
+                continue;
+            }
+
+            if (places.Count == 0)
+            {
+                throw new SplitException(
+                    "This video cannot be split without re-encoding: it is put together from several pieces of footage that overlap in the file, and no place in it can be cut cleanly.");
+            }
+
+            var nearest = new[]
+            {
+                places.Where(p => p < cut).Select(At).LastOrDefault(),
+                places.Where(p => p > cut).Select(At).FirstOrDefault(),
+            };
+            var asked = At(cut - plan.Segments[i + 1].StartDelta);
+            var keyframe = asked == At(cut) ? string.Empty : $" (its nearest keyframe is at {At(cut)})";
+            throw new SplitException(
+                $"Cannot cut at {asked}{keyframe}: this video is put together from several pieces of footage, and they overlap in the file there. Move the cut to {string.Join(" or to ", nearest.Where(n => n is not null))}.");
+        }
+
+        var warnings = new List<string>();
+        foreach (var part in selected)
+        {
+            var hidden = pieces.HiddenBetween
+                .Where(t => (part.OneBasedIndex == 1 || t >= part.Planned.SnappedStart) && (part.IsFinalPart || t < part.Planned.SnappedEnd))
+                .ToList();
+            if (hidden.Count > 0)
+            {
+                // A literal name is one kept part (a Bulk Cut row), which has no number on screen.
+                var name = req.NamingPatternIsLiteral ? "The kept part" : $"Part {part.OneBasedIndex.ToString(CultureInfo.InvariantCulture)}";
+                warnings.Add(
+                    $"{name} may stutter and show footage the video hides, near {At(hidden[0])}: pieces of the video meet there.");
+            }
+        }
+
+        return warnings;
     }
 
     /// <summary>

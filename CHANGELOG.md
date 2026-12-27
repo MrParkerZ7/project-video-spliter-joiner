@@ -8,6 +8,10 @@ goal; `0.1.0` is the first end-to-end, shippable cut.
 ## [Unreleased]
 
 ### Fixed
+- **A video put together from several pieces is no longer cut in the wrong place.** Some editors save an `.mp4` or `.mov` as a list of
+  pieces of the original footage. Where two pieces meet, a part could hold pictures of another place, or miss all of its own, and the
+  split was still reported done, or it failed with no useful reason. A cut that cannot be made there is now refused, and the message names
+  the nearest places that work. A part that holds such a place may stutter there: the split then finishes with a warning.
 - **A recording that was never finished can be split.** An AVI left behind by a recorder that was stopped or crashed showed no
   length and could not be split, and one written to a pipe showed hours for a few seconds. The app now reads such a file's length
   from its contents: the timeline and the preview work as for any video, and a join puts the next clip right after it. Loading one

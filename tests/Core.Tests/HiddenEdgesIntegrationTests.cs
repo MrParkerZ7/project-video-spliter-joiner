@@ -129,6 +129,195 @@ public sealed class HiddenEdgesIntegrationTests : IDisposable
         written.Should().BeGreaterThanOrEqualTo(shown);
     }
 
+    // T-349: pieces of the source played one after the other. 10 s of 30 fps, a keyframe a second: 0-4 s, then 7-12 s shown from 4 s on.
+    // Behind each piece the file goes on to its next keyframe, so 4 s and 5 s each name two places. A cut there cannot be made.
+    [SkippableTheory]
+    [InlineData(4.0, null)]
+    [InlineData(4.0, new[] { 1 })]
+    [InlineData(4.0, new[] { 2 })]
+    [InlineData(5.0, null)]
+    public async Task ACutWherePiecesOverlap_IsRefusedWithTheNearestPlaces(double cut, int[]? selected)
+    {
+        RequireBinaries();
+        var src = await TwoPiecesAsync();
+
+        var act = () => SplitAsync(src, selected, cut);
+
+        (await act.Should().ThrowAsync<SplitException>()).Which.Message.Should()
+            .Contain($"cut at {cut:0.###} s").And.EndWith("Move the cut to 3 s or to 6 s.");
+        Directory.GetFiles(_dir, "*_part*", SearchOption.AllDirectories).Should().BeEmpty();
+    }
+
+    // Away from the joint every part is the source's own pictures, and only the part over the joint says what it shows.
+    [SkippableTheory]
+    [InlineData(null)]
+    [InlineData(new[] { 1, 2, 3, 4 })]
+    [InlineData(new[] { 1, 2, 4 })]
+    public async Task CutsAwayFromTheJoint_LoseNoPicture_AndTheJointIsNamed(int[]? selected)
+    {
+        RequireBinaries();
+        var src = await TwoPiecesAsync();
+        var shown = await PicturesAsync(src);
+        shown.Should().HaveCount(270, "precondition: 4 s and 5 s");
+
+        var (result, parts) = await SplitAsync(src, selected, 2.0, 3.0, 6.0);
+
+        var bounds = new[] { (0, 60), (60, 90), (90, 180), (180, 270) };
+        var numbers = selected ?? new[] { 1, 2, 3, 4 };
+        for (var i = 0; i < parts.Length; i++)
+        {
+            var (from, to) = bounds[numbers[i] - 1];
+            var written = await PicturesAsync(parts[i]);
+            written[0].Should().Be(shown[from], $"part {numbers[i]} starts on its keyframe");
+            shown.Skip(from).Take(to - from).Except(written).Should().BeEmpty($"part {numbers[i]} holds its pictures");
+            if (numbers[i] is 1 or 2)
+            {
+                written.Should().Equal(shown.Skip(from).Take(to - from));
+            }
+        }
+
+        result.Warnings.Where(w => w.Contains("pieces", StringComparison.Ordinal)).Should().HaveCount(numbers.Contains(3) ? 1 : 0);
+        if (numbers.Contains(3))
+        {
+            result.Warnings.Should().ContainSingle(w => w.StartsWith("Part 3 ", StringComparison.Ordinal));
+        }
+    }
+
+    [SkippableFact]
+    public async Task TheRefusal_NamesTheTimeAsked_AndTheOneSideThatWorks()
+    {
+        RequireBinaries();
+        var src = Patch(await MakeAsync("long.mp4", 16), "near.mp4", pieces: new[] { (0.0, 1.0), (3.9, 8.0) });
+
+        var act = () => SplitAsync(src, null, 1.1);
+
+        (await act.Should().ThrowAsync<SplitException>()).Which.Message.Should()
+            .StartWith("Cannot cut at 1.1 s (its nearest keyframe is at 1").And.Contain("Move the cut to 2.").And.NotContain(" or to ");
+    }
+
+    // Only the cuts of the parts written count: 4 s cannot be cut, and no written part touches it.
+    [SkippableFact]
+    public async Task ACutNoWrittenPartTouches_IsNotRefused()
+    {
+        RequireBinaries();
+        var src = await TwoPiecesAsync();
+
+        var (_, parts) = await SplitAsync(src, new[] { 1 }, 2.0, 4.0);
+
+        (await PicturesAsync(parts[0])).Should().Equal((await PicturesAsync(src)).Take(60));
+    }
+
+    [SkippableFact]
+    public async Task AKeptPartWithAFinishedName_IsNotNamedByNumber()
+    {
+        RequireBinaries();
+        var engine = new SplitEngine(new FfmpegRunner(Locator()), new MediaProbe(new FfprobeRunner(Locator())), new ErrorLogWriter(Path.Combine(_dir, "logs")));
+
+        var result = await engine.SplitAsync(new SplitRequest(
+            await TwoPiecesAsync(), new[] { S(3), S(6) }, Path.Combine(_dir, "kept"), "kept.mp4", SelectedSegmentIndices: new[] { 2 })
+        { NamingPatternIsLiteral = true });
+
+        result.Warnings.Should().ContainSingle(w => w.StartsWith("The kept part may stutter", StringComparison.Ordinal));
+    }
+
+    // One group of pictures as long as the piece: there is no place left to cut.
+    [SkippableFact]
+    public async Task AFileWithNoPlaceToCut_SaysSo()
+    {
+        RequireBinaries();
+        var src = Patch(await MakeAsync("sparse.mp4", 20, 150), "none.mp4", pieces: new[] { (0.0, 5.0), (10.0, 6.0) });
+
+        var act = () => SplitAsync(src, null, 5.0);
+
+        (await act.Should().ThrowAsync<SplitException>()).Which.Message.Should().Contain("cannot be split");
+    }
+
+    [SkippableFact]
+    public async Task OnlyAnEditListOfSeveralPieces_IsAskedAboutThem()
+    {
+        RequireBinaries();
+        var probe = new MediaProbe(new FfprobeRunner(Locator()));
+        var plain = await MakeAsync();
+
+        probe.HasSeveralPieces(plain).Should().BeFalse();
+        probe.HasSeveralPieces(Patch(plain, "late.mp4", emptyVideoMs: 500)).Should().BeFalse("an empty edit is no piece");
+        var two = await TwoPiecesAsync();
+        probe.HasSeveralPieces(two).Should().BeTrue();
+
+        // Shapes the keyframe reader declines and ffmpeg plays: no ftyp first (an old QuickTime file), and bytes after the last box.
+        var bytes = await File.ReadAllBytesAsync(two);
+        var trailing = Path.Combine(_dir, "trailing.mp4");
+        await File.WriteAllBytesAsync(trailing, bytes.Concat(new byte[12]).ToArray());
+        probe.HasSeveralPieces(trailing).Should().BeTrue();
+        "wide"u8.CopyTo(bytes.AsSpan(4));
+        var noType = Path.Combine(_dir, "notype.mov");
+        await File.WriteAllBytesAsync(noType, bytes);
+        probe.HasSeveralPieces(noType).Should().BeTrue();
+        await FluentActions.Awaiting(() => SplitAsync(noType, null, 5.0)).Should().ThrowAsync<SplitException>();
+        probe.HasSeveralPieces(Path.Combine(_dir, "none.mp4")).Should().BeFalse();
+    }
+
+    // ffprobe with an interval that has no end now and then prints nothing and exits 0: what is hidden was then missed.
+    [SkippableFact]
+    public async Task TheReadOfTheHiddenEnd_StatesItsEnd()
+    {
+        RequireBinaries();
+        var ffprobe = new Recorder(new FfprobeRunner(Locator()));
+
+        await new MediaProbe(ffprobe).GetHiddenEdgesAsync(await MakeAsync(), S(6));
+
+        ffprobe.Intervals.Should().HaveCount(2).And.OnlyContain(i => !i.EndsWith('%'));
+    }
+
+    private sealed class Recorder(IFfprobeRunner inner) : IFfprobeRunner
+    {
+        public List<string> Intervals { get; } = new();
+
+        public Task<string> RunJsonAsync(FfmpegArgs args, CancellationToken ct = default)
+        {
+            var tokens = args.ToList().ToList();
+            Intervals.AddRange(tokens.Skip(tokens.IndexOf("-read_intervals") + 1).Take(tokens.Contains("-read_intervals") ? 1 : 0));
+            return inner.RunJsonAsync(args, ct);
+        }
+    }
+
+    // The read of the pieces fails: a file known to have them is not cut on a guess.
+    [SkippableFact]
+    public async Task PiecesThatCannotBeRead_AreNotCut()
+    {
+        RequireBinaries();
+        var src = await TwoPiecesAsync();
+        var engine = new SplitEngine(
+            new FfmpegRunner(Locator()), new MediaProbe(new NoPieces(new FfprobeRunner(Locator()))), new ErrorLogWriter(Path.Combine(_dir, "logs")));
+
+        var act = () => engine.SplitAsync(new SplitRequest(src, new[] { S(2) }, Path.Combine(_dir, "unread")));
+
+        (await act.Should().ThrowAsync<SplitException>()).Which.Message.Should().Contain("could not be read");
+    }
+
+    private sealed class NoPieces(IFfprobeRunner inner) : IFfprobeRunner
+    {
+        public Task<string> RunJsonAsync(FfmpegArgs args, CancellationToken ct = default)
+        {
+            var tokens = args.ToList();
+            return tokens.Contains("packet=pts_time,dts_time,flags") && !tokens.Contains("-read_intervals")
+                ? throw new FfprobeException(1, new[] { "no" })
+                : inner.RunJsonAsync(args, ct);
+        }
+    }
+
+    private async Task<string> TwoPiecesAsync() =>
+        Patch(await MakeAsync("long.mp4", 16), "pieces.mp4", pieces: new[] { (0.0, 4.0), (7.0, 5.0) });
+
+    private static async Task<List<string>> PicturesAsync(string path)
+    {
+        var outFile = path + ".md5";
+        var run = await new FfmpegRunner(Locator()).RunAsync(FfmpegArgs.ForFfmpeg()
+            .Raw("-y", "-loglevel", "error").Input(path).Raw("-map", "0:v:0", "-fps_mode", "passthrough", "-f", "framemd5").Output(outFile));
+        run.ExitCode.Should().Be(0, run.StdErrText);
+        return File.ReadLines(outFile).Where(l => l.Length > 0 && l[0] != '#').Select(l => l.Split(',')[^1].Trim()).ToList();
+    }
+
     // Row 2: 1.0 s of sound hidden before the start, no picture.
     [SkippableTheory]
     [InlineData(null)]

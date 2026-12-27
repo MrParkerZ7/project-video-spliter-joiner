@@ -119,6 +119,96 @@ internal static class IsoBmffKeyframeIndex
         }
     }
 
+    /// <summary>
+    /// T-349: whether a video track's edit list plays two or more pieces of its media (empty edits do not count). False also when
+    /// no <c>moov</c> can be read. Unlike <see cref="TryRead(Func{Stream}, CancellationToken)"/> it takes what the demuxer takes (no
+    /// <c>ftyp</c> first, a fragmented file, bytes after the last box): here a decline would leave a wrong cut unsaid.
+    /// </summary>
+    internal static bool HasSeveralPieces(Func<Stream> open, CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(open);
+        long bytesRead = 0;
+        try
+        {
+            using var stream = open();
+            var moov = FindMoov(stream, ref bytesRead, ct);
+            return moov is not null && Children(moov, 0, moov.Length)
+                .Where(trak => trak.Type == Trak && IsVideoTrack(moov, trak))
+                .SelectMany(trak => Children(moov, trak.Start, trak.End).Where(c => c.Type == Edts))
+                .SelectMany(edts => Children(moov, edts.Start, edts.End).Where(c => c.Type == Elst))
+                .Any(elst => CountPieces(moov, elst) > 1);
+        }
+        catch (Exception ex) when (ex is DeclineException or IOException or UnauthorizedAccessException or NotSupportedException
+                                       or ObjectDisposedException or OutOfMemoryException or OverflowException
+                                       or ArgumentException or InvalidDataException or IndexOutOfRangeException)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>The body of the first <c>moov</c>, or null: no other box is looked into, and nothing after it is read.</summary>
+    private static byte[]? FindMoov(Stream stream, ref long bytesRead, CancellationToken ct)
+    {
+        var header = new byte[16];
+        long position = 0;
+        while (stream.Length - position >= 8)
+        {
+            ct.ThrowIfCancellationRequested();
+            stream.Position = position;
+            ReadExactly(stream, header, 8, ref bytesRead);
+            long size = BinaryPrimitives.ReadUInt32BigEndian(header);
+            var headerLength = 8;
+            if (size == 1)
+            {
+                ReadExactly(stream, header.AsSpan(8, 8), ref bytesRead);
+                size = BinaryPrimitives.ReadInt64BigEndian(header.AsSpan(8));
+                headerLength = 16;
+            }
+            else if (size == 0)
+            {
+                size = stream.Length - position;
+            }
+
+            if (size < headerLength || size > stream.Length - position)
+            {
+                return null;
+            }
+
+            if (BinaryPrimitives.ReadUInt32BigEndian(header.AsSpan(4)) == Moov)
+            {
+                if (size > MaxMoovBytes)
+                {
+                    return null;
+                }
+
+                var moov = new byte[size - headerLength];
+                ReadExactly(stream, moov, moov.Length, ref bytesRead);
+                return moov;
+            }
+
+            position += size;
+        }
+
+        return null;
+    }
+
+    private static int CountPieces(byte[] moov, Box elst)
+    {
+        Require(elst, 8, "elst");
+        var wide = moov[elst.Start] == 1;
+        var entrySize = wide ? 20 : 12;
+        var count = Math.Min(BinaryPrimitives.ReadUInt32BigEndian(moov.AsSpan(elst.Start + 4)), (uint)((elst.End - elst.Start - 8) / entrySize));
+        var pieces = 0;
+        for (var i = 0; i < count; i++)
+        {
+            var entry = moov.AsSpan(elst.Start + 8 + (i * entrySize));
+            var mediaTime = wide ? BinaryPrimitives.ReadInt64BigEndian(entry[8..]) : BinaryPrimitives.ReadInt32BigEndian(entry[4..]);
+            pieces += mediaTime >= 0 ? 1 : 0;
+        }
+
+        return pieces;
+    }
+
     // ---- The file: top-level boxes --------------------------------------------------------------------------------------
 
     /// <summary>

@@ -68,7 +68,7 @@ public interface IMediaProbe
 public sealed record KeyframeScanCall(Task<IReadOnlyList<TimeSpan>> Keyframes, Task Ended);
 
 /// <inheritdoc cref="IMediaProbe" />
-public sealed class MediaProbe : IMediaProbe, IReadLengthProbe, IVideoFrameProbe, ISeekLandingProbe, IHeadKeyframeProbe, IClipHeadProbe, ISoundPacketProbe, IKeyframePacketProbe, IHiddenEdgesProbe, ICutKeyframeProbe, IOpeningKeyframeProbe
+public sealed class MediaProbe : IMediaProbe, IReadLengthProbe, IVideoFrameProbe, ISeekLandingProbe, IHeadKeyframeProbe, IClipHeadProbe, ISoundPacketProbe, IKeyframePacketProbe, IHiddenEdgesProbe, ICutKeyframeProbe, IOpeningKeyframeProbe, IEditPiecesProbe
 {
     /// <summary>
     /// The picture, for every read of its packets: the first video stream that is not a cover picture (ffmpeg's <c>V</c>). ffprobe's
@@ -1210,12 +1210,12 @@ public sealed class MediaProbe : IMediaProbe, IReadLengthProbe, IVideoFrameProbe
         var video = await ReadFlaggedPacketsAsync(
             path,
             PictureStream,
-            string.Create(CultureInfo.InvariantCulture, $"{Math.Max(0, lastSecond.TotalSeconds):0.######}%"),
+            string.Create(CultureInfo.InvariantCulture, $"{Math.Max(0, lastSecond.TotalSeconds):0.######}%{TailWindowEnd}"),
             ct).ConfigureAwait(false);
         // A video that ends well before the sound leaves nothing shown in that last second: read it whole.
         if (video is not null && !video.Any(p => !p.Hidden))
         {
-            video = await ReadFlaggedPacketsAsync(path, PictureStream, "0%", ct).ConfigureAwait(false);
+            video = await ReadFlaggedPacketsAsync(path, PictureStream, null, ct).ConfigureAwait(false);
         }
 
         if (sound is null || video is null)
@@ -1234,17 +1234,36 @@ public sealed class MediaProbe : IMediaProbe, IReadLengthProbe, IVideoFrameProbe
         return new HiddenEdges(sound.Any(p => p.Hidden && p.Time < -HiddenPriming), from);
     }
 
-    private async Task<IReadOnlyList<(TimeSpan Time, TimeSpan Decoded, bool Hidden)>?> ReadFlaggedPacketsAsync(
-        string path, string streams, string interval, CancellationToken ct)
+    /// <inheritdoc />
+    public bool HasSeveralPieces(string path) =>
+        !string.IsNullOrWhiteSpace(path) && File.Exists(path) && IsoBmffKeyframeIndex.HasSeveralPieces(() => OpenForKeyframeIndex(path));
+
+    /// <inheritdoc />
+    public async Task<EditPieces?> GetEditPiecesAsync(string path, CancellationToken ct = default)
     {
-        var args = FfmpegArgs.ForFfprobe()
-            .Raw(
-                "-v", "error",
-                "-select_streams", streams,
-                "-read_intervals", interval,
-                "-show_entries", "packet=pts_time,dts_time,flags",
-                "-print_format", "json")
-            .Input(path);
+        if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
+        {
+            return null;
+        }
+
+        var packets = await ReadFlaggedPacketsAsync(path, PictureStream, null, ct).ConfigureAwait(false);
+        return packets is { Count: > 0 } ? EditPieces.From(packets.Select(p => (p.Time, p.Hidden, p.Keyframe)).ToList()) : null;
+    }
+
+    /// <summary>
+    /// The packets of <paramref name="interval"/>, or the whole file when it is null. An interval must have an end
+    /// (<see cref="TailWindowEnd"/>): with an open one ffprobe now and then prints no packet and exits 0 (T-349: 1 run in 30).
+    /// </summary>
+    private async Task<IReadOnlyList<(TimeSpan Time, TimeSpan Decoded, bool Hidden, bool Keyframe)>?> ReadFlaggedPacketsAsync(
+        string path, string streams, string? interval, CancellationToken ct)
+    {
+        var args = FfmpegArgs.ForFfprobe().Raw("-v", "error", "-select_streams", streams);
+        if (interval is not null)
+        {
+            args.Raw("-read_intervals", interval);
+        }
+
+        args.Raw("-show_entries", "packet=pts_time,dts_time,flags", "-print_format", "json").Input(path);
 
         FfprobePacketsRoot? root;
         try
@@ -1256,13 +1275,13 @@ public sealed class MediaProbe : IMediaProbe, IReadLengthProbe, IVideoFrameProbe
             return null;
         }
 
-        var packets = new List<(TimeSpan, TimeSpan, bool)>();
+        var packets = new List<(TimeSpan, TimeSpan, bool, bool)>();
         foreach (var packet in root?.Packets ?? new List<FfprobePacket>())
         {
             if (TryParseSeconds(packet.PtsTime, out var time))
             {
                 var decoded = TryParseSeconds(packet.DtsTime, out var dts) ? dts : time;
-                packets.Add((time, decoded, packet.Flags?.Contains('D') == true));
+                packets.Add((time, decoded, packet.Flags?.Contains('D') == true, IsKeyframeFlag(packet.Flags)));
             }
         }
 
