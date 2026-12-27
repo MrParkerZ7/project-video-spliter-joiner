@@ -893,7 +893,8 @@ public sealed class LosslessPartIntegrationTests : IClassFixture<LosslessBoundar
         wrong.Should().BeEmpty();
     }
 
-    // serves-spec: SPEC-001#I82 - two adjacent parts joined again: every frame of both, picture and sound in step.
+    // serves-spec: SPEC-001#I82 - two adjacent parts joined again: every frame of both, picture and sound in step. The keyframe at
+    // an open-GOP cut is in both parts, and the join writes it once (SPEC-003 I41).
     [Trait("serves-spec", "SPEC-001")]
     [SkippableTheory]
     [InlineData("burst300", 10.0, 20.0)]
@@ -918,7 +919,13 @@ public sealed class LosslessPartIntegrationTests : IClassFixture<LosslessBoundar
             paths.Add(result.Segments.Single().Path);
             var media = await LosslessPartOracle.ReadAsync(paths[^1], _dir);
             media.Packets.Where(p => p.Kind == "video" && p.Stream == 0).Should().OnlyContain(p => p.Pts != null);
-            frames.AddRange(media.Frames.Select(f => f.Hash));
+            var repeated = part == 2 && shape.StartsWith("open", StringComparison.Ordinal);
+            if (repeated)
+            {
+                frames.Should().Contain(media.Frames[0].Hash, "precondition: the first part ends with the keyframe this one opens on");
+            }
+
+            frames.AddRange(media.Frames.Skip(repeated ? 1 : 0).Select(f => f.Hash));
             sound += media.Packets.Count(p => p.Kind == "audio");
         }
 

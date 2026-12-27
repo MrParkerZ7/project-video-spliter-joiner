@@ -243,6 +243,173 @@ public sealed class JoinOpenGopIntegrationTests : IDisposable
         (await FramesAsync(result.OutputPath!)).Should().Equal(await FramesAsync(whole));
     }
 
+    // serves-spec: SPEC-003#I41 - the repro, written first (T-393): the app's own parts of an open-GOP video, joined back in order.
+    // The split keeps the keyframe at a cut in both parts; with the second copy in the file an H.264 decoder read the whole group
+    // after it wrong (58 pictures in neither source, nothing said), and MPEG-2 and MPEG-4 showed one picture twice.
+    [Trait("serves-spec", "SPEC-003")]
+    [SkippableTheory]
+    // "repeats" counts the cuts whose keyframe is in both parts. At a cut where it is not (the encoder put no picture before that
+    // keyframe, or a transport stream's split, which keeps it once) the next part is placed after the longer of picture and sound,
+    // as before, so the times are compared only where every joint repeats.
+    [InlineData("x264open", ".mp4", new[] { 6.0 }, 1)]
+    [InlineData("x264open", ".mkv", new[] { 6.0 }, 1)]
+    [InlineData("x264open", ".mov", new[] { 6.0 }, 1)]
+    [InlineData("x264open", ".ts", new[] { 6.0 }, 0)]
+    [InlineData("x265", ".mp4", new[] { 6.0 }, 1)]
+    [InlineData("x265", ".mkv", new[] { 6.0 }, 1)]
+    [InlineData("mpeg2", ".mp4", new[] { 6.0 }, 1)]
+    [InlineData("mpeg2", ".mkv", new[] { 6.0 }, 1)]
+    [InlineData("mpeg4", ".mp4", new[] { 6.0 }, 1)]
+    [InlineData("x264open", ".mp4", new[] { 2.0, 6.0, 8.0 }, 3)] // three joints
+    [InlineData("x264open", ".mkv", new[] { 2.0, 6.0, 8.0 }, 3)]
+    [InlineData("x264open", ".mp4", new[] { 4.0, 8.0 }, 1)] // a joint that repeats behind one that does not
+    [InlineData("x264open", ".mkv", new[] { 2.0, 4.0, 6.0, 8.0, 10.0 }, 3)] // parts of one group each
+    public async Task Join_OfAllTheAppsPartsInOrder_IsTheSource_PictureAndSound(
+        string shape, string extension, double[] cuts, int repeats)
+    {
+        RequireBinaries();
+        var (whole, parts) = await SplitWithSoundAsync(shape, extension, cuts);
+        var held = 0;
+        foreach (var part in parts)
+        {
+            held += (await PacketTimesAsync(part, "v:0")).Count;
+        }
+
+        (held - (await PacketTimesAsync(whole, "v:0")).Count).Should().Be(repeats, "precondition");
+
+        var result = await JoinAsync(parts, extension);
+
+        var source = await FramesAsync(whole);
+        var joined = await FramesAsync(result.OutputPath!);
+        _output.WriteLine($"{shape}{extension}: source {source.Count}, joined {joined.Count}, in neither {joined.Except(source).Count()}");
+        joined.Should().Equal(source);
+        (await SmartCutJointIntegrity.DecodeAsync(result.OutputPath!)).DecoderErrorLines.Should().Be(0);
+        if (repeats == cuts.Length)
+        {
+            await ShouldHoldTheSourcesTimesAsync(result.OutputPath!, whole, "v:0");
+            await ShouldHoldTheSourcesTimesAsync(result.OutputPath!, whole, "a:0");
+        }
+    }
+
+    // serves-spec: SPEC-003#I41 - only a joint where the next clip repeats the keyframe the one before ends with loses a packet:
+    // parts out of order, a part twice and parts with one between them left out hold every picture each of them holds alone.
+    [Trait("serves-spec", "SPEC-003")]
+    [SkippableTheory]
+    [InlineData(".mp4", new[] { 1, 0 })]
+    [InlineData(".mp4", new[] { 0, 0 })]
+    [InlineData(".mp4", new[] { 1, 1 })]
+    [InlineData(".mkv", new[] { 0, 2 })]
+    public async Task Join_OfPartsThatDoNotFollowEachOther_KeepsEveryPacket(string extension, int[] order)
+    {
+        RequireBinaries();
+        var (_, parts) = await SplitWithSoundAsync("x264open", extension, new[] { 4.0, 8.0 });
+        var clips = order.Select(i => parts[i]).ToArray();
+
+        var result = await JoinAsync(clips, extension);
+
+        var held = 0;
+        foreach (var clip in clips)
+        {
+            held += (await PacketTimesAsync(clip, "v:0")).Count;
+        }
+
+        (await PacketTimesAsync(result.OutputPath!, "v:0")).Should().HaveCount(held);
+    }
+
+    // serves-spec: SPEC-003#I41 - ffmpeg moves every time of a join up by what clip 1 holds before zero (hidden footage here,
+    // the sound's priming below) before the filter sees it, so the copy is looked for from the picture's first packet.
+    [Trait("serves-spec", "SPEC-003")]
+    [SkippableFact]
+    public async Task Join_OfThePartsOfATrimmedVideo_WhoseFirstHidesItsStart_IsWholeInMatroska()
+    {
+        RequireBinaries();
+        var whole = await SourceWithSoundAsync("x264open", ".mp4", 12);
+        var trimmed = In("trimmed.mp4");
+        await MakeAsync(FfmpegArgs.ForFfmpeg().Raw("-y", "-loglevel", "error", "-ss", "1").Input(whole).Raw("-c", "copy")
+            .Output(trimmed));
+        var parts = await SplitAsync(trimmed, new[] { 5.0 });
+
+        var result = await JoinAsync(parts, ".mkv");
+
+        (await FramesAsync(result.OutputPath!)).Should().Equal(await FramesAsync(whole), "a Matroska file shows what the trim hid");
+        (await SmartCutJointIntegrity.DecodeAsync(result.OutputPath!)).DecoderErrorLines.Should().Be(0);
+    }
+
+    // serves-spec: SPEC-003#I41 - the last part is one picture, the keyframe itself: the window round it is narrower than the
+    // sound's priming.
+    [Trait("serves-spec", "SPEC-003")]
+    [SkippableTheory]
+    [InlineData(".mp4", 48000)]
+    [InlineData(".mkv", 8000)]
+    public async Task Join_WhereTheLastPartIsOnlyTheRepeatedPicture_HoldsItOnce(string extension, int sampleRate)
+    {
+        RequireBinaries();
+        var whole = await SourceWithSoundAsync("x264open", extension, 241.0 / 30, sampleRate);
+        var parts = await SplitAsync(whole, new[] { 8.0 });
+        var source = await PacketTimesAsync(whole, "v:0");
+        ((await PacketTimesAsync(parts[0], "v:0")).Count + (await PacketTimesAsync(parts[1], "v:0")).Count)
+            .Should().Be(source.Count + 1, "precondition: the keyframe is in both parts");
+
+        var result = await JoinAsync(parts, extension);
+
+        (await PacketTimesAsync(result.OutputPath!, "v:0")).Should().HaveCount(source.Count);
+        (await FramesAsync(result.OutputPath!)).Should().Equal(await FramesAsync(whole));
+    }
+
+    /// <summary>A clip of the given length with sound.</summary>
+    private async Task<string> SourceWithSoundAsync(string shape, string extension, double seconds, int sampleRate = 48000)
+    {
+        var whole = In("whole" + extension);
+        var length = seconds.ToString("0.######", System.Globalization.CultureInfo.InvariantCulture);
+        await MakeAsync(FfmpegArgs.ForFfmpeg().Raw("-y", "-loglevel", "error")
+            .Raw("-f", "lavfi", "-i", $"testsrc=duration={length}:size=320x240:rate=30")
+            .Raw("-f", "lavfi", "-i", $"sine=duration={length}:sample_rate={sampleRate}")
+            .Raw(Encoder(shape)).Raw("-pix_fmt", "yuv420p", "-c:a", "aac")
+            .Output(whole));
+        return whole;
+    }
+
+    /// <summary>Every part of the app's own split of a file.</summary>
+    private async Task<string[]> SplitAsync(string path, double[] cuts)
+    {
+        var split = await new SplitEngine(Runner(), Probe()).SplitAsync(new SplitRequest(
+            path, cuts.Select(c => TimeSpan.FromSeconds(c)).ToArray(), In("parts")));
+        var parts = split.Segments.Select(s => s.Path).ToArray();
+        parts.Should().HaveCount(cuts.Length + 1);
+        return parts;
+    }
+
+    /// <summary>A 12 s clip with sound and every part of the app's own split of it.</summary>
+    private async Task<(string Whole, string[] Parts)> SplitWithSoundAsync(string shape, string extension, double[] cuts)
+    {
+        var whole = await SourceWithSoundAsync(shape, extension, 12);
+        return (whole, await SplitAsync(whole, cuts));
+    }
+
+    /// <summary>The presentation times of a stream's packets, in seconds, in order of time.</summary>
+    private static async Task<IReadOnlyList<double>> PacketTimesAsync(string path, string stream)
+    {
+        var json = await new FfprobeRunner(Locator()).RunJsonAsync(FfmpegArgs.ForFfprobe()
+            .Raw("-v", "error", "-select_streams", stream, "-show_entries", "packet=pts_time", "-print_format", "json")
+            .Input(path));
+        using var doc = System.Text.Json.JsonDocument.Parse(json);
+        return doc.RootElement.GetProperty("packets").EnumerateArray()
+            .Select(p => double.Parse(p.GetProperty("pts_time").GetString()!, System.Globalization.CultureInfo.InvariantCulture))
+            .OrderBy(t => t)
+            .ToList();
+    }
+
+    /// <summary>The joined stream holds a packet at each of the source's times, all moved by one same offset at most.</summary>
+    private static async Task ShouldHoldTheSourcesTimesAsync(string joined, string whole, string stream)
+    {
+        var source = await PacketTimesAsync(whole, stream);
+        var times = await PacketTimesAsync(joined, stream);
+        times.Should().HaveCount(source.Count, stream);
+        var offset = times[0] - source[0];
+        times.Zip(source, (t, s) => Math.Abs(t - s - offset)).Max()
+            .Should().BeLessThan(0.003, "{0}: a packet after a joint keeps its time (Matroska rounds to 1 ms)", stream);
+    }
+
     // serves-spec: SPEC-003#I39 - the same for parts that keep their leading pictures, as a plain stream copy writes them: they
     // decode against the part before them, and the result's note says only that they may not.
     [Trait("serves-spec", "SPEC-003")]

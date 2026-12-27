@@ -68,7 +68,7 @@ public interface IMediaProbe
 public sealed record KeyframeScanCall(Task<IReadOnlyList<TimeSpan>> Keyframes, Task Ended);
 
 /// <inheritdoc cref="IMediaProbe" />
-public sealed class MediaProbe : IMediaProbe, IReadLengthProbe, IVideoFrameProbe, ISeekLandingProbe, IHeadKeyframeProbe, IClipHeadProbe, ISoundPacketProbe, IKeyframePacketProbe, IHiddenEdgesProbe, ICutKeyframeProbe, IOpeningKeyframeProbe, IEditPiecesProbe
+public sealed class MediaProbe : IMediaProbe, IReadLengthProbe, IVideoFrameProbe, ISeekLandingProbe, IHeadKeyframeProbe, IClipHeadProbe, ISoundPacketProbe, IKeyframePacketProbe, IHiddenEdgesProbe, ICutKeyframeProbe, IOpeningKeyframeProbe, IEditPiecesProbe, IRepeatedKeyframeProbe
 {
     /// <summary>
     /// The picture, for every read of its packets: the first video stream that is not a cover picture (ffmpeg's <c>V</c>). ffprobe's
@@ -2254,6 +2254,98 @@ public sealed class MediaProbe : IMediaProbe, IReadLengthProbe, IVideoFrameProbe
         }
 
         return withoutPts && reordered ? null : times;
+    }
+
+    /// <summary>
+    /// The most packets read from a file's last keyframe to its end (T-393). Only the pictures shown before that keyframe may follow
+    /// it where it is one a split repeated, and a decoder holds no more than 16 such frames (32 fields): a read that fills this many
+    /// is of something else.
+    /// </summary>
+    internal const int JointTailPackets = 64;
+
+    /// <inheritdoc />
+    public async Task<RepeatedKeyframe?> FindRepeatedKeyframeAsync(
+        string before, int beforeStream, TimeSpan beforeEnd, string path, int stream, CancellationToken ct = default)
+    {
+        // What the next file opens on, and the picture stored after it, with no seek.
+        var head = await JointPacketsAsync(path, stream, "%+#2", ct).ConfigureAwait(false);
+        if (head is not { Count: > 0 } || !IsKeyframeFlag(head[0].Flags) || string.IsNullOrEmpty(head[0].DataHash)
+            || !TryParseSeconds(head[0].PtsTime, out var time)
+            || !long.TryParse(head[0].Pos, NumberStyles.None, CultureInfo.InvariantCulture, out var position))
+        {
+            return null;
+        }
+
+        // A file that holds pictures shown before its keyframe repeats those too, and is not left without the keyframe alone.
+        if (head.Count > 1 && (!TryParseSeconds(head[1].PtsTime, out var second) || second < time))
+        {
+            return null;
+        }
+
+        // A read that starts at the file's end lands on its last keyframe.
+        var interval = string.Create(CultureInfo.InvariantCulture, $"{beforeEnd.TotalSeconds:0.######}%+#{JointTailPackets}");
+        var tail = await JointPacketsAsync(before, beforeStream, interval, ct).ConfigureAwait(false);
+        if (tail is null || tail.Count >= JointTailPackets)
+        {
+            return null;
+        }
+
+        var at = tail.FindLastIndex(p => IsKeyframeFlag(p.Flags));
+        if (at < 0 || at == tail.Count - 1
+            || !string.Equals(tail[at].DataHash, head[0].DataHash, StringComparison.Ordinal)
+            || !TryParseSeconds(tail[at].PtsTime, out var timeBefore))
+        {
+            return null;
+        }
+
+        // Only pictures shown before it follow it there; anything shown after it means the two files overlap in another way.
+        if (!tail.Skip(at + 1).All(p => TryParseSeconds(p.PtsTime, out var shown) && shown < timeBefore))
+        {
+            return null;
+        }
+
+        // The join names the copy it leaves out by its position: the one it keeps must not sit at the same one.
+        return long.TryParse(tail[at].Pos, NumberStyles.None, CultureInfo.InvariantCulture, out var kept) && kept != position
+            ? new RepeatedKeyframe(position, timeBefore, time)
+            : null;
+    }
+
+    /// <inheritdoc />
+    public async Task<TimeSpan?> FirstKeyframeTimeAsync(string path, int stream, CancellationToken ct = default)
+    {
+        var head = await JointPacketsAsync(path, stream, "%+#1", ct).ConfigureAwait(false);
+        return head is { Count: > 0 } && IsKeyframeFlag(head[0].Flags) && TryParseSeconds(head[0].PtsTime, out var time)
+            ? time
+            : null;
+    }
+
+    /// <summary>The packets of one stream over one read interval, each with its position and a hash of its bytes; null when unreadable.</summary>
+    private async Task<List<FfprobePacket>?> JointPacketsAsync(string path, int stream, string interval, CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(path) || !File.Exists(path) || stream < 0)
+        {
+            return null;
+        }
+
+        var args = FfmpegArgs.ForFfprobe()
+            .Raw(
+                "-v", "error",
+                "-select_streams", stream.ToString(CultureInfo.InvariantCulture),
+                "-read_intervals", interval,
+                "-show_entries", "packet=pts_time,flags,pos,data_hash",
+                "-show_data_hash", "md5",
+                "-print_format", "json")
+            .WithPresentationTimes(path)
+            .Input(path);
+
+        try
+        {
+            return JsonDeserialize<FfprobePacketsRoot>(await _ffprobe.RunJsonAsync(args, ct).ConfigureAwait(false))?.Packets;
+        }
+        catch (Exception ex) when (ex is FfprobeException or JsonException)
+        {
+            return null;
+        }
     }
 
     /// <summary>

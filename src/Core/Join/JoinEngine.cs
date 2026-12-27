@@ -46,6 +46,7 @@ public sealed class JoinEngine : IJoinEngine
     private readonly IMediaProbe _probe;
     private readonly IClipHeadProbe? _heads;
     private readonly IOpeningKeyframeProbe? _openings;
+    private readonly IRepeatedKeyframeProbe? _repeats;
     private readonly ErrorLogWriter _logWriter;
 
     /// <summary>How the temp sweep and a refused last step wait between tries (T-295, T-304); a test replaces it.</summary>
@@ -70,6 +71,7 @@ public sealed class JoinEngine : IJoinEngine
         _probe = probe ?? throw new ArgumentNullException(nameof(probe));
         _heads = probe as IClipHeadProbe; // MediaProbe is one; a probe that is not leaves the list without inpoints
         _openings = probe as IOpeningKeyframeProbe; // and one that cannot say how a clip opens leaves the result without that note
+        _repeats = probe as IRepeatedKeyframeProbe; // and one that cannot compare a joint's two sides leaves every packet in
         _logWriter = logWriter ?? throw new ArgumentNullException(nameof(logWriter));
     }
 
@@ -222,10 +224,13 @@ public sealed class JoinEngine : IJoinEngine
 
             var midGroup = await MidGroupStartsAsync(req.InputPaths, ct).ConfigureAwait(false);
 
-            var listBody = JoinArgsBuilder.RenderConcatList(req.InputPaths, inpoints, data.Lengths);
+            var joints = await RepeatedPicturesAsync(req.InputPaths, inpoints, data.Lengths, ct).ConfigureAwait(false);
+
+            var listBody = JoinArgsBuilder.RenderConcatList(req.InputPaths, inpoints, joints.Lengths);
             await File.WriteAllTextAsync(listFile, listBody, ct).ConfigureAwait(false);
 
-            var args = JoinArgsBuilder.ConcatCopy(listFile, tempOut, data.IgnoreUnknown, data.OwnTracks, starts.KeepsTimes);
+            var args = JoinArgsBuilder.ConcatCopy(
+                listFile, tempOut, data.IgnoreUnknown, data.OwnTracks, starts.KeepsTimes, joints.Repeated, joints.PictureOrdinal);
 
             // Enforce the copy invariant at runtime, not just in tests.
             if (!JoinArgsBuilder.SatisfiesCopyInvariant(args.ToList()))
@@ -533,6 +538,92 @@ public sealed class JoinEngine : IJoinEngine
         info.VideoStreams
             .Where(v => !v.IsCoverPicture)
             .MaxBy(v => (long)(v.Width ?? 0) * (v.Height ?? 0));
+
+    /// <summary>The widest a repeated picture is looked for around its joint, either way (T-393).</summary>
+    private static readonly TimeSpan JointReach = TimeSpan.FromSeconds(0.5);
+
+    /// <summary>
+    /// T-393 (SPEC-003 I41): the joints where the next clip opens with the picture the one before ends with, as two parts of an
+    /// open-GOP video that followed each other do. With both copies in the file an H.264 decoder reads the group after the joint
+    /// wrong, and others show the picture twice. So the next clip's copy is left out, and the clip before is given the length that
+    /// puts the next one at that picture's own time: every picture and sound after the joint then keeps its place. Asked of MP4,
+    /// QuickTime and Matroska clips whose picture is reordered; a clip started at an inpoint, and a joint that cannot be read, stay
+    /// as they were.
+    /// </summary>
+    private async Task<Joints> RepeatedPicturesAsync(
+        IReadOnlyList<string> inputPaths, TimeSpan?[] inpoints, IReadOnlyList<TimeSpan?> lengths, CancellationToken ct)
+    {
+        var written = lengths.ToArray();
+        var repeated = new List<RepeatedPicture>();
+        if (_repeats is null || inputPaths.Count < 2)
+        {
+            return new Joints(written, repeated, 0);
+        }
+
+        var clips = new List<MediaInfo?>(inputPaths.Count);
+        foreach (var path in inputPaths)
+        {
+            clips.Add((await _probe.ProbeAsync(path, ct).ConfigureAwait(false) as ProbeResult.ProbeSucceeded)?.Info);
+        }
+
+        var at = TimeSpan.Zero; // where the clip before starts in the result
+        for (var i = 1; i < inputPaths.Count; i++)
+        {
+            if (clips[i - 1] is not { } before || clips[i] is not { } next)
+            {
+                return new Joints(written, repeated, 0); // the times past an unread clip are not known
+            }
+
+            // What the list states of the clip before, else its header's length, less what an inpoint skips.
+            var from = inpoints[i - 1] ?? before.StartTime;
+            var length = written[i - 1] ?? before.Duration - (from - before.StartTime);
+
+            if (inpoints[i] is null && Reads(before) && Reads(next)
+                && MainPicture(before) is { } first && MainPicture(next) is { VideoDelay: not 0 } picture
+                && await _repeats.FindRepeatedKeyframeAsync(
+                    inputPaths[i - 1], first.Index, before.StartTime + before.Duration, inputPaths[i], picture.Index, ct)
+                    .ConfigureAwait(false) is { } copy)
+            {
+                var own = copy.Time - next.StartTime;
+                var upTo = copy.TimeBefore - from - own;
+                if (upTo > TimeSpan.Zero)
+                {
+                    var shortest = upTo < next.Duration ? upTo : next.Duration;
+                    var reach = shortest / 2 < JointReach ? shortest / 2 : JointReach;
+                    written[i - 1] = length = upTo;
+                    repeated.Add(new RepeatedPicture(copy.Position, at + length + own, reach));
+                }
+            }
+
+            at += length;
+        }
+
+        if (repeated.Count == 0 || clips[0] is not { } head || MainPicture(head) is not { } main)
+        {
+            return new Joints(written, repeated, 0);
+        }
+
+        // The command looks for each copy from the first packet of the picture it writes, so the times above are counted from it.
+        if (await _repeats.FirstKeyframeTimeAsync(inputPaths[0], main.Index, ct).ConfigureAwait(false) is not { } first0)
+        {
+            return new Joints(lengths, Array.Empty<RepeatedPicture>(), 0);
+        }
+
+        var lead = first0 - head.StartTime;
+        return new Joints(
+            written,
+            repeated.Select(r => r with { At = r.At - lead }).ToList(),
+            head.VideoStreams.Count(v => v.Index < main.Index));
+
+        static bool Reads(MediaInfo info) =>
+            SplitArgsBuilder.IsMovContainer(info.Container) || SplitArgsBuilder.IsMatroskaContainer(info.Container);
+    }
+
+    /// <summary>What <see cref="RepeatedPicturesAsync"/> found.</summary>
+    /// <param name="Lengths">One per input: the length the list states for it, null for the file's own.</param>
+    /// <param name="Repeated">The packets the command leaves out.</param>
+    /// <param name="PictureOrdinal">Which video stream of the output the main picture is.</param>
+    private sealed record Joints(IReadOnlyList<TimeSpan?> Lengths, IReadOnlyList<RepeatedPicture> Repeated, int PictureOrdinal);
 
     /// <summary>
     /// T-354: the numbers (from 1) of the clips after the first that open in the middle of a group (an open GOP, as a part split

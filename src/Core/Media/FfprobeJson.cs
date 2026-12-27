@@ -182,4 +182,11 @@ internal sealed class FfprobePacket
     // The packet's bytes as ffprobe's -show_data hex dump; only the one-packet read of IsIdrKeyframeAsync asks for it (T-223).
     [JsonPropertyName("data")]
     public string? Data { get; set; }
+
+    // Where the file holds the packet, and a hash of its bytes (-show_data_hash); only the joint read asks for them (T-393).
+    [JsonPropertyName("pos")]
+    public string? Pos { get; set; }
+
+    [JsonPropertyName("data_hash")]
+    public string? DataHash { get; set; }
 }

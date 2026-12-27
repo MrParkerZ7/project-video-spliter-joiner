@@ -8,6 +8,10 @@ goal; `0.1.0` is the first end-to-end, shippable cut.
 ## [Unreleased]
 
 ### Fixed
+- **Parts of a video joined back together show the video you split.** Some `.mp4`, `.mov` and `.mkv` videos (with open groups
+  of pictures) keep the picture at a cut in both of its neighbouring parts, so that each plays on its own. Joined back in
+  order, an H.264 video then showed broken pictures for some seconds after the cut, with nothing said, and an MPEG-2 or MPEG-4
+  video showed one picture twice. The join now writes that picture once.
 - **Videos with a timecode track can be split.** Splitting an `.mp4`, `.m4v` or other such file that holds a camera's timecode or
   other metadata track failed before anything was written. It now writes its parts with all picture and sound; the data tracks
   are not copied, and the split finishes with a warning. A `.mov` keeps its timecode, as before (a split into all its parts can leave it

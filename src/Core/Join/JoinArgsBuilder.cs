@@ -5,6 +5,14 @@ using VideoSplitJoiner.Core.Split;
 namespace VideoSplitJoiner.Core.Join;
 
 /// <summary>
+/// The second copy of a picture at a joint, which the join leaves out (T-393): the keyframe packet <paramref name="Position"/> bytes
+/// into its own clip that lands within <paramref name="Within"/> of <paramref name="At"/>. <paramref name="At"/> is counted from the
+/// first packet of the picture in the result: ffmpeg moves every time of a join up by whatever the first clip holds before zero
+/// (hidden footage, the sound's priming), and that packet moves with them.
+/// </summary>
+public sealed record RepeatedPicture(long Position, TimeSpan At, TimeSpan Within);
+
+/// <summary>
 /// The SINGLE choke-point that builds the ffmpeg command the join engine runs, plus the
 /// concat-list-file rendering it depends on. The INVARIANT is that join is pure stream-copy
 /// (<c>-c copy</c>) via the concat demuxer, never a re-encode — factored out so a unit test
@@ -37,10 +45,12 @@ public static class JoinArgsBuilder
     /// <c>-map 0</c>: a track that only a later clip has is then in no output.
     /// <paramref name="keepTimes"/> (T-355) adds <c>-copyts</c>: the list's times are written as they are, not moved to start at
     /// zero, so what the first clip hides before zero stays hidden behind the output's own edit list.
+    /// <paramref name="repeated"/> (T-393), when it holds any, are packets of the picture to leave out, by ffmpeg's <c>noise</c>
+    /// bitstream filter on the video stream <paramref name="pictureOrdinal"/> of the output; nothing else is filtered.
     /// </summary>
     public static FfmpegArgs ConcatCopy(
         string listFilePath, string outputPath, bool ignoreUnknown = false, IReadOnlyList<int>? tracks = null,
-        bool keepTimes = false)
+        bool keepTimes = false, IReadOnlyList<RepeatedPicture>? repeated = null, int pictureOrdinal = 0)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(listFilePath);
         ArgumentException.ThrowIfNullOrWhiteSpace(outputPath);
@@ -72,9 +82,25 @@ public static class JoinArgsBuilder
             args.Raw("-copyts");
         }
 
-        return args
-            .Raw("-c", "copy")
-            .Output(outputPath);
+        args.Raw("-c", "copy");
+        if (repeated is { Count: > 0 })
+        {
+            args.Raw("-bsf:v:" + pictureOrdinal.ToString(CultureInfo.InvariantCulture), LeaveOut(repeated));
+        }
+
+        return args.Output(outputPath);
+    }
+
+    /// <summary>The <c>noise</c> filter that drops the named keyframe packets and passes every other packet as it is.</summary>
+    private static string LeaveOut(IReadOnlyList<RepeatedPicture> repeated)
+    {
+        static string Seconds(TimeSpan time) => time.TotalSeconds.ToString("0.######", CultureInfo.InvariantCulture);
+
+        // Commas are escaped: an unescaped one ends the filter. startpts is the stream's first packet.
+        var terms = repeated.Select(r => string.Create(
+            CultureInfo.InvariantCulture,
+            $@"eq(pos\,{r.Position})*between((pts-startpts)*tb\,{Seconds(r.At - r.Within)}\,{Seconds(r.At + r.Within)})"));
+        return "noise=drop=key*(" + string.Join("+", terms) + ")";
     }
 
     /// <summary>
