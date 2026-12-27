@@ -342,7 +342,7 @@ public sealed class JoinHiddenStartIntegrationTests : IDisposable
     }
 
     /// <summary>The real runner, keeping the last run's stderr and the concat list it read.</summary>
-    private sealed class JoinRunRecorder : IFfmpegRunner
+    internal sealed class JoinRunRecorder : IFfmpegRunner
     {
         public string StdErr { get; private set; } = string.Empty;
 
@@ -371,20 +371,7 @@ public sealed class JoinHiddenStartIntegrationTests : IDisposable
     private static async Task<int> PacketCountAsync(string path, string selector) =>
         (await SmartCutJointTiming.PacketsAsync(path, selector)).Count;
 
-    /// <summary>
-    /// How much longer the first sound track plays, decoded packet after packet, than the span of its own timestamps: packets
-    /// squeezed onto one another play one after the other.
-    /// </summary>
-    private async Task<double> SoundPastItsClockAsync(string path)
-    {
-        var pcm = In("sound-" + Guid.NewGuid().ToString("N") + ".raw");
-        await MakeAsync(FfmpegArgs.ForFfmpeg().Raw("-y", "-loglevel", "error").Input(path)
-            .Raw("-map", "0:a:0", "-f", "s16le", "-ac", "1", "-ar", "48000").Output(pcm));
-        var packets = await SmartCutJointTiming.PacketsAsync(path, "a:0");
-        // What is hidden before zero is not played, so the clock starts where the file does.
-        var clock = packets.Max(p => p.Pts + p.Duration) - Math.Max(0, packets.Min(p => p.Pts));
-        return (new FileInfo(pcm).Length / 2 / 48000.0) - clock;
-    }
+    private Task<double> SoundPastItsClockAsync(string path) => SoundClock.PastAsync(path, _dir);
 
     // serves-spec: SPEC-003#I34 - the repro, written first (T-347): the ticket's three joins, the same with a third clip after
     // the trimmed one, in QuickTime, and with no sound. No "DTS" line from the join, no squeezed picture step, every packet

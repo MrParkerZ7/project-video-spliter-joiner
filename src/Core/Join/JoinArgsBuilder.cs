@@ -13,6 +13,13 @@ namespace VideoSplitJoiner.Core.Join;
 public sealed record RepeatedPicture(long Position, TimeSpan At, TimeSpan Within);
 
 /// <summary>
+/// The pictures one clip hides at its end that the join still reads, and leaves out (T-394): the packets <paramref name="Positions"/>
+/// bytes into that clip that land between <paramref name="From"/> and <paramref name="To"/>, both counted as
+/// <see cref="RepeatedPicture.At"/> is.
+/// </summary>
+public sealed record HiddenPictures(IReadOnlyList<long> Positions, TimeSpan From, TimeSpan To);
+
+/// <summary>
 /// The SINGLE choke-point that builds the ffmpeg command the join engine runs, plus the
 /// concat-list-file rendering it depends on. The INVARIANT is that join is pure stream-copy
 /// (<c>-c copy</c>) via the concat demuxer, never a re-encode — factored out so a unit test
@@ -47,10 +54,12 @@ public static class JoinArgsBuilder
     /// zero, so what the first clip hides before zero stays hidden behind the output's own edit list.
     /// <paramref name="repeated"/> (T-393), when it holds any, are packets of the picture to leave out, by ffmpeg's <c>noise</c>
     /// bitstream filter on the video stream <paramref name="pictureOrdinal"/> of the output; nothing else is filtered.
+    /// <paramref name="hidden"/> (T-394), when it holds any, are pictures to leave out by the same filter.
     /// </summary>
     public static FfmpegArgs ConcatCopy(
         string listFilePath, string outputPath, bool ignoreUnknown = false, IReadOnlyList<int>? tracks = null,
-        bool keepTimes = false, IReadOnlyList<RepeatedPicture>? repeated = null, int pictureOrdinal = 0)
+        bool keepTimes = false, IReadOnlyList<RepeatedPicture>? repeated = null, int pictureOrdinal = 0,
+        IReadOnlyList<HiddenPictures>? hidden = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(listFilePath);
         ArgumentException.ThrowIfNullOrWhiteSpace(outputPath);
@@ -83,24 +92,35 @@ public static class JoinArgsBuilder
         }
 
         args.Raw("-c", "copy");
-        if (repeated is { Count: > 0 })
+        if (repeated is { Count: > 0 } || hidden is { Count: > 0 })
         {
-            args.Raw("-bsf:v:" + pictureOrdinal.ToString(CultureInfo.InvariantCulture), LeaveOut(repeated));
+            args.Raw(
+                "-bsf:v:" + pictureOrdinal.ToString(CultureInfo.InvariantCulture),
+                LeaveOut(repeated ?? Array.Empty<RepeatedPicture>(), hidden ?? Array.Empty<HiddenPictures>()));
         }
 
         return args.Output(outputPath);
     }
 
-    /// <summary>The <c>noise</c> filter that drops the named keyframe packets and passes every other packet as it is.</summary>
-    private static string LeaveOut(IReadOnlyList<RepeatedPicture> repeated)
+    /// <summary>The <c>noise</c> filter that drops the named packets and passes every other packet as it is.</summary>
+    private static string LeaveOut(IReadOnlyList<RepeatedPicture> repeated, IReadOnlyList<HiddenPictures> hidden)
     {
         static string Seconds(TimeSpan time) => time.TotalSeconds.ToString("0.######", CultureInfo.InvariantCulture);
 
         // Commas are escaped: an unescaped one ends the filter. startpts is the stream's first packet.
-        var terms = repeated.Select(r => string.Create(
-            CultureInfo.InvariantCulture,
-            $@"eq(pos\,{r.Position})*between((pts-startpts)*tb\,{Seconds(r.At - r.Within)}\,{Seconds(r.At + r.Within)})"));
-        return "noise=drop=key*(" + string.Join("+", terms) + ")";
+        static string Lands(TimeSpan from, TimeSpan to) => $@"between((pts-startpts)*tb\,{Seconds(from)}\,{Seconds(to)})";
+
+        var drops = new List<string>();
+        if (repeated.Count > 0)
+        {
+            var copies = repeated.Select(r => string.Create(
+                CultureInfo.InvariantCulture, $@"eq(pos\,{r.Position})*{Lands(r.At - r.Within, r.At + r.Within)}"));
+            drops.Add("key*(" + string.Join("+", copies) + ")");
+        }
+
+        drops.AddRange(hidden.Select(h => Lands(h.From, h.To) + "*("
+            + string.Join("+", h.Positions.Select(p => string.Create(CultureInfo.InvariantCulture, $@"eq(pos\,{p})"))) + ")"));
+        return "noise=drop=" + string.Join("+", drops);
     }
 
     /// <summary>
@@ -111,9 +131,12 @@ public static class JoinArgsBuilder
     /// <paramref name="inpoints"/> (T-347), one per input when given, adds an <c>inpoint</c> line under each input that has one:
     /// the time of a source that the concat demuxer starts that clip at. <paramref name="lengths"/> (T-380), likewise, adds a
     /// <c>duration</c> line: how long that clip is, for a file whose header states another length. The demuxer places the next clip by it.
+    /// <paramref name="outpoints"/> (T-394), likewise, adds an <c>outpoint</c> line: the decoding time the demuxer stops reading that
+    /// clip at.
     /// </summary>
     public static string RenderConcatList(
-        IReadOnlyList<string> inputPaths, IReadOnlyList<TimeSpan?>? inpoints = null, IReadOnlyList<TimeSpan?>? lengths = null)
+        IReadOnlyList<string> inputPaths, IReadOnlyList<TimeSpan?>? inpoints = null, IReadOnlyList<TimeSpan?>? lengths = null,
+        IReadOnlyList<TimeSpan?>? outpoints = null)
     {
         ArgumentNullException.ThrowIfNull(inputPaths);
 
@@ -125,6 +148,11 @@ public static class JoinArgsBuilder
             if (inpoints?[i] is { } inpoint)
             {
                 lines.Add($"inpoint {SplitPlanner.ToFfmpegSeconds(inpoint)}");
+            }
+
+            if (outpoints?[i] is { } outpoint)
+            {
+                lines.Add($"outpoint {SplitPlanner.ToFfmpegSeconds(outpoint)}");
             }
 
             if (lengths?[i] is { } length)

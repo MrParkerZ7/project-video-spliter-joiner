@@ -68,7 +68,7 @@ public interface IMediaProbe
 public sealed record KeyframeScanCall(Task<IReadOnlyList<TimeSpan>> Keyframes, Task Ended);
 
 /// <inheritdoc cref="IMediaProbe" />
-public sealed class MediaProbe : IMediaProbe, IReadLengthProbe, IVideoFrameProbe, ISeekLandingProbe, IHeadKeyframeProbe, IClipHeadProbe, ISoundPacketProbe, IKeyframePacketProbe, IHiddenEdgesProbe, ICutKeyframeProbe, IOpeningKeyframeProbe, IEditPiecesProbe, IRepeatedKeyframeProbe
+public sealed class MediaProbe : IMediaProbe, IReadLengthProbe, IVideoFrameProbe, ISeekLandingProbe, IHeadKeyframeProbe, IClipHeadProbe, ISoundPacketProbe, IKeyframePacketProbe, IHiddenEdgesProbe, ICutKeyframeProbe, IOpeningKeyframeProbe, IEditPiecesProbe, IRepeatedKeyframeProbe, IClipEndProbe
 {
     /// <summary>
     /// The picture, for every read of its packets: the first video stream that is not a cover picture (ffmpeg's <c>V</c>). ffprobe's
@@ -1232,6 +1232,144 @@ public sealed class MediaProbe : IMediaProbe, IReadLengthProbe, IVideoFrameProbe
         }
 
         return new HiddenEdges(sound.Any(p => p.Hidden && p.Time < -HiddenPriming), from);
+    }
+
+    /// <summary>
+    /// How far before a clip's stated end its last packets are read from (T-394): past the second a demuxer can let one track run
+    /// behind another in the order it hands them out, so nothing read before this can be past the cut.
+    /// </summary>
+    private static readonly TimeSpan ClipEndReach = TimeSpan.FromSeconds(2);
+
+    /// <summary>
+    /// How far before the first left-out picture's decoding time a clip is cut (T-394): more than the rounding of a printed time,
+    /// far less than the step between two pictures.
+    /// </summary>
+    private static readonly TimeSpan ClipEndRounding = TimeSpan.FromTicks(50);
+
+    /// <summary>
+    /// One packet at the end of a file, as <see cref="ClipEndOf"/> reads it: <paramref name="Decoded"/> is its decoding time and
+    /// <paramref name="Hidden"/> says the edit list does not show it.
+    /// </summary>
+    internal readonly record struct EndPacket(
+        int Track, bool Sound, TimeSpan Time, TimeSpan Decoded, TimeSpan Duration, bool Hidden, long Position);
+
+    /// <inheritdoc />
+    public async Task<ClipEnd?> GetClipEndAsync(string path, int videoStreamIndex, TimeSpan end, CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
+        {
+            return null;
+        }
+
+        var from = end - ClipEndReach;
+        var packets = await ReadEndPacketsAsync(
+            path,
+            string.Create(CultureInfo.InvariantCulture, $"{Math.Max(0, from.TotalSeconds):0.######}%{TailWindowEnd}"),
+            ct).ConfigureAwait(false);
+        // A picture that ends well before the sound has none shown in that window: read the file whole.
+        if (packets is not null && !packets.Any(p => p.Track == videoStreamIndex && !p.Hidden))
+        {
+            packets = await ReadEndPacketsAsync(path, null, ct).ConfigureAwait(false);
+        }
+
+        return packets is null ? null : ClipEndOf(packets, videoStreamIndex);
+    }
+
+    /// <summary>
+    /// Where the copy of a file ends, from its last packets in the order the demuxer hands them out. Where the file hides pictures at
+    /// its end, the copy stops after the last shown picture in decoding order: nothing shown is built from a picture decoded later.
+    /// Hidden ones decoded before it stay, since shown pictures can be built from them. A concat stops reading a file at the first
+    /// packet, of any track, decoded at its cut or later, so the cut is later where shown pictures or sound are handed out behind
+    /// packets decoded after that; the hidden pictures read before it are then named, to be left out.
+    /// </summary>
+    internal static ClipEnd? ClipEndOf(IReadOnlyList<EndPacket> packets, int videoStreamIndex)
+    {
+        var picture = packets.Where(p => p.Track == videoStreamIndex).ToList();
+        if (picture.Count == 0)
+        {
+            return null;
+        }
+
+        var whole = new ClipEnd(picture.Max(p => p.Time + p.Duration), null, Array.Empty<HiddenPicture>());
+        var shown = picture.Where(p => !p.Hidden).ToList();
+        if (shown.Count == 0)
+        {
+            return whole;
+        }
+
+        var lastShown = shown.Max(p => p.Time);
+        var lastDecoded = shown.Max(p => p.Decoded);
+        var after = picture.Where(p => p.Decoded > lastDecoded).Select(p => p.Decoded).ToList();
+        if (after.Count == 0 || !picture.Any(p => p.Hidden && p.Time > lastShown))
+        {
+            return whole;
+        }
+
+        var first = after.Min(); // the first picture left out
+        var last = -1; // the last packet the copy has to reach: a picture it keeps, or any sound
+        for (var i = 0; i < packets.Count; i++)
+        {
+            if (packets[i].Sound || (packets[i].Track == videoStreamIndex && packets[i].Decoded < first))
+            {
+                last = i;
+            }
+        }
+
+        var cut = first - ClipEndRounding;
+        for (var i = 0; i <= last; i++)
+        {
+            if (packets[i].Decoded >= cut)
+            {
+                cut = packets[i].Decoded + TimeSpan.FromMilliseconds(1);
+            }
+        }
+
+        var read = packets.TakeWhile(p => p.Decoded < cut).Where(p => p.Track == videoStreamIndex).ToList();
+        var dropped = read.Where(p => p.Decoded >= first && p.Position >= 0).Select(p => new HiddenPicture(p.Position, p.Time)).ToList();
+        return new ClipEnd(read.Where(p => p.Decoded < first).Max(p => p.Time + p.Duration), cut, dropped);
+    }
+
+    /// <summary>Every packet of <paramref name="interval"/>, or of the whole file when it is null, in the demuxer's order.</summary>
+    private async Task<IReadOnlyList<EndPacket>?> ReadEndPacketsAsync(string path, string? interval, CancellationToken ct)
+    {
+        var args = FfmpegArgs.ForFfprobe().Raw("-v", "error");
+        if (interval is not null)
+        {
+            args.Raw("-read_intervals", interval);
+        }
+
+        args.Raw("-show_entries", "packet=codec_type,stream_index,pts_time,dts_time,duration_time,flags,pos", "-print_format", "json")
+            .Input(path);
+
+        FfprobePacketsRoot? root;
+        try
+        {
+            root = JsonDeserialize<FfprobePacketsRoot>(await _ffprobe.RunJsonAsync(args, ct).ConfigureAwait(false));
+        }
+        catch (Exception ex) when (ex is FfprobeException or JsonException)
+        {
+            return null;
+        }
+
+        var packets = new List<EndPacket>();
+        foreach (var packet in root?.Packets ?? new List<FfprobePacket>())
+        {
+            if (!TryParseSeconds(packet.PtsTime, out var time) && !TryParseSeconds(packet.DtsTime, out time))
+            {
+                continue;
+            }
+
+            packets.Add(new EndPacket(
+                packet.StreamIndex ?? -1,
+                packet.CodecType == "audio",
+                time,
+                TryParseSeconds(packet.DtsTime, out var decoded) ? decoded : time,
+                TryParseSeconds(packet.DurationTime, out var duration) ? duration : TimeSpan.Zero,
+                packet.Flags?.Contains('D') == true,
+                long.TryParse(packet.Pos, NumberStyles.None, CultureInfo.InvariantCulture, out var position) ? position : -1));
+        }
+
+        return packets;
     }
 
     /// <inheritdoc />
