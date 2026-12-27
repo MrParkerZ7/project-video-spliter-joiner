@@ -8,6 +8,11 @@ goal; `0.1.0` is the first end-to-end, shippable cut.
 ## [Unreleased]
 
 ### Fixed
+- **Videos with a timecode track can be split.** Splitting an `.mp4`, `.m4v` or other such file that holds a camera's timecode or
+  other metadata track failed before anything was written. It now writes its parts with all picture and sound; the data tracks
+  are not copied, and the split finishes with a warning. A `.mov` keeps its timecode, as before (a split into all its parts can leave it
+  in part 1 only, and then says so). An iPhone's metadata track in a `.mov` was written so that nothing could read
+  it; it is now left out, with a warning.
 - **A video put together from several pieces is no longer cut in the wrong place.** Some editors save an `.mp4` or `.mov` as a list of
   pieces of the original footage. Where two pieces meet, a part could hold pictures of another place, or miss all of its own, and the
   split was still reported done, or it failed with no useful reason. A cut that cannot be made there is now refused, and the message names

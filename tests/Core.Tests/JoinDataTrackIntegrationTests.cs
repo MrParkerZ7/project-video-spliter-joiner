@@ -60,7 +60,7 @@ public sealed class JoinDataTrackIntegrationTests : IDisposable
     }
 
     /// <summary>The timecode track renamed to an iPhone's kind of metadata track, which ffmpeg cannot write itself.</summary>
-    private static void TurnIntoMetadataTrack(string path)
+    internal static void TurnIntoMetadataTrack(string path)
     {
         var bytes = File.ReadAllBytes(path);
         var renamed = 0;

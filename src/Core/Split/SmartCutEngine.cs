@@ -183,7 +183,7 @@ public sealed class SmartCutEngine : ISmartCutEngine
         // Only re-encode when we can genuinely reproduce the source's streams. The end trim re-encodes nothing, but it asks the
         // same question: the Bulk Cut row decides from this one predicate whether it shows the end as requested, so the row and
         // the run must not disagree (SPEC-001 I71). A source with a subtitle, data or cover-picture stream is refused here too, for
-        // the head leg and the end trim alike (T-224, T-238): the lossless cut carries every stream and the reason says so.
+        // the head leg and the end trim alike (T-224, T-238): the lossless cut carries every stream its file can be written with (SPEC-001 I88) and the reason says so.
         if (!SmartCutArgsBuilder.TryResolveEncoders(ok.Info, out var vEnc, out _, out var why, inputPath, outputPath))
         {
             return new SmartCutResult(null, plan.Strategy, FellBack: true, why, TimeSpan.Zero, EndSnapped: endTrim);

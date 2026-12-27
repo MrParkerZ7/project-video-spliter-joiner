@@ -216,7 +216,7 @@ public static class SmartCutArgsBuilder
     /// the ffmpeg CLI: the concat takes the head's stream layout, so the final has video and audio and the subtitle is gone, with
     /// exit code 0. Giving the head <c>-c:s mov_text</c> keeps a <c>mov_text</c> track for that one kind, but the cover picture and
     /// the timecode track fail in the head or the join whatever it is given, and T-224 measured that the concat demuxer times a
-    /// copied subtitle by its own rules. The lossless cut carries every stream, so this file keeps it, and says why. No
+    /// copied subtitle by its own rules. The lossless cut carries every stream its file can be written with (SPEC-001 I88), so this file keeps it, and says why. No
     /// parentheses (the row warning wraps the reason in its own).
     /// </summary>
     internal const string ExtraStreamsReason = "frame-exact cutting is not supported yet for videos with subtitle, cover picture or data tracks";

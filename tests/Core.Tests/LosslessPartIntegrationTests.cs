@@ -146,6 +146,8 @@ public sealed class LosslessPartIntegrationTests : IClassFixture<LosslessBoundar
                     "-avoid_negative_ts", "disabled");
             case "timecode":
                 return await MakeAsync("timecode.mov", Join(Picture(10), Tone(10), Gop1, new[] { "-c:a", "aac", "-timecode", "01:00:00:00" }));
+            case "timecodemp4":
+                return await MakeAsync("timecode.mp4", Join(Picture(10), Tone(10), Gop1, new[] { "-c:a", "aac", "-timecode", "01:00:00:00" }));
             case "f4v":
                 return await MakeAsync("clip.f4v", "-i", await SourceAsync("bframes"), "-map", "0", "-c", "copy");
             case "webm":
@@ -399,6 +401,7 @@ public sealed class LosslessPartIntegrationTests : IClassFixture<LosslessBoundar
     [InlineData("coversubsmkv", 3.0, 6.0)]
     [InlineData("mkvchapters", 2.0, 4.0)]
     [InlineData("timecode", 3.0, 6.0)]
+    [InlineData("timecodemp4", 3.0, 6.0)] // T-391: the track is left out of each part
     [InlineData("f4v", 3.0, 6.0)]
     [InlineData("webm", 3.0, 6.0)]
     [InlineData("deck", 18.0, 36.0)]
@@ -516,6 +519,7 @@ public sealed class LosslessPartIntegrationTests : IClassFixture<LosslessBoundar
     [InlineData("sparse.mkv")]
     [InlineData("sparse.mp4")]
     [InlineData("sparse.mov")]
+    [InlineData("dataonly.mp4")] // T-391: a timecode that is left out, so no side file and nothing to read to the end for
     [InlineData("fontonly.mkv")] // an attachment and no other sparse track: a side file of attachments alone is written broken
     public async Task EveryPartOfAFileWithASparseTrack_IsReadNearItsOwnEnd_AndHoldsItsTracks(string name)
     {
@@ -538,7 +542,7 @@ public sealed class LosslessPartIntegrationTests : IClassFixture<LosslessBoundar
         {
             wrong.AddRange(await CheckAsync(plan, part, result.Segments[part - 1].Path));
             var written = await Streams(probe, result.Segments[part - 1].Path);
-            var expected = await Streams(probe, source);
+            var expected = name == "dataonly.mp4" ? "1 video, 1 sound, 0 other" : await Streams(probe, source);
             if (written != expected)
             {
                 wrong.Add($"part {part}: streams {written} for {expected}");
@@ -546,6 +550,12 @@ public sealed class LosslessPartIntegrationTests : IClassFixture<LosslessBoundar
         }
 
         kinds.Should().Contain("video");
+        if (name == "dataonly.mp4")
+        {
+            wrong.Should().ContainSingle(warning => warning.Contains("data tracks")); // T-391
+            wrong.RemoveAll(warning => warning.Contains("data tracks"));
+        }
+
         wrong.Should().BeEmpty();
     }
 
@@ -646,7 +656,7 @@ public sealed class LosslessPartIntegrationTests : IClassFixture<LosslessBoundar
                 new[] { "-attach", font, "-metadata:s:t", "mimetype=application/x-truetype-font" }));
         }
 
-        if (name.EndsWith(".mov", StringComparison.Ordinal))
+        if (name.EndsWith(".mov", StringComparison.Ordinal) || name.StartsWith("dataonly", StringComparison.Ordinal))
         {
             return await MakeAsync(name, Join(picture, Tone(60), codec, new[] { "-timecode", "01:00:00:00" }));
         }

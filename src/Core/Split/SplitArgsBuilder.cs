@@ -68,7 +68,8 @@ public static class SplitArgsBuilder
         IReadOnlyList<int>? segmentFrames = null,
         TimeSpan? until = null,
         int pictureOrdinal = 0,
-        TimeSpan? clockStep = null)
+        TimeSpan? clockStep = null,
+        IReadOnlyList<int>? leftOut = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(inputPath);
         ArgumentNullException.ThrowIfNull(interiorSnappedCuts);
@@ -87,9 +88,14 @@ public static class SplitArgsBuilder
         // T-321: the muxer cuts on no packet without a presentation time, which a program stream leaves off most of them.
         args.WithPresentationTimes(inputPath)
             .Input(inputPath)
-            .Raw("-map", "0")
-            .Raw("-c", "copy")
+            .Raw("-map", "0");
+        LeaveOut(args, leftOut);
+        args.Raw("-c", "copy")
             .Raw("-f", "segment");
+        if (NeedsNoTimecodeTrack(leftOut, outputPattern))
+        {
+            args.Raw("-segment_format_options", "write_tmcd=0");
+        }
 
         if (segmentFrames is not null)
         {
@@ -207,7 +213,8 @@ public static class SplitArgsBuilder
         TimeSpan? until = null,
         int pictureOrdinal = 0,
         TimeSpan? clockStep = null,
-        bool dropBeforeStart = false)
+        bool dropBeforeStart = false,
+        IReadOnlyList<int>? leftOut = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(inputPath);
         ArgumentException.ThrowIfNullOrWhiteSpace(outputPath);
@@ -256,11 +263,17 @@ public static class SplitArgsBuilder
             args.Raw("-bsf:" + Picture(pictureOrdinal), "noise=drop=" + DropFrom(stop - sourceStartTime - seekOffset));
         }
 
-        args.Raw("-map", "0")
-            .Raw("-c", "copy");
+        args.Raw("-map", "0");
+        LeaveOut(args, leftOut);
+        args.Raw("-c", "copy");
         if (dropBeforeStart)
         {
             args.Raw("-copypriorss", "0");
+        }
+
+        if (NeedsNoTimecodeTrack(leftOut, outputPath))
+        {
+            args.Raw("-write_tmcd", "0");
         }
 
         return args
@@ -305,7 +318,8 @@ public static class SplitArgsBuilder
         TimeSpan? until = null,
         bool clampEarlyCues = false,
         SideStreams? side = null,
-        int pictureOrdinal = 0)
+        int pictureOrdinal = 0,
+        IReadOnlyList<int>? leftOut = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(inputPath);
         ArgumentException.ThrowIfNullOrWhiteSpace(outputPath);
@@ -395,6 +409,7 @@ public static class SplitArgsBuilder
         if (side is null)
         {
             args.Raw("-map", "0");
+            LeaveOut(args, leftOut);
         }
         else
         {
@@ -411,6 +426,11 @@ public static class SplitArgsBuilder
         }
 
         args.Raw("-c", "copy");
+        if (NeedsNoTimecodeTrack(leftOut, outputPath))
+        {
+            args.Raw("-write_tmcd", "0");
+        }
+
         if (start is not null)
         {
             // Per stream: a bare -copypriorss drops the cover picture and the timecode track.
@@ -433,6 +453,58 @@ public static class SplitArgsBuilder
     }
 
     /// <summary>
+    /// T-391 (SPEC-001 I88): the places of the source's data tracks ffprobe knows no codec for (a camera's <c>tmcd</c> timecode, an
+    /// iPhone's <c>mebx</c> metadata) that a part named <paramref name="extension"/> cannot be written with. Most writers refuse them
+    /// ("Could not find tag for codec none"). QuickTime (<c>.mov</c>) writes a timecode track whole, and any other such track with no
+    /// sample description, which nothing can read back, so it keeps the timecode only.
+    /// </summary>
+    internal static IReadOnlyList<int> LeftOutTracks(MediaInfo info, string extension)
+    {
+        ArgumentNullException.ThrowIfNull(info);
+
+        var quickTime = IsQuickTimeName(extension);
+        if (info.UnreadableExtras is not { } unread || !(quickTime || RefusesUnreadData.Contains(extension, StringComparer.OrdinalIgnoreCase)))
+        {
+            return Array.Empty<int>();
+        }
+
+        return unread
+            .Where(t => string.Equals(t.Type, "data", StringComparison.OrdinalIgnoreCase) && !(quickTime && IsTimecodeTrack(t)))
+            .Select(t => t.Index)
+            .ToList();
+    }
+
+    /// <summary>True for a track tagged <c>tmcd</c>.</summary>
+    internal static bool IsTimecodeTrack(StreamInfo track) => string.Equals(track.CodecTag, "tmcd", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>True for a part name that ffmpeg's QuickTime writer takes.</summary>
+    internal static bool IsQuickTimeName(string extension) => string.Equals(extension, ".mov", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>The output names, besides <c>.mov</c>, whose muxer was measured to refuse such a track (ffmpeg n7.1.5).</summary>
+    private static readonly string[] RefusesUnreadData =
+        { ".mp4", ".m4v", ".3gp", ".3g2", ".f4v", ".mkv", ".webm", ".m2ts", ".mpg", ".mpeg", ".vob" };
+
+    /// <summary>The names ffmpeg writes with an MP4-family writer, which makes a timecode track from a picture's tag.</summary>
+    private static readonly string[] Mp4Writers = { ".mp4", ".m4v", ".3gp", ".3g2", ".f4v" };
+
+    /// <summary>Takes the tracks of <see cref="LeftOutTracks"/> back out of a <c>-map 0</c>.</summary>
+    private static void LeaveOut(FfmpegArgs args, IReadOnlyList<int>? leftOut)
+    {
+        foreach (var index in leftOut ?? Array.Empty<int>())
+        {
+            args.Raw("-map", "-0:" + index.ToString(CultureInfo.InvariantCulture));
+        }
+    }
+
+    /// <summary>
+    /// T-391: with a data track left out, an MP4 writer makes a timecode track of its own from the picture's <c>timecode</c> tag. That
+    /// is the source's start, wrong for every later part, so it is told to write none. Only those writers are told: the segment muxer
+    /// refuses an option its muxer does not know, and QuickTime keeps the source's own timecode track.
+    /// </summary>
+    private static bool NeedsNoTimecodeTrack(IReadOnlyList<int>? leftOut, string outputPath) =>
+        leftOut is { Count: > 0 } && Mp4Writers.Contains(Path.GetExtension(outputPath), StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
     /// The picture's stream specifier in an output of <c>-map 0</c>, which keeps the source's order: <c>v:0</c> is a cover stored ahead of
     /// the picture (<see cref="MediaInfo.PictureOrdinal"/>, T-343).
     /// </summary>
@@ -447,7 +519,7 @@ public static class SplitArgsBuilder
     /// <paramref name="outputPath"/>, at the source's own times. It reads the whole source, once for a split. A Matroska side file also
     /// gets a moment of silence: with attachments alone it has no packet, and ffmpeg writes such a file broken.
     /// </summary>
-    public static FfmpegArgs SideStreamsFile(string inputPath, string outputPath, bool matroska)
+    public static FfmpegArgs SideStreamsFile(string inputPath, string outputPath, bool matroska, IReadOnlyList<int>? leftOut = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(inputPath);
         ArgumentException.ThrowIfNullOrWhiteSpace(outputPath);
@@ -461,6 +533,7 @@ public static class SplitArgsBuilder
         }
 
         args.Raw("-map", "0", "-map", "-0:V", "-map", "-0:a");
+        LeaveOut(args, leftOut);
         if (matroska)
         {
             args.Raw("-map", "1:a");
