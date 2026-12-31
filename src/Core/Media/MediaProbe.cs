@@ -1246,6 +1246,9 @@ public sealed class MediaProbe : IMediaProbe, IReadLengthProbe, IVideoFrameProbe
     /// </summary>
     private static readonly TimeSpan ClipEndRounding = TimeSpan.FromTicks(50);
 
+    /// <summary>How near a packet's decoding time the cut may not stand (T-394): the rounding of a printed time.</summary>
+    private static readonly TimeSpan ClipEndTie = TimeSpan.FromTicks(20);
+
     /// <summary>
     /// One packet at the end of a file, as <see cref="ClipEndOf"/> reads it: <paramref name="Decoded"/> is its decoding time and
     /// <paramref name="Hidden"/> says the edit list does not show it.
@@ -1262,12 +1265,18 @@ public sealed class MediaProbe : IMediaProbe, IReadLengthProbe, IVideoFrameProbe
         }
 
         var from = end - ClipEndReach;
-        var packets = await ReadEndPacketsAsync(
-            path,
-            string.Create(CultureInfo.InvariantCulture, $"{Math.Max(0, from.TotalSeconds):0.######}%{TailWindowEnd}"),
-            ct).ConfigureAwait(false);
-        // A picture that ends well before the sound has none shown in that window: read the file whole.
-        if (packets is not null && !packets.Any(p => p.Track == videoStreamIndex && !p.Hidden))
+        // Asked to start at zero, ffprobe starts at the next keyframe, not the one at or before it: a clip that short is read whole.
+        var packets = from <= TimeSpan.Zero
+            ? await ReadEndPacketsAsync(path, null, ct).ConfigureAwait(false)
+            : await ReadEndPacketsAsync(
+                path,
+                string.Create(CultureInfo.InvariantCulture, $"{from.TotalSeconds:0.######}%{TailWindowEnd}"),
+                ct).ConfigureAwait(false);
+        // A seek lands on the keyframe at or before the window; where there is none it lands past it, and what it skipped is not
+        // known. A picture that ends well before the sound has none shown in the window. Either way the file is read whole.
+        if (from > TimeSpan.Zero && packets is not null
+            && (!packets.Any(p => p.Track == videoStreamIndex && !p.Hidden)
+                || !packets.Any(p => p.Track == videoStreamIndex && p.Decoded <= from)))
         {
             packets = await ReadEndPacketsAsync(path, null, ct).ConfigureAwait(false);
         }
@@ -1322,6 +1331,13 @@ public sealed class MediaProbe : IMediaProbe, IReadLengthProbe, IVideoFrameProbe
             {
                 cut = packets[i].Decoded + TimeSpan.FromMilliseconds(1);
             }
+        }
+
+        // A time printed to the microsecond stands a hair either side of the demuxer's own. The cut keeps clear of every packet's,
+        // so that what is read here is what the join reads: a picture read and not named would show.
+        while (packets.Any(p => (p.Decoded - cut).Duration() <= ClipEndTie))
+        {
+            cut += ClipEndRounding;
         }
 
         var read = packets.TakeWhile(p => p.Decoded < cut).Where(p => p.Track == videoStreamIndex).ToList();
@@ -2451,10 +2467,23 @@ public sealed class MediaProbe : IMediaProbe, IReadLengthProbe, IVideoFrameProbe
     /// <inheritdoc />
     public async Task<TimeSpan?> FirstKeyframeTimeAsync(string path, int stream, CancellationToken ct = default)
     {
-        var head = await JointPacketsAsync(path, stream, "%+#1", ct).ConfigureAwait(false);
-        return head is { Count: > 0 } && IsKeyframeFlag(head[0].Flags) && TryParseSeconds(head[0].PtsTime, out var time)
-            ? time
-            : null;
+        // The first packet, as a rule. A clip that starts between keyframes is read further, since a copy leaves out what comes
+        // before its first one (T-394): a minute of it, then all of it.
+        foreach (var interval in new[] { "%+#1", "%+60", "%+" + TailWindowEnd })
+        {
+            var head = await JointPacketsAsync(path, stream, interval, ct).ConfigureAwait(false);
+            if (head is not { Count: > 0 })
+            {
+                return null;
+            }
+
+            if (head.FirstOrDefault(p => IsKeyframeFlag(p.Flags)) is { } keyframe)
+            {
+                return TryParseSeconds(keyframe.PtsTime, out var time) ? time : null;
+            }
+        }
+
+        return null;
     }
 
     /// <summary>The packets of one stream over one read interval, each with its position and a hash of its bytes; null when unreadable.</summary>

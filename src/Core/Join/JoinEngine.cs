@@ -54,6 +54,12 @@ public sealed class JoinEngine : IJoinEngine
     /// <summary>How the temp sweep and a refused last step wait between tries (T-295, T-304); a test replaces it.</summary>
     internal Func<TimeSpan, Task> SweepDelay { get; set; } = Task.Delay;
 
+    /// <summary>
+    /// The longest drop filter the command carries itself (T-394); a longer one is read from a file, since Windows takes no command
+    /// line past 32767 characters. A test lowers it.
+    /// </summary>
+    internal int LongestInlineFilter { get; set; } = 8000;
+
     /// <summary>How the result takes its name (T-304): a plain move that never writes over a file. Tests watch one here.</summary>
     internal Action<string, string> Rename { get; set; } = (from, to) => File.Move(from, to);
 
@@ -205,6 +211,7 @@ public sealed class JoinEngine : IJoinEngine
         // --- Write the concat list file + a temp output, then move into place (cancel-safe). ---
         var listFile = Path.Combine(Path.GetTempPath(), "vsj-join-" + Guid.NewGuid().ToString("N") + ".txt");
         var tempOut = outFull + ".vsj-join-" + Guid.NewGuid().ToString("N") + Path.GetExtension(outFull);
+        var filterFile = listFile + ".bsf"; // written only for a drop filter too long for the command line
 
         // Set once a refused last step has thrown: its error says whether the working file stayed.
         var accountedFor = false;
@@ -243,9 +250,16 @@ public sealed class JoinEngine : IJoinEngine
             var listBody = JoinArgsBuilder.RenderConcatList(req.InputPaths, inpoints, joints.Lengths, ends.Cuts);
             await File.WriteAllTextAsync(listFile, listBody, ct).ConfigureAwait(false);
 
+            var filter = JoinArgsBuilder.DropFilter(joints.Repeated, joints.Hidden);
+            var inFile = filter?.Length > LongestInlineFilter;
+            if (inFile)
+            {
+                await File.WriteAllTextAsync(filterFile, filter, ct).ConfigureAwait(false);
+            }
+
             var args = JoinArgsBuilder.ConcatCopy(
                 listFile, tempOut, data.IgnoreUnknown, data.OwnTracks, starts.KeepsTimes, joints.Repeated, joints.PictureOrdinal,
-                joints.Hidden);
+                joints.Hidden, inFile ? filterFile : null);
 
             // Enforce the copy invariant at runtime, not just in tests.
             if (!JoinArgsBuilder.SatisfiesCopyInvariant(args.ToList()))
@@ -271,7 +285,8 @@ public sealed class JoinEngine : IJoinEngine
                 // Persist the FULL stderr (+ command + exit code + timestamp) to a per-run log so the
                 // user has the complete output, not just the tail. Best-effort — a write failure
                 // returns null and never aborts the (already-failing) op.
-                var command = "ffmpeg " + string.Join(" ", args.ToList());
+                var command = "ffmpeg " + string.Join(" ", args.ToList())
+                    + (inFile ? Environment.NewLine + "the file it read its filter from held: " + filter : string.Empty);
                 var logPath = _logWriter.TryWrite("join", command, result.ExitCode, fullStdErr);
 
                 return JoinResult.RefusedWithLog(
@@ -335,6 +350,7 @@ public sealed class JoinEngine : IJoinEngine
             }
 
             await TempSweep.DeleteAsync(listFile, SweepDelay).ConfigureAwait(false);
+            await TempSweep.DeleteAsync(filterFile, SweepDelay).ConfigureAwait(false);
         }
     }
 
@@ -606,7 +622,7 @@ public sealed class JoinEngine : IJoinEngine
     /// end behind an edit list; the concat demuxer hands those pictures out as far as the next keyframe and places the next clip
     /// where the shown length ends, so they showed, or were squeezed onto the next clip. Such a clip gets an <c>outpoint</c> right
     /// after its last shown picture in decoding order, later where shown sound is stored behind that (the pictures read before it
-    /// are then left out by position). The hidden pictures decoded before the last shown one stay, a few at most: shown ones can be
+    /// are then left out by the command). The hidden pictures decoded before the last shown one stay, a few at most: shown ones can be
     /// built from them. Every clip followed by another whose last picture ends after its stated length (those, and an ordinary
     /// <c>-t</c> trim's) is given the length that puts the next clip after it. A clip put together from pieces of its video is left
     /// as it is and named.
@@ -665,7 +681,10 @@ public sealed class JoinEngine : IJoinEngine
     private sealed record ClipEnds(
         TimeSpan?[] Lengths, TimeSpan?[] Cuts, IReadOnlyList<HiddenPicture>[] Dropped, List<int> Pieced);
 
-    /// <summary>How far to either side of where a clip's hidden pictures land they are looked for (T-394).</summary>
+    /// <summary>
+    /// The furthest to either side of where a hidden picture lands it is looked for (T-394). A short clip is looked in more
+    /// narrowly: a copy of it next to it holds the same position one clip's length away.
+    /// </summary>
     private static readonly TimeSpan HiddenReach = TimeSpan.FromSeconds(0.25);
 
     /// <summary>The widest a repeated picture is looked for around its joint, either way (T-393).</summary>
@@ -684,7 +703,7 @@ public sealed class JoinEngine : IJoinEngine
     {
         var written = ends.Lengths.ToArray();
         var repeated = new List<RepeatedPicture>();
-        var hidden = new List<HiddenPictures>();
+        var hidden = new List<LeftOutPicture>();
         if (_repeats is null || (inputPaths.Count < 2 && ends.Dropped.All(d => d.Count == 0)))
         {
             return new Joints(written, repeated, 0, hidden);
@@ -734,10 +753,16 @@ public sealed class JoinEngine : IJoinEngine
             if (ends.Dropped[i] is { Count: > 0 } drop)
             {
                 var start = at - (inpoints[i] ?? next.StartTime);
-                hidden.Add(new HiddenPictures(
-                    drop.Select(d => d.Position).ToList(),
-                    start + drop.Min(d => d.Time) - HiddenReach,
-                    start + drop.Max(d => d.Time) + HiddenReach));
+                var reach = HiddenReach;
+                foreach (var length in new[] { LengthOf(i), i > 0 ? LengthOf(i - 1) : null })
+                {
+                    if (length / 2 is { } half && half > TimeSpan.Zero && half < reach)
+                    {
+                        reach = half;
+                    }
+                }
+
+                hidden.AddRange(drop.Select(d => new LeftOutPicture(d.Position, start + d.Time, reach)));
             }
         }
 
@@ -749,7 +774,7 @@ public sealed class JoinEngine : IJoinEngine
         // The command looks for each packet from the first packet of the picture it writes, so the times above are counted from it.
         if (await _repeats.FirstKeyframeTimeAsync(inputPaths[0], main.Index, ct).ConfigureAwait(false) is not { } first0)
         {
-            return new Joints(ends.Lengths, Array.Empty<RepeatedPicture>(), 0, Array.Empty<HiddenPictures>());
+            return new Joints(ends.Lengths, Array.Empty<RepeatedPicture>(), 0, Array.Empty<LeftOutPicture>());
         }
 
         var lead = first0 - head.StartTime;
@@ -757,7 +782,11 @@ public sealed class JoinEngine : IJoinEngine
             written,
             repeated.Select(r => r with { At = r.At - lead }).ToList(),
             head.VideoStreams.Count(v => v.Index < main.Index),
-            hidden.Select(h => h with { From = h.From - lead, To = h.To - lead }).ToList());
+            hidden.Select(h => h with { At = h.At - lead }).ToList());
+
+        // How long a clip is in the result: what the list states of it, else its header's length.
+        TimeSpan? LengthOf(int i) =>
+            written[i] ?? (clips[i] is { } clip ? clip.Duration - ((inpoints[i] ?? clip.StartTime) - clip.StartTime) : null);
 
         static bool Reads(MediaInfo info) =>
             SplitArgsBuilder.IsMovContainer(info.Container) || SplitArgsBuilder.IsMatroskaContainer(info.Container);
@@ -770,7 +799,7 @@ public sealed class JoinEngine : IJoinEngine
     /// <param name="Hidden">The hidden pictures the command leaves out too (T-394).</param>
     private sealed record Joints(
         IReadOnlyList<TimeSpan?> Lengths, IReadOnlyList<RepeatedPicture> Repeated, int PictureOrdinal,
-        IReadOnlyList<HiddenPictures> Hidden);
+        IReadOnlyList<LeftOutPicture> Hidden);
 
     /// <summary>
     /// T-354: the numbers (from 1) of the clips after the first that open in the middle of a group (an open GOP, as a part split

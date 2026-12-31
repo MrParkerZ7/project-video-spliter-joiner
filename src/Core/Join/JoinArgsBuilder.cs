@@ -13,11 +13,12 @@ namespace VideoSplitJoiner.Core.Join;
 public sealed record RepeatedPicture(long Position, TimeSpan At, TimeSpan Within);
 
 /// <summary>
-/// The pictures one clip hides at its end that the join still reads, and leaves out (T-394): the packets <paramref name="Positions"/>
-/// bytes into that clip that land between <paramref name="From"/> and <paramref name="To"/>, both counted as
-/// <see cref="RepeatedPicture.At"/> is.
+/// A picture a clip hides at its end that the join still reads, and leaves out (T-394): the packet <paramref name="Position"/> bytes
+/// into that clip that lands within <paramref name="Within"/> of <paramref name="At"/>, counted as <see cref="RepeatedPicture.At"/>
+/// is. The join names these in the order the pictures are read, and each is left out once: a later clip can hold shown pictures
+/// at the same position and even the same time, as the second half of one video does that only edit lists cut.
 /// </summary>
-public sealed record HiddenPictures(IReadOnlyList<long> Positions, TimeSpan From, TimeSpan To);
+public sealed record LeftOutPicture(long Position, TimeSpan At, TimeSpan Within);
 
 /// <summary>
 /// The SINGLE choke-point that builds the ffmpeg command the join engine runs, plus the
@@ -55,11 +56,13 @@ public static class JoinArgsBuilder
     /// <paramref name="repeated"/> (T-393), when it holds any, are packets of the picture to leave out, by ffmpeg's <c>noise</c>
     /// bitstream filter on the video stream <paramref name="pictureOrdinal"/> of the output; nothing else is filtered.
     /// <paramref name="hidden"/> (T-394), when it holds any, are pictures to leave out by the same filter.
+    /// <paramref name="filterFile"/> (T-394), when given, is a file holding <see cref="DropFilter"/>'s text, which the command then
+    /// reads in place of carrying it: one too long for a command line.
     /// </summary>
     public static FfmpegArgs ConcatCopy(
         string listFilePath, string outputPath, bool ignoreUnknown = false, IReadOnlyList<int>? tracks = null,
         bool keepTimes = false, IReadOnlyList<RepeatedPicture>? repeated = null, int pictureOrdinal = 0,
-        IReadOnlyList<HiddenPictures>? hidden = null)
+        IReadOnlyList<LeftOutPicture>? hidden = null, string? filterFile = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(listFilePath);
         ArgumentException.ThrowIfNullOrWhiteSpace(outputPath);
@@ -92,35 +95,82 @@ public static class JoinArgsBuilder
         }
 
         args.Raw("-c", "copy");
-        if (repeated is { Count: > 0 } || hidden is { Count: > 0 })
+        if (DropFilter(repeated, hidden) is { } filter)
         {
-            args.Raw(
-                "-bsf:v:" + pictureOrdinal.ToString(CultureInfo.InvariantCulture),
-                LeaveOut(repeated ?? Array.Empty<RepeatedPicture>(), hidden ?? Array.Empty<HiddenPictures>()));
+            var option = "bsf:v:" + pictureOrdinal.ToString(CultureInfo.InvariantCulture);
+            if (filterFile is null)
+            {
+                args.Raw("-" + option, filter);
+            }
+            else
+            {
+                args.Raw("-/" + option, filterFile); // ffmpeg reads the option's value from the file
+            }
         }
 
         return args.Output(outputPath);
     }
 
-    /// <summary>The <c>noise</c> filter that drops the named packets and passes every other packet as it is.</summary>
-    private static string LeaveOut(IReadOnlyList<RepeatedPicture> repeated, IReadOnlyList<HiddenPictures> hidden)
+    /// <summary>
+    /// The <c>noise</c> filter that drops the named packets and passes every other packet as it is; null when none is named.
+    /// </summary>
+    public static string? DropFilter(IReadOnlyList<RepeatedPicture>? repeated, IReadOnlyList<LeftOutPicture>? hidden)
     {
         static string Seconds(TimeSpan time) => time.TotalSeconds.ToString("0.######", CultureInfo.InvariantCulture);
 
         // Commas are escaped: an unescaped one ends the filter. startpts is the stream's first packet.
-        static string Lands(TimeSpan from, TimeSpan to) => $@"between((pts-startpts)*tb\,{Seconds(from)}\,{Seconds(to)})";
+        static string Packet(long position, TimeSpan at, TimeSpan within) => string.Create(
+            CultureInfo.InvariantCulture,
+            $@"eq(pos\,{position})*between((pts-startpts)*tb\,{Seconds(at - within)}\,{Seconds(at + within)})");
 
         var drops = new List<string>();
-        if (repeated.Count > 0)
+        if (repeated is { Count: > 0 })
         {
-            var copies = repeated.Select(r => string.Create(
-                CultureInfo.InvariantCulture, $@"eq(pos\,{r.Position})*{Lands(r.At - r.Within, r.At + r.Within)}"));
-            drops.Add("key*(" + string.Join("+", copies) + ")");
+            drops.Add("key*(" + AnyOf(repeated.Select(r => Packet(r.Position, r.At, r.Within)).ToList()) + ")");
         }
 
-        drops.AddRange(hidden.Select(h => Lands(h.From, h.To) + "*("
-            + string.Join("+", h.Positions.Select(p => string.Create(CultureInfo.InvariantCulture, $@"eq(pos\,{p})"))) + ")"));
-        return "noise=drop=" + string.Join("+", drops);
+        if (hidden is { Count: > 0 })
+        {
+            // One picture is looked for at a time, the next once it has passed: register 0 counts those left out. Past the last
+            // one nothing is looked for.
+            var terms = hidden.Select(h => Packet(h.Position, h.At, h.Within)).Append("0").ToList();
+            drops.Add($@"if({Numbered(terms, 0, terms.Count)}\,st(0\,ld(0)+1))");
+        }
+
+        return drops.Count == 0 ? null : "noise=drop=" + string.Join("+", drops);
+    }
+
+    /// <summary>
+    /// The term register 0 counts to, among those from <paramref name="from"/> up to <paramref name="to"/>. ffmpeg evaluates only
+    /// the branch an <c>if</c> takes, so a packet costs a few steps however many terms there are.
+    /// </summary>
+    private static string Numbered(IReadOnlyList<string> terms, int from, int to)
+    {
+        if (to - from == 1)
+        {
+            return terms[from];
+        }
+
+        var half = from + ((to - from) / 2);
+        return $@"if(lt(ld(0)\,{half})\,{Numbered(terms, from, half)}\,{Numbered(terms, half, to)})";
+    }
+
+    /// <summary>How many terms of a sum stand side by side in the filter.</summary>
+    private const int TermsAbreast = 32;
+
+    /// <summary>
+    /// The sum of the terms, in brackets of halves where there are many: ffmpeg's expression parser refuses a chain of about a
+    /// hundred.
+    /// </summary>
+    private static string AnyOf(IReadOnlyList<string> terms)
+    {
+        if (terms.Count <= TermsAbreast)
+        {
+            return string.Join("+", terms);
+        }
+
+        var half = terms.Count / 2;
+        return "(" + AnyOf(terms.Take(half).ToList()) + ")+(" + AnyOf(terms.Skip(half).ToList()) + ")";
     }
 
     /// <summary>

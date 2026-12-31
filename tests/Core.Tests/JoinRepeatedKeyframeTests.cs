@@ -324,7 +324,7 @@ public sealed class JoinRepeatedKeyframeTests : IDisposable
     [InlineData("K__", "5.000000", 5.0)]
     [InlineData("___", "5.000000", null)]
     [InlineData("K__", "N/A", null)]
-    public async Task TheFirstPacketsTime_IsSaidOnlyForAKeyframe(string flags, string pts, double? expected)
+    public async Task TheFirstKeyframesTime_IsSaid_AndNoneWhereThereIsNone(string flags, string pts, double? expected)
     {
         var path = Path.Combine(_dir, "first.mp4");
         File.WriteAllText(path, "clip");
@@ -334,6 +334,47 @@ public sealed class JoinRepeatedKeyframeTests : IDisposable
         var found = await new MediaProbe(runner).FirstKeyframeTimeAsync(path, 0);
 
         found.Should().Be(expected is { } seconds ? S(seconds) : null);
+    }
+
+    // T-394: a clip that starts between keyframes. A copy leaves out what comes ahead of the first one.
+    [Fact]
+    public async Task WhereAFileStartsBetweenKeyframes_TheFirstKeyframeAfterThatIsRead()
+    {
+        var path = Path.Combine(_dir, "mid.mp4");
+        File.WriteAllText(path, "clip");
+        var head = Packets(Packet(0.133, "___", 48, "p"));
+        var runner = new Reads(head, Packets(Packet(0.133, "___", 48, "p"), Packet(2.5, "K__", 900, "k")));
+
+        var found = await new MediaProbe(runner).FirstKeyframeTimeAsync(path, 0);
+
+        found.Should().Be(S(2.5));
+        runner.Asked[1].Should().ContainInOrder("-read_intervals", "%+60");
+    }
+
+    [Fact]
+    public async Task WhereNoKeyframeComesInTheFirstMinute_TheWholeFileIsRead()
+    {
+        var path = Path.Combine(_dir, "long.mp4");
+        File.WriteAllText(path, "clip");
+        var none = Packets(Packet(0.133, "___", 48, "p"));
+        var runner = new Grows(none, none, Packets(Packet(0.133, "___", 48, "p"), Packet(75, "K__", 900, "k")));
+
+        var found = await new MediaProbe(runner).FirstKeyframeTimeAsync(path, 0);
+
+        found.Should().Be(S(75));
+        runner.Asked.Should().HaveCount(3);
+    }
+
+    /// <summary>Gives its answers one after another.</summary>
+    private sealed class Grows(params string[] answers) : IFfprobeRunner
+    {
+        public List<IReadOnlyList<string>> Asked { get; } = new();
+
+        public Task<string> RunJsonAsync(FfmpegArgs args, CancellationToken ct = default)
+        {
+            Asked.Add(args.ToList());
+            return Task.FromResult(answers[Asked.Count - 1]);
+        }
     }
 
     [Fact]

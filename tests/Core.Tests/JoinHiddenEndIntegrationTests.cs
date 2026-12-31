@@ -1,3 +1,4 @@
+using System.Text.RegularExpressions;
 using FluentAssertions;
 using VideoSplitJoiner.Core.Errors;
 using VideoSplitJoiner.Core.Ffmpeg;
@@ -108,10 +109,11 @@ public sealed class JoinHiddenEndIntegrationTests : IDisposable
     }
 
     private async Task<(JoinResult Result, JoinHiddenStartIntegrationTests.JoinRunRecorder Run)> JoinAsync(
-        string[] clips, string extension = ".mp4")
+        string[] clips, string extension = ".mp4", int? longestInlineFilter = null)
     {
         var run = new JoinHiddenStartIntegrationTests.JoinRunRecorder();
         var engine = new JoinEngine(run, new MediaProbe(new FfprobeRunner(Locator())), new ErrorLogWriter(In("logs")));
+        engine.LongestInlineFilter = longestInlineFilter ?? engine.LongestInlineFilter;
         var result = await engine.JoinAsync(new JoinRequest(clips, In("joined-" + Guid.NewGuid().ToString("N") + extension)));
         result.Success.Should().BeTrue(string.Join("; ", result.Refusal?.Mismatches.Select(m => m.Detail) ?? Array.Empty<string>()));
         _output.WriteLine(run.List);
@@ -119,15 +121,60 @@ public sealed class JoinHiddenEndIntegrationTests : IDisposable
         return (result, run);
     }
 
+    /// <summary>The hash of every picture <paramref name="path"/> shows, in the order it shows them: what its edit list hides is not decoded.</summary>
+    private async Task<List<string>> ShownFramesAsync(string path)
+    {
+        var hashes = In("frames-" + Guid.NewGuid().ToString("N") + ".md5");
+        await MakeAsync(FfmpegArgs.ForFfmpeg().Raw("-y", "-loglevel", "error").Input(path)
+            .Raw("-map", "0:v:0", "-fps_mode", "passthrough", "-f", "framemd5").Output(hashes));
+        return File.ReadLines(hashes).Where(l => !l.StartsWith('#')).Select(l => l[(l.LastIndexOf(',') + 1)..].Trim()).ToList();
+    }
+
+    /// <summary>Every picture each clip shows is in the joined file, decoded as it was, in order.</summary>
+    private async Task AssertLosesNoPictureAsync(string output, IEnumerable<string> clips)
+    {
+        var written = await ShownFramesAsync(output);
+        var at = 0;
+        var lost = 0;
+        var shown = 0;
+        foreach (var clip in clips)
+        {
+            foreach (var frame in await ShownFramesAsync(clip))
+            {
+                shown++;
+                var found = written.IndexOf(frame, at);
+                if (found < 0)
+                {
+                    lost++;
+                }
+                else
+                {
+                    at = found + 1;
+                }
+            }
+        }
+
+        shown.Should().BeGreaterThan(0);
+        lost.Should().Be(0, $"of {shown} shown pictures none is lost or decoded wrong");
+    }
+
+    private static async Task AssertSqueezesNothingAsync(string output)
+    {
+        var frames = (await SmartCutJointTiming.PacketsAsync(output, "v:0")).Select(p => p.Pts).OrderBy(t => t).ToList();
+        frames.Zip(frames.Skip(1), (a, b) => b - a).Count(step => step < 0.0005).Should().Be(0, "no picture is squeezed onto another");
+        (await SmartCutJointIntegrity.DecodeAsync(output)).Lines.Should().BeEmpty();
+    }
+
     /// <summary>
     /// The joined file holds what every clip shows and at most <see cref="Overrun"/> pictures past each hidden end, loses no sound,
     /// squeezes no picture and decodes without a line.
     /// </summary>
-    private async Task AssertHoldsWhatIsShownAsync(string output, (string Path, bool HidesEnd, bool HiddenStartStaysStored)[] clips)
+    private async Task AssertHoldsWhatIsShownAsync(string output, (string Path, bool HidesEnd)[] clips)
     {
+        await AssertLosesNoPictureAsync(output, clips.Select(c => c.Path));
         var pictures = 0;
         var sound = 0;
-        foreach (var (path, _, _) in clips)
+        foreach (var (path, _) in clips)
         {
             // What the source shows ends at its stated length; an ordinary trim's last picture ends a frame after it.
             var probed = (ProbeResult.ProbeSucceeded)await new MediaProbe(new FfprobeRunner(Locator())).ProbeAsync(path);
@@ -147,7 +194,13 @@ public sealed class JoinHiddenEndIntegrationTests : IDisposable
         written.Count.Should().BeInRange(pictures, pictures + (Overrun * clips.Count(c => c.HidesEnd)));
         frames.Zip(frames.Skip(1), (a, b) => b - a).Count(step => step < 0.0005).Should().Be(0, "no picture is squeezed onto another");
         frames.Zip(frames.Skip(1), (a, b) => b - a).Max().Should().BeLessThan(0.15, "no picture is held at a joint");
-        (await SmartCutJointIntegrity.DecodeAsync(output)).Lines.Should().BeEmpty();
+        // Matroska keeps a later clip's first sound packet (the AAC priming) beside the last one before it, so decoding a join of two
+        // untrimmed clips into it prints this one line at the joint too; the MP4 and MOV muxers move that packet instead.
+        var lines = (await SmartCutJointIntegrity.DecodeAsync(output)).Lines;
+        var primings = output.EndsWith(".mkv", StringComparison.Ordinal)
+            ? lines.Where(l => l.Contains("dts to muxer in stream 1", StringComparison.Ordinal)).Take(clips.Length - 1).ToList()
+            : new List<string>();
+        lines.Except(primings).Should().BeEmpty();
         if (sound > 0)
         {
             var heard = await SmartCutJointTiming.PacketsAsync(output, "a:0");
@@ -174,9 +227,9 @@ public sealed class JoinHiddenEndIntegrationTests : IDisposable
     {
         RequireBinaries();
         var (whole, hidden) = (await WholeAsync(), await HiddenAsync());
-        (string, bool, bool) Whole(string path) => (path, false, false);
-        (string, bool, bool) Hides(string path) => (path, true, false);
-        (string Path, bool HidesEnd, bool HiddenStartStaysStored)[] clips = join switch
+        (string, bool) Whole(string path) => (path, false);
+        (string, bool) Hides(string path) => (path, true);
+        (string Path, bool HidesEnd)[] clips = join switch
         {
             "alone" => new[] { Hides(hidden) },
             "ahead" or "matroska" => new[] { Hides(hidden), Whole(whole) },
@@ -223,8 +276,8 @@ public sealed class JoinHiddenEndIntegrationTests : IDisposable
         RequireBinaries();
         var hidden = HideEnd(await CoarselyInterleavedAsync(), endMs, "coarse-hidden.mp4");
         var clips = followed
-            ? new[] { (hidden, true, false), (await WholeAsync(), false, false) }
-            : new[] { (hidden, true, false) };
+            ? new[] { (hidden, true), (await WholeAsync(), false) }
+            : new[] { (hidden, true) };
 
         var (result, run) = await JoinAsync(clips.Select(c => c.Item1).ToArray());
 
@@ -269,6 +322,134 @@ public sealed class JoinHiddenEndIntegrationTests : IDisposable
         var sound = await SmartCutJointTiming.PacketsAsync(result.OutputPath!, "a:0");
         _output.WriteLine($"picture ends {frames[^1] + (1 / 30.0):0.###}, sound {sound.Max(p => p.Pts + p.Duration):0.###}");
         sound.Max(p => p.Pts + p.Duration).Should().BeApproximately(frames[^1] + (1 / 30.0), 0.15, "the sound ends beside the picture");
+    }
+
+    // Sound that plays on past the picture's hidden end (T-394 review): the join reads well over a hundred hidden pictures, and
+    // ffmpeg takes no chain of that many terms.
+    [SkippableFact]
+    public async Task Join_OfAClipWhoseSoundRunsPastItsHiddenPictures_LeavesOutEveryOne()
+    {
+        RequireBinaries();
+        var whole = await WholeAsync();
+        var longer = EditListPatch.Write(In("sound-longer.mp4"), whole, endMs: 3000, soundEndMs: 7900);
+
+        var (result, run) = await JoinAsync(new[] { longer, whole });
+
+        Regex.Matches(run.Filter!, @"eq\(pos").Count.Should().BeGreaterThan(99, "precondition");
+        await AssertLosesNoPictureAsync(result.OutputPath!, new[] { longer, whole });
+        await AssertSqueezesNothingAsync(result.OutputPath!);
+    }
+
+    // A copy of a clip with its end hidden, beside the clip itself (T-394 review): the two hold their pictures at the same positions,
+    // and one window for all the copy's hidden pictures took shown ones of the clip after it.
+    [SkippableTheory]
+    [InlineData(300, true)]
+    [InlineData(1100, true)]
+    [InlineData(100, false)]
+    public async Task Join_OfACopyThatHidesItsEndBesideItsSource_LosesNoPictureOfTheSource(int endMs, bool coarse)
+    {
+        RequireBinaries();
+        var source = coarse ? await CoarselyInterleavedAsync() : await WholeAsync();
+        var copy = HideEnd(source, endMs, "copy.mp4");
+        var clips = coarse
+            ? new[] { (copy, true), (source, false) }
+            : new[] { (copy, true), (source, false), (copy, true) };
+
+        var (result, _) = await JoinAsync(clips.Select(c => c.Item1).ToArray());
+
+        await AssertLosesNoPictureAsync(result.OutputPath!, clips.Select(c => c.Item1));
+        await AssertSqueezesNothingAsync(result.OutputPath!);
+    }
+
+    // The two halves of one video that only edit lists cut, on a keyframe (T-394 review): the second holds the first's hidden
+    // pictures at the same positions and the same times, and shows them.
+    [SkippableTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Join_OfTheTwoHalvesOfAVideoThatEditListsCut_LosesNoPicture(bool coarse)
+    {
+        RequireBinaries();
+        var source = coarse ? await CoarselyInterleavedAsync() : await WholeAsync();
+        var first = HideEnd(source, 2500, "first-half.mp4");
+        var second = EditListPatch.Write(In("second-half.mp4"), source, startMs: 2500);
+
+        var (result, run) = await JoinAsync(new[] { first, second });
+
+        run.Filter.Should().NotBeNull("precondition");
+        await AssertLosesNoPictureAsync(result.OutputPath!, new[] { first, second });
+        await AssertSqueezesNothingAsync(result.OutputPath!);
+    }
+
+    // Short pieces of one video cut out by edit lists alone, inside their groups, after the whole of it (T-394 review).
+    [SkippableFact]
+    public async Task Join_OfShortPiecesThatEditListsCutFromOneVideo_LosesNoPicture()
+    {
+        RequireBinaries();
+        var whole = await WholeAsync();
+        var clips = new[]
+        {
+            whole,
+            EditListPatch.Write(In("piece-1.mp4"), whole, endMs: 1992, startMs: 1729),
+            EditListPatch.Write(In("piece-2.mp4"), whole, endMs: 4051, startMs: 3103),
+        };
+
+        var (result, _) = await JoinAsync(clips);
+
+        await AssertLosesNoPictureAsync(result.OutputPath!, clips);
+        await AssertSqueezesNothingAsync(result.OutputPath!);
+    }
+
+    // Two video tracks and a clip that ends within two seconds of its file's start (T-394 review): asked from time zero, ffprobe
+    // began at the next keyframe, missed the second track's packets, and the cut stopped the join ahead of the last pictures.
+    [SkippableFact]
+    public async Task Join_OfAShortClipWithTwoVideoTracks_LosesNoPicture()
+    {
+        RequireBinaries();
+        var two = In("two-videos.mp4");
+        await MakeAsync(FfmpegArgs.ForFfmpeg().Raw("-y", "-loglevel", "error")
+            .Raw("-f", "lavfi", "-i", "testsrc2=duration=8:size=320x240:rate=30")
+            .Raw("-f", "lavfi", "-i", "testsrc=duration=8:size=96x64:rate=25")
+            .Raw("-f", "lavfi", "-i", "sine=duration=8:sample_rate=48000")
+            .Raw("-map", "0:v", "-map", "1:v", "-map", "2:a", "-map", "2:a", "-c:v", "libx264", "-g", "50", "-pix_fmt", "yuv420p")
+            .Raw("-c:a", "aac", "-chunk_duration", "300000")
+            .Output(two));
+        var clip = EditListPatch.Write(In("short.mp4"), two, endMs: 3578, startMs: 2067);
+
+        var (result, _) = await JoinAsync(new[] { clip });
+
+        await AssertLosesNoPictureAsync(result.OutputPath!, new[] { clip });
+    }
+
+    // A first clip that starts between keyframes: a copy leaves out what is ahead of the first one, and the drop times count from it.
+    [SkippableFact]
+    public async Task Join_OfAFirstClipThatStartsBetweenKeyframesAndHidesItsEnd_SqueezesNothing()
+    {
+        RequireBinaries();
+        var mid = In("mid.mp4");
+        await MakeAsync(FfmpegArgs.ForFfmpeg().Raw("-y", "-loglevel", "error").Input(await CoarselyInterleavedAsync())
+            .Raw("-map", "0", "-c", "copy", "-copyinkf", "-bsf:v", @"noise=drop=eq(n\,0)").Output(mid));
+        // Its sound plays on past the picture's end, so hidden pictures are read and have to be found by their times.
+        var hidden = EditListPatch.Write(In("mid-hidden.mp4"), mid, endMs: 4300, soundEndMs: 5000);
+
+        var (result, run) = await JoinAsync(new[] { hidden, await WholeAsync() });
+
+        run.Filter.Should().NotBeNull("precondition");
+        await AssertSqueezesNothingAsync(result.OutputPath!);
+        (await SoundClock.PastAsync(result.OutputPath!, _dir)).Should().BeApproximately(0, 0.1, "the sound stays in step");
+    }
+
+    // A filter too long for a command line is handed to ffmpeg in a file.
+    [SkippableFact]
+    public async Task Join_WithAFilterTooLongForTheCommandLine_HasFfmpegReadItFromAFile()
+    {
+        RequireBinaries();
+        var hidden = HideEnd(await CoarselyInterleavedAsync(), 4500, "coarse-hidden.mp4");
+        var whole = await WholeAsync();
+
+        var (result, run) = await JoinAsync(new[] { hidden, whole }, longestInlineFilter: 0);
+
+        run.Command.Should().Contain("-/bsf:v:0").And.NotContain("-bsf:v:0");
+        await AssertHoldsWhatIsShownAsync(result.OutputPath!, new[] { (hidden, true), (whole, false) });
     }
 
     // An edit list of two pieces: their times run over one another, so no one time ends the file. It is left as it was, and the

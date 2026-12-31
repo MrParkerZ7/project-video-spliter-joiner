@@ -8,6 +8,11 @@ goal; `0.1.0` is the first end-to-end, shippable cut.
 ## [Unreleased]
 
 ### Fixed
+- **A join keeps what a trimmed video hides at its end.** Some `.mp4` and `.mov` videos trimmed without re-encoding still hold
+  the footage after the cut, marked as hidden. Joined, that footage showed, and ahead of another clip it was squeezed onto the
+  joint as broken pictures, with nothing said. The join now ends such a clip where it ends, give or take a few pictures the
+  last ones are built from, and a clip trimmed in the ordinary way no longer has its last picture squeezed into the next. A
+  video put together from several pieces is left as it is, and the join says so.
 - **Parts of a video joined back together show the video you split.** Some `.mp4`, `.mov` and `.mkv` videos (with open groups
   of pictures) keep the picture at a cut in both of its neighbouring parts, so that each plays on its own. Joined back in
   order, an H.264 video then showed broken pictures for some seconds after the cut, with nothing said, and an MPEG-2 or MPEG-4

@@ -348,11 +348,20 @@ public sealed class JoinHiddenStartIntegrationTests : IDisposable
 
         public string List { get; private set; } = string.Empty;
 
+        /// <summary>The command, and the drop filter it ran with, whether it carried it or read it from a file (T-394).</summary>
+        public IReadOnlyList<string> Command { get; private set; } = Array.Empty<string>();
+
+        public string? Filter { get; private set; }
+
         public async Task<FfmpegResult> RunAsync(
             FfmpegArgs args, TimeSpan? totalDuration = null, IProgress<double>? progress = null, CancellationToken ct = default)
         {
             var tokens = args.ToList().ToList();
             List = await File.ReadAllTextAsync(tokens[tokens.IndexOf("-i") + 1], ct);
+            Command = tokens;
+            var carried = tokens.IndexOf("-bsf:v:0");
+            var read = tokens.IndexOf("-/bsf:v:0");
+            Filter = carried >= 0 ? tokens[carried + 1] : read >= 0 ? await File.ReadAllTextAsync(tokens[read + 1], ct) : null;
             var result = await Runner().RunAsync(args, totalDuration, progress, ct);
             StdErr = result.StdErrText;
             return result;

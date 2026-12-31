@@ -17,7 +17,8 @@ internal static class EditListPatch
         double? soundSkip = null,
         int? emptyVideoMs = null,
         int? soundEndMs = null,
-        (double From, double Length)[]? pieces = null)
+        (double From, double Length)[]? pieces = null,
+        int? startMs = null)
     {
         var bytes = File.ReadAllBytes(source).ToList();
         var moov = Children(bytes, 0, bytes.Count).Single(b => b.Type == "moov");
@@ -28,16 +29,27 @@ internal static class EditListPatch
             var edts = Child(bytes, trak, "edts");
             var elst = Child(bytes, edts, "elst");
             var entry = elst.Start + 8;
+            // The entry that plays the media, past an empty edit that only delays the track: the one an end is written into.
+            var media = Read(bytes, entry + 4) == -1 ? entry + 12 : entry;
             if (endMs is { } end)
             {
-                Put(bytes, entry, end);
+                Put(bytes, media, end);
                 Put(bytes, Child(bytes, trak, "tkhd").Start + 20, end);
             }
 
             if (soundEndMs is { } soundEnd && kind == "soun")
             {
-                Put(bytes, entry, soundEnd);
+                Put(bytes, media, soundEnd);
                 Put(bytes, Child(bytes, trak, "tkhd").Start + 20, soundEnd);
+            }
+
+            // The front cut off by the edit list alone: the same bytes, shown from there on.
+            if (startMs is { } cutOff)
+            {
+                var scale = Read(bytes, Child(bytes, mdia, "mdhd").Start + 12);
+                Put(bytes, media, Read(bytes, media) - cutOff);
+                Put(bytes, media + 4, Read(bytes, media + 4) + (int)((long)cutOff * scale / 1000));
+                Put(bytes, Child(bytes, trak, "tkhd").Start + 20, Read(bytes, media));
             }
 
             if (pieces is not null)
