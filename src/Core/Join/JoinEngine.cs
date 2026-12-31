@@ -86,12 +86,19 @@ public sealed class JoinEngine : IJoinEngine
     {
         ArgumentNullException.ThrowIfNull(inputPaths);
 
+        return (await CheckAsync(inputPaths, ct).ConfigureAwait(false)).Report;
+    }
+
+    /// <summary>The check, and what the probe said of the clips: of every one of them, in order, where the report is compatible.</summary>
+    private async Task<(CompatReport Report, IReadOnlyList<MediaInfo> Clips)> CheckAsync(
+        IReadOnlyList<string> inputPaths, CancellationToken ct)
+    {
         if (inputPaths.Count == 0)
         {
-            return CompatReport.Incompatible(new[]
+            return (CompatReport.Incompatible(new[]
             {
                 new Mismatch("input_count", "No inputs supplied — nothing to join."),
-            });
+            }), Array.Empty<MediaInfo>());
         }
 
         // Probe each input in order. A missing file / probe failure is a reported mismatch, not a throw.
@@ -116,10 +123,10 @@ public sealed class JoinEngine : IJoinEngine
         // If any input failed to probe we cannot vouch for compatibility — refuse with those reasons.
         if (probeFailures.Count > 0)
         {
-            return CompatReport.Incompatible(probeFailures);
+            return (CompatReport.Incompatible(probeFailures), infos);
         }
 
-        return CompatChecker.Compare(infos);
+        return (CompatChecker.Compare(infos), infos);
     }
 
     /// <inheritdoc />
@@ -168,7 +175,7 @@ public sealed class JoinEngine : IJoinEngine
         status?.Report(new OperationStatus("Checking compatibility"));
 
         // --- Pre-flight: refuse (write nothing) on any incompatibility. ---
-        var report = await CheckCompatibilityAsync(req.InputPaths, ct).ConfigureAwait(false);
+        var (report, clips) = await CheckAsync(req.InputPaths, ct).ConfigureAwait(false);
         if (!report.Compatible)
         {
             return JoinResult.Refused(report);
@@ -204,13 +211,14 @@ public sealed class JoinEngine : IJoinEngine
 
         try
         {
-            // T-353: a data track of no known codec is left out; refused where that would take sound or picture with it.
-            var data = await DataTracksAsync(req.InputPaths, ct).ConfigureAwait(false);
-            if (data.Misplaced.Count > 0)
+            // T-353: a data track of no known codec is left out, and so is a track of clip 1's that a later clip's would be written
+            // into; refused where that would take sound, picture or subtitles with it.
+            var data = DataTracksOf(clips, IsMatroskaName(outFull));
+            if (data.Refusal is not null)
             {
                 return JoinResult.Refused(CompatReport.Incompatible(new[]
                 {
-                    new Mismatch("track_layout", TrackLayoutRefusal(data.Misplaced)),
+                    new Mismatch("track_layout", data.Refusal),
                 }));
             }
 
@@ -228,7 +236,7 @@ public sealed class JoinEngine : IJoinEngine
 
             var midGroup = await MidGroupStartsAsync(req.InputPaths, ct).ConfigureAwait(false);
 
-            var ends = await ClipEndsAsync(req.InputPaths, data.Clips, inpoints, data.Lengths, ct).ConfigureAwait(false);
+            var ends = await ClipEndsAsync(req.InputPaths, clips, inpoints, data.Lengths, ct).ConfigureAwait(false);
 
             var joints = await RepeatedPicturesAsync(req.InputPaths, inpoints, ends, ct).ConfigureAwait(false);
 
@@ -310,7 +318,7 @@ public sealed class JoinEngine : IJoinEngine
             var notes = new[]
                 {
                     HiddenStartNote(hiding), PiecesNote(ends.Pieced), MidGroupNote(midGroup), DataTrackNote(data.Dropped),
-                    SpareTracksNote(data.OwnTracks), warning,
+                    LeftOutNote(data.LeftOut), SpareTracksNote(data.SparesLeft), warning,
                 }
                 .Where(n => n is not null)
                 .ToList();
@@ -331,103 +339,144 @@ public sealed class JoinEngine : IJoinEngine
     }
 
     /// <summary>
-    /// T-353: the tracks of no known codec in the clips of a join. The concat demuxer takes its tracks from the first clip and
-    /// matches the others by their position, so where a clip has such a track, every clip must hold its pictures and sound
-    /// where the first one does. <c>-ignore_unknown</c> is asked for only where the first clip has such a track and every one
-    /// of them is a data track: a picture or sound of no known codec is never left out quietly. It also says which tracks to copy
-    /// where later clips disagree beyond clip 1's (T-388, <see cref="OwnTracks"/>).
+    /// T-353: the tracks of no known codec in the clips of a join, and which of clip 1's tracks to copy. The concat demuxer takes
+    /// its tracks from the first clip and matches the others by their position, so where a clip has such a track:
+    /// <list type="bullet">
+    /// <item>the pictures and sounds of every clip must sit where the first one's do, as far as both have them;</item>
+    /// <item>a later clip's such track must not land on a picture, a sound or a subtitle of the first: the join is refused;</item>
+    /// <item>where it would land on the first clip's cover picture, chapter track or a data track ffmpeg knows, that track of
+    /// the first clip is not copied: its packets would be written into it, with times that lengthen the file.</item>
+    /// </list>
+    /// <c>-ignore_unknown</c> is asked for only where the first clip has such a track and every one of them is a data track: a
+    /// picture or sound of no known codec is never left out quietly. Where a later clip's track could be written into another
+    /// one beyond clip 1's (T-388, <see cref="CompatChecker.SpareTracksCollide"/>), or would stop the whole join
+    /// (<see cref="CompatChecker.HasSpareTrackToLeave"/>), only clip 1's tracks are copied.
     /// </summary>
-    private async Task<DataTracks> DataTracksAsync(IReadOnlyList<string> inputPaths, CancellationToken ct)
+    private static DataTracks DataTracksOf(IReadOnlyList<MediaInfo> clips, bool matroska)
     {
-        var clips = new List<MediaInfo?>(inputPaths.Count);
-        foreach (var path in inputPaths)
-        {
-            clips.Add((await _probe.ProbeAsync(path, ct).ConfigureAwait(false) as ProbeResult.ProbeSucceeded)?.Info);
-        }
-
+        var first = clips[0];
         var dropped = new List<int>();
-        var misplaced = new List<int>();
         for (var i = 0; i < clips.Count; i++)
         {
-            if (clips[i]?.UnreadableExtras is { Count: > 0 })
+            if (clips[i].UnreadableExtras is { Count: > 0 })
             {
                 dropped.Add(i + 1);
             }
         }
 
-        if (dropped.Count == 0 || clips[0] is not { } first)
+        var spares = CompatChecker.SpareTracksCollide(clips);
+        var misplaced = new List<int>();
+        var stray = new List<int>();
+        var strayInto = new SortedSet<string>(StringComparer.Ordinal);
+        var leftOut = new SortedDictionary<int, CompatChecker.TrackKind>();
+        for (var i = 1; dropped.Count > 0 && i < clips.Count; i++)
         {
-            return new DataTracks(false, dropped, misplaced, OwnTracks(clips, ignoreUnknown: false), ReadLengths(clips), clips);
-        }
-
-        var wanted = PicturesAndSound(first).ToList();
-        for (var i = 1; i < clips.Count; i++)
-        {
-            if (clips[i] is { } clip && !wanted.All(PicturesAndSound(clip).Contains))
+            if (!PicturesAndSound(first).Zip(PicturesAndSound(clips[i])).All(pair => pair.First == pair.Second))
             {
                 misplaced.Add(i + 1);
             }
+
+            foreach (var track in clips[i].UnreadableExtras ?? Array.Empty<StreamInfo>())
+            {
+                switch (CompatChecker.TargetOfAStrayTrack(first, track.Index))
+                {
+                    case CompatChecker.TrackKind.Picture:
+                        stray.Add(i + 1);
+                        strayInto.Add("video");
+                        break;
+                    case CompatChecker.TrackKind.Sound:
+                        stray.Add(i + 1);
+                        strayInto.Add("sound");
+                        break;
+                    case CompatChecker.TrackKind.Subtitle:
+                        stray.Add(i + 1);
+                        strayInto.Add("subtitle");
+                        break;
+                    case { } other:
+                        leftOut[track.Index] = other;
+                        break;
+                }
+            }
+
+            spares |= CompatChecker.HasSpareTrackToLeave(first, clips[i], matroska);
         }
 
         var ignore = first.UnreadableExtras is { Count: > 0 } extras
             && extras.All(s => string.Equals(s.Type, "data", StringComparison.OrdinalIgnoreCase))
             && first.VideoStreams.Concat(first.AudioStreams).All(s => s.CodecName != "unknown");
-        return new DataTracks(ignore, dropped, misplaced, OwnTracks(clips, ignore), ReadLengths(clips), clips);
-    }
+        var refusal = misplaced.Count > 0 ? TrackLayoutRefusal(misplaced)
+            : stray.Count > 0 ? StrayTrackRefusal(stray.Distinct().ToList(), strayInto)
+            : null;
 
-    /// <summary>
-    /// T-388: null to copy every track ffmpeg finds, as ever. Where a later clip's track could be written into another
-    /// (<see cref="CompatChecker.SpareTracksCollide"/>), the positions of clip 1's own tracks, so that no later clip adds one.
-    /// </summary>
-    private static IReadOnlyList<int>? OwnTracks(IReadOnlyList<MediaInfo?> clips, bool ignoreUnknown)
-    {
-        var known = clips.OfType<MediaInfo>().ToList();
-        if (known.Count != clips.Count || !CompatChecker.SpareTracksCollide(known))
-        {
-            return null;
-        }
-
-        var first = known[0];
-        return Enumerable.Range(0, CompatChecker.TrackCount(first))
-            .Where(at => !ignoreUnknown || first.UnreadableExtras?.Any(t => t.Index == at) != true)
-            .ToList();
+        // Null copies every track ffmpeg finds, as ever.
+        var own = spares || leftOut.Count > 0
+            ? Enumerable.Range(0, CompatChecker.TrackCount(first))
+                .Where(at => !leftOut.ContainsKey(at) && (!ignore || first.UnreadableExtras?.Any(t => t.Index == at) != true))
+                .ToList()
+            : null;
+        return new DataTracks(ignore, dropped, refusal, own, leftOut.Values.ToList(), spares, ReadLengths(clips));
     }
 
     /// <summary>
     /// T-380 (SPEC-003 I40): the length of each clip whose header cannot state it (a never-finished AVI), read from its packets; null
     /// for every other clip. The concat demuxer would place the next clip by the header's figure.
     /// </summary>
-    private static IReadOnlyList<TimeSpan?> ReadLengths(IReadOnlyList<MediaInfo?> clips) =>
-        clips.Select(c => c is { LengthFromPackets: true } ? c.Duration : (TimeSpan?)null).ToList();
+    private static IReadOnlyList<TimeSpan?> ReadLengths(IReadOnlyList<MediaInfo> clips) =>
+        clips.Select(c => c.LengthFromPackets ? c.Duration : (TimeSpan?)null).ToList();
 
-    private static string? SpareTracksNote(IReadOnlyList<int>? ownTracks) =>
-        ownTracks is null
-            ? null
-            : "Only clip 1's tracks were kept: the extra tracks of later clips could not be joined.";
+    private static string? SpareTracksNote(bool sparesLeft) =>
+        sparesLeft ? "Only clip 1's tracks were kept: the extra tracks of later clips could not be joined." : null;
 
+    /// <summary>What a join says of clip 1's tracks it did not copy (T-353). A chapter track holds nothing a join keeps.</summary>
+    private static string? LeftOutNote(IReadOnlyList<CompatChecker.TrackKind> kinds)
+    {
+        const string Why = ": a later clip's data track would have been written into it.";
+        var said = new List<string>();
+        if (kinds.Contains(CompatChecker.TrackKind.Cover))
+        {
+            said.Add("Clip 1's cover picture was not copied" + Why);
+        }
+
+        if (kinds.Contains(CompatChecker.TrackKind.Data))
+        {
+            said.Add("The data track that clip 1 has was not copied from any clip" + Why);
+        }
+
+        return said.Count == 0 ? null : string.Join(" ", said);
+    }
+
+    /// <summary>The pictures and sounds of a clip by their position in the file, the cover pictures not among them.</summary>
     private static IEnumerable<(int Index, bool Picture)> PicturesAndSound(MediaInfo info) =>
-        info.VideoStreams.Where(v => !v.IsCoverPicture).Select(v => (v.Index, true))
-            .Concat(info.AudioStreams.Select(a => (a.Index, false)));
+        info.VideoStreams.Where(v => !v.IsCoverPicture).Select(v => (v.Index, Picture: true))
+            .Concat(info.AudioStreams.Select(a => (a.Index, Picture: false)))
+            .OrderBy(track => track.Index);
 
-    /// <summary>What <see cref="DataTracksAsync"/> found.</summary>
+    /// <summary>What <see cref="DataTracksOf"/> found.</summary>
     /// <param name="IgnoreUnknown">True when the command is to leave unknown tracks out.</param>
     /// <param name="Dropped">The numbers (from 1) of the clips whose tracks of no known codec are not copied.</param>
-    /// <param name="Misplaced">The clips whose pictures or sound are not where the first clip's are.</param>
-    /// <param name="OwnTracks">The positions of clip 1's tracks where only they are to be copied, else null (T-388).</param>
-    /// <param name="Clips">One per input: what the probe says of it, null where it could not.</param>
+    /// <param name="Refusal">Why the clips cannot be joined, or null.</param>
+    /// <param name="OwnTracks">The positions of clip 1's tracks where they alone are to be copied, else null (T-388).</param>
+    /// <param name="LeftOut">The kinds of clip 1's tracks that are not copied, since a later clip's would be written there.</param>
+    /// <param name="SparesLeft">True when the extra tracks of later clips are to be left out (T-388).</param>
+    /// <param name="Lengths">One per input: the length read from its packets, null for the header's (T-380).</param>
     private sealed record DataTracks(
-        bool IgnoreUnknown, List<int> Dropped, List<int> Misplaced, IReadOnlyList<int>? OwnTracks, IReadOnlyList<TimeSpan?> Lengths,
-        IReadOnlyList<MediaInfo?> Clips);
+        bool IgnoreUnknown, List<int> Dropped, string? Refusal, IReadOnlyList<int>? OwnTracks,
+        IReadOnlyList<CompatChecker.TrackKind> LeftOut, bool SparesLeft, IReadOnlyList<TimeSpan?> Lengths);
 
     private static string TrackLayoutRefusal(IReadOnlyList<int> clips) =>
         $"{ClipNames(clips)} {(clips.Count == 1 ? "has its" : "have their")} picture or sound in other track positions than clip 1, "
         + "and there is a data track among these clips, so joining without re-encoding would lose or misplace picture or sound. "
         + "Save the clips again with the same tracks in the same order, without the data tracks.";
 
+    private static string StrayTrackRefusal(IReadOnlyList<int> clips, IEnumerable<string> into) =>
+        $"{ClipNames(clips)} {(clips.Count == 1 ? "has" : "have")} a data track (a timecode or a camera's metadata) where clip 1 has "
+        + $"its {string.Join(" or ", into)} track, so joining without re-encoding would write it into that track. Save the clips "
+        + "again without the data tracks.";
+
     private static string? DataTrackNote(IReadOnlyList<int> clips) =>
         clips.Count == 0
             ? null
-            : $"The data tracks of {ClipNames(clips).ToLowerInvariant()} (a timecode or a camera's metadata) were not copied. "
+            : $"Some data tracks of {ClipNames(clips).ToLowerInvariant()} (a timecode or a camera's metadata) were not copied. "
                 + "Of their timecodes, only clip 1's start can carry over.";
 
     private static string ClipNames(IReadOnlyList<int> clips) =>
@@ -451,7 +500,7 @@ public sealed class JoinEngine : IJoinEngine
     private async Task<HiddenStarts> HiddenStartsAsync(
         IReadOnlyList<string> inputPaths, string outFull, CancellationToken ct)
     {
-        var holdsASilentStretch = HoldsASilentStretch(outFull);
+        var holdsASilentStretch = IsMatroskaName(outFull);
         var canHide = SplitArgsBuilder.HidesHiddenFootage(Path.GetExtension(outFull));
         var keepsTimes = false;
         var inpoints = new TimeSpan?[inputPaths.Count];
@@ -811,8 +860,11 @@ public sealed class JoinEngine : IJoinEngine
             + $" To join: {string.Join(", or ", ways)}.";
     }
 
-    /// <summary>A Matroska file holds a stretch with no sound under its pictures; an MP4, MOV or AVI does not (T-356).</summary>
-    private static bool HoldsASilentStretch(string outputPath) =>
+    /// <summary>
+    /// A Matroska output name. Such a file holds a stretch with no sound under its pictures, which an MP4, MOV or AVI does not
+    /// (T-356), and it takes no MP4 subtitle (T-353).
+    /// </summary>
+    private static bool IsMatroskaName(string outputPath) =>
         Path.GetExtension(outputPath).ToLowerInvariant() is ".mkv" or ".mka";
 
     /// <summary>

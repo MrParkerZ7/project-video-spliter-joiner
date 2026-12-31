@@ -175,6 +175,28 @@ public static class CompatChecker
 
     private static bool HasNoKnownCodec(MediaInfo info, int at) => info.UnreadableExtras?.Any(t => t.Index == at) == true;
 
+    /// <summary>
+    /// T-353: the kind of the first clip's track that a later clip's track of no known codec at position <paramref name="at"/>
+    /// would be written into, or null for none: past its last track, a track of its own that the join leaves out, or a font,
+    /// which <see cref="Spoils"/> refuses.
+    /// </summary>
+    internal static TrackKind? TargetOfAStrayTrack(MediaInfo first, int at) =>
+        !HasNoKnownCodec(first, at) && Tracks(first) is var tracks && at < tracks.Length && tracks[at].Kind != TrackKind.Font
+            ? tracks[at].Kind
+            : null;
+
+    /// <summary>
+    /// T-353: true where a later clip holds, past the first clip's last track, one that stops the whole join if ffmpeg takes it
+    /// into the output while it reads ahead: a data track ffmpeg knows, or for a Matroska output an MP4's subtitle.
+    /// </summary>
+    internal static bool HasSpareTrackToLeave(MediaInfo first, MediaInfo later, bool matroska)
+    {
+        var tracks = Tracks(later);
+        return Enumerable.Range(0, tracks.Length).Skip(Tracks(first).Length).Any(at =>
+            (tracks[at].Kind == TrackKind.Data && !HasNoKnownCodec(later, at))
+            || (matroska && tracks[at].Kind == TrackKind.Subtitle && tracks[at].Codec == "mov_text"));
+    }
+
     /// <summary>How many tracks a clip holds: the join copies these of clip 1 where the later clips disagree beyond them.</summary>
     internal static int TrackCount(MediaInfo info) => Tracks(info).Length;
 
@@ -259,7 +281,7 @@ public static class CompatChecker
     }
 
     /// <summary>What a track position holds.</summary>
-    private enum TrackKind
+    internal enum TrackKind
     {
         Data,
         Picture,

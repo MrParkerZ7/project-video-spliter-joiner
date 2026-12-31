@@ -26,7 +26,7 @@ namespace VideoSplitJoiner.Core.Media;
 /// </param>
 /// <param name="OtherTracks">
 /// T-343: those of the <see cref="ExtraStreams"/> that are not cover pictures (subtitle, data and attachment streams), in container
-/// order. A join reads their places (SPEC-003 I36, I37). Null or empty for none.
+/// order. A join reads their places (SPEC-003 I35, I36, I37). Null or empty for none.
 /// </param>
 /// <param name="LengthFromPackets">
 /// T-380: the file is an AVI that was never finished, so <see cref="Duration"/> was read from its packets and what its header states

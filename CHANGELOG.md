@@ -64,7 +64,10 @@ goal; `0.1.0` is the first end-to-end, shippable cut.
   into all its parts.
 - **Videos with a timecode track can be joined.** Joining two camera `.mov` or `.mp4` files that hold a timecode or other metadata
   track failed before anything was written. They now join with all picture and sound; the data tracks are not copied, and the
-  result says so.
+  result says so. A later clip's timecode or phone metadata track is no longer written into another track of the first clip,
+  which broke its subtitles, or made the joined file claim many times its length, with nothing said: where it sits at the
+  first clip's cover picture or a camera's data track, that track is left out and the result says so; where it sits at
+  picture, sound or subtitles, the join is refused with advice before anything is written.
 - **A trimmed `.mp4` or `.mov` no longer brings back what it hides.** The last part of a split could show footage that the file's own
   trim hides after its end, and part 1 could play hidden sound. Both now stay hidden (up to 3 pictures past the end can still show). A
   video that also starts late cannot hide its cut beginning; the result says how much shows.
