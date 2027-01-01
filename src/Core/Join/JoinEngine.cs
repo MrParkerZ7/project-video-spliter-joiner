@@ -51,6 +51,7 @@ public sealed class JoinEngine : IJoinEngine
     private readonly IClipEndProbe? _ends;
     private readonly IEditPiecesProbe? _pieces;
     private readonly IClipContentProbe? _contents;
+    private readonly ISoundSpanProbe? _sounds;
     private readonly ErrorLogWriter _logWriter;
 
     /// <summary>How the temp sweep and a refused last step wait between tries (T-295, T-304); a test replaces it.</summary>
@@ -85,6 +86,7 @@ public sealed class JoinEngine : IJoinEngine
         _ends = probe as IClipEndProbe; // and one that cannot say where a clip's pictures end leaves every clip to be read whole
         _pieces = probe as IEditPiecesProbe;
         _contents = probe as IClipContentProbe; // and one that cannot say how much of a clip is there names no cut-off one
+        _sounds = probe as ISoundSpanProbe; // and one that cannot say where sound lies says nothing of sound out of step
         _logWriter = logWriter ?? throw new ArgumentNullException(nameof(logWriter));
     }
 
@@ -265,6 +267,11 @@ public sealed class JoinEngine : IJoinEngine
             var shortClips = await ShortClipsAsync(req.InputPaths, clips, inpoints, joints.Lengths, ends, status, ct)
                 .ConfigureAwait(false);
 
+            // T-411: an MP4, MOV or AVI holds uncompressed sound with no times, so where it ends apart from its pictures the
+            // rest of the sound moves.
+            var drift = await SoundDriftNoteAsync(req.InputPaths, clips, inpoints, joints.Lengths, ends, outFull, status, ct)
+                .ConfigureAwait(false);
+
             var listBody = JoinArgsBuilder.RenderConcatList(req.InputPaths, inpoints, joints.Lengths, ends.Cuts);
             await File.WriteAllTextAsync(listFile, listBody, ct).ConfigureAwait(false);
 
@@ -355,7 +362,7 @@ public sealed class JoinEngine : IJoinEngine
             status?.Report(new OperationStatus("Done", null, 1.0));
             var notes = new[]
                 {
-                    ShortNote(shortClips), HiddenStartNote(hiding), PiecesNote(ends.Pieced), MidGroupNote(midGroup), DataTrackNote(data.Dropped),
+                    ShortNote(shortClips), drift, HiddenStartNote(hiding), PiecesNote(ends.Pieced), MidGroupNote(midGroup), DataTrackNote(data.Dropped),
                     LeftOutNote(data.LeftOut), SpareTracksNote(data.SparesLeft), warning,
                 }
                 .Where(n => n is not null)
@@ -449,6 +456,144 @@ public sealed class JoinEngine : IJoinEngine
         return found;
     }
 
+    /// <summary>How far the sound may move from its pictures with no word (T-411): about where a viewer starts to notice.</summary>
+    private static readonly TimeSpan SoundDriftSaid = TimeSpan.FromMilliseconds(100);
+
+    /// <summary>
+    /// T-411 (SPEC-003 I46): what a join says where uncompressed (PCM) sound gets out of step with its pictures. An MP4, MOV or
+    /// AVI holds such sound sample after sample, with no times of its own, while each clip's pictures are placed by the clip's
+    /// length. So where a clip's sound does not last as long as that, all later sound moves by the difference, and it adds up
+    /// clip by clip; where a clip's sound starts later in it than the first one's does, it moves as much again. A Matroska
+    /// file holds each packet's time, so nothing is asked for one. Each clip is asked where its sound starts, and all but the
+    /// last where it ends (<see cref="ISoundSpanProbe"/>). What cannot be measured ends the count there. Nothing is refused and
+    /// nothing changed.
+    /// </summary>
+    private async Task<string?> SoundDriftNoteAsync(
+        IReadOnlyList<string> inputPaths, IReadOnlyList<MediaInfo> clips, IReadOnlyList<TimeSpan?> inpoints,
+        IReadOnlyList<TimeSpan?> lengths, ClipEnds ends, string outFull, IProgress<OperationStatus>? status, CancellationToken ct)
+    {
+        var extension = Path.GetExtension(outFull);
+        var avi = extension.Equals(".avi", StringComparison.OrdinalIgnoreCase);
+        if (_sounds is null || clips.Count < 2 || !(avi || SplitArgsBuilder.HidesHiddenFootage(extension)))
+        {
+            return null;
+        }
+
+        // The concat demuxer matches the sound tracks of the clips by position.
+        var tracks = clips[0].AudioStreams.Count;
+        var uncompressed = Enumerable.Range(0, tracks)
+            .Where(n => clips[0].AudioStreams[n].CodecName.StartsWith("pcm_", StringComparison.OrdinalIgnoreCase))
+            .ToList();
+        if (uncompressed.Count == 0)
+        {
+            return null;
+        }
+
+        var moved = new TimeSpan[tracks]; // how much early each track plays by the clip looked at
+        var held = new TimeSpan[tracks]; // how late in the first clip a track starts, where the output can say so
+        var worst = TimeSpan.Zero;
+        var worstClip = 0;
+        for (var i = 0; i < clips.Count; i++)
+        {
+            var info = clips[i];
+            var from = inpoints[i] ?? info.StartTime;
+            var present = uncompressed.Where(n => n < info.AudioStreams.Count).ToList();
+            status?.Report(new OperationStatus("Checking compatibility", $"clip {i + 1} of {clips.Count}"));
+
+            if (await _sounds.GetSoundStartsAsync(inputPaths[i], inpoints[i], ct).ConfigureAwait(false) is not { } starts)
+            {
+                break;
+            }
+
+            // Where the first sound the join reads of this clip lies, as a source time of the clip. A track not among the
+            // file's first packets starts far into it, where its own start time says.
+            TimeSpan Begins(int n) => starts.TryGetValue(info.AudioStreams[n].Index, out var at)
+                ? at
+                : info.AudioStreams[n].StartTime ?? info.StartTime;
+
+            foreach (var n in present)
+            {
+                var lead = Begins(n) - from;
+                if (i == 0)
+                {
+                    // An MP4 or MOV can say that its sound starts later than its pictures; an AVI cannot.
+                    held[n] = avi && lead > TimeSpan.Zero ? TimeSpan.Zero : lead;
+                }
+
+                var apart = moved[n] + lead - held[n];
+                if (apart.Duration() > worst.Duration())
+                {
+                    (worst, worstClip) = (apart, i + 1);
+                }
+            }
+
+            // How far on the next clip goes, as ShortClipsAsync places it.
+            var placed = lengths[i]
+                ?? (ends.Cuts[i] is { } cut ? cut - from
+                    : info.Duration > TimeSpan.Zero ? info.StartTime + info.Duration - from : (TimeSpan?)null);
+
+            // The last clip moves no later sound. A clip of several pieces has no one time that ends it (T-349).
+            if (i == clips.Count - 1 || placed is not { } length || ends.Pieced.Contains(i + 1))
+            {
+                break;
+            }
+
+            IReadOnlyDictionary<int, TimeSpan>? reached = null;
+            if (present.Count > 0)
+            {
+                reached = await _sounds.GetSoundEndsAsync(
+                        inputPaths[i], present.Select(n => info.AudioStreams[n].Index).ToList(),
+                        info.StartTime + info.Duration, ends.Cuts[i], ct)
+                    .ConfigureAwait(false);
+                if (reached is null)
+                {
+                    break;
+                }
+            }
+
+            foreach (var n in uncompressed)
+            {
+                var lasts = TimeSpan.Zero; // a clip without the track, or a track without a packet, adds no sound to it
+                if (n < info.AudioStreams.Count && reached!.TryGetValue(info.AudioStreams[n].Index, out var to))
+                {
+                    lasts = to > Begins(n) ? to - Begins(n) : TimeSpan.Zero;
+                }
+
+                moved[n] += length - lasts;
+            }
+        }
+
+        if (worst.Duration() < SoundDriftSaid)
+        {
+            return null;
+        }
+
+        return $"The sound runs about {Amount(worst.Duration())} {(worst > TimeSpan.Zero ? "ahead of" : "behind")} the picture "
+            + $"by clip {worstClip}: some clips' uncompressed (PCM) sound does not start or end where their pictures do, and this "
+            + "kind of file cannot hold the difference." + MatroskaWayOut(clips);
+    }
+
+    /// <summary>
+    /// How to keep the sound in step (T-411): an <c>.mkv</c> output, which holds every packet's time, said only where Matroska
+    /// takes the clips' sound and tracks.
+    /// </summary>
+    private static string MatroskaWayOut(IReadOnlyList<MediaInfo> clips)
+    {
+        var takesSound = clips.All(c => c.AudioStreams.All(a =>
+            !a.CodecName.StartsWith("pcm_", StringComparison.OrdinalIgnoreCase) || MatroskaPcm.Contains(a.CodecName)));
+        if (!takesSound)
+        {
+            return string.Empty;
+        }
+
+        // A data track ffmpeg knows and an MP4 text subtitle are refused there; a track of no known codec is left out (I35).
+        var refused = clips.Any(c => c.OtherTracks?.Any(t =>
+            (t.Type == "data" && t.CodecName != "unknown") || t.CodecName == "mov_text") == true);
+        return refused
+            ? " To keep it in step, save the clips again without their subtitle and data tracks, and join them into an .mkv."
+            : " To keep it in step, give the output a name ending in .mkv.";
+    }
+
     /// <summary>
     /// The containers whose stated length places the next clip, and can be more than they hold (T-415). A transport or program
     /// stream states none (the probe's is read from its own packets), and an MXF's next clip follows what is there.
@@ -506,13 +651,14 @@ public sealed class JoinEngine : IJoinEngine
     private sealed record ShortClip(
         int Number, bool CutByHeader, TimeSpan? Lost, TimeSpan Stated, TimeSpan? Gap, TimeSpan? GapAt);
 
+    /// <summary>A length of time as a note says it: seconds to a tenth, and minutes past the first one.</summary>
+    private static string Amount(TimeSpan time) => time < TimeSpan.FromMinutes(1)
+        ? string.Create(CultureInfo.InvariantCulture, $"{time.TotalSeconds:0.0} s")
+        : MediaFormat.FormatDuration(time);
+
     private static string? ShortNote(IReadOnlyList<ShortClip> clips)
     {
         return clips.Count == 0 ? null : string.Join(" ", clips.Select(Said));
-
-        static string Amount(TimeSpan time) => time < TimeSpan.FromMinutes(1)
-            ? string.Create(CultureInfo.InvariantCulture, $"{time.TotalSeconds:0.0} s")
-            : MediaFormat.FormatDuration(time);
 
         static string Said(ShortClip clip)
         {

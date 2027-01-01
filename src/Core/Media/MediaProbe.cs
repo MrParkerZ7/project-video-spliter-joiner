@@ -69,7 +69,7 @@ public interface IMediaProbe
 public sealed record KeyframeScanCall(Task<IReadOnlyList<TimeSpan>> Keyframes, Task Ended);
 
 /// <inheritdoc cref="IMediaProbe" />
-public sealed class MediaProbe : IMediaProbe, IReadLengthProbe, IVideoFrameProbe, ISeekLandingProbe, IHeadKeyframeProbe, IClipHeadProbe, ISoundPacketProbe, IKeyframePacketProbe, IHiddenEdgesProbe, ICutKeyframeProbe, IOpeningKeyframeProbe, IEditPiecesProbe, IRepeatedKeyframeProbe, IClipEndProbe, IClipContentProbe
+public sealed class MediaProbe : IMediaProbe, IReadLengthProbe, IVideoFrameProbe, ISeekLandingProbe, IHeadKeyframeProbe, IClipHeadProbe, ISoundPacketProbe, IKeyframePacketProbe, IHiddenEdgesProbe, ICutKeyframeProbe, IOpeningKeyframeProbe, IEditPiecesProbe, IRepeatedKeyframeProbe, IClipEndProbe, IClipContentProbe, ISoundSpanProbe
 {
     /// <summary>
     /// The picture, for every read of its packets: the first video stream that is not a cover picture (ffmpeg's <c>V</c>). ffprobe's
@@ -1556,6 +1556,124 @@ public sealed class MediaProbe : IMediaProbe, IReadLengthProbe, IVideoFrameProbe
         }
 
         return (shown, end);
+    }
+
+    /// <summary>
+    /// How many sound packets from a file's start are read for where its sound starts (T-411): some 10 s of one track, 1 s of
+    /// eight.
+    /// </summary>
+    private const int SoundHeadPackets = 512;
+
+    /// <summary>
+    /// How much two neighbouring sound packets have to overlap to count (T-411): more than the rounding of a file that keeps its
+    /// times in milliseconds.
+    /// </summary>
+    private static readonly TimeSpan SoundOverlapRounding = TimeSpan.FromMilliseconds(2);
+
+    /// <inheritdoc />
+    public async Task<IReadOnlyDictionary<int, TimeSpan>?> GetSoundStartsAsync(
+        string path, TimeSpan? from, CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
+        {
+            return null;
+        }
+
+        var interval = string.Create(CultureInfo.InvariantCulture, $"%+#{SoundHeadPackets}");
+        if (await ReadSoundPacketsAsync(path, interval, ct).ConfigureAwait(false) is not { } packets)
+        {
+            return null;
+        }
+
+        var starts = new Dictionary<int, TimeSpan>();
+        foreach (var track in packets.Where(p => from is not { } at || p.From >= at - FrameTimeTolerance).GroupBy(p => p.Stream))
+        {
+            var ordered = track.OrderBy(p => p.From).ToList();
+            var overlap = TimeSpan.Zero;
+            for (var i = 1; i < ordered.Count; i++)
+            {
+                var over = ordered[i - 1].To - ordered[i].From;
+                if (over > SoundOverlapRounding)
+                {
+                    overlap += over;
+                }
+            }
+
+            starts[track.Key] = ordered[0].From - overlap;
+        }
+
+        return starts;
+    }
+
+    /// <inheritdoc />
+    public async Task<IReadOnlyDictionary<int, TimeSpan>?> GetSoundEndsAsync(
+        string path, IReadOnlyCollection<int> streams, TimeSpan stated, TimeSpan? until, CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(streams);
+
+        if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
+        {
+            return null;
+        }
+
+        Dictionary<int, TimeSpan>? Ends(IReadOnlyList<(int Stream, TimeSpan From, TimeSpan To)>? packets) =>
+            packets?.Where(p => until is not { } stop || p.From < stop)
+                .GroupBy(p => p.Stream)
+                .ToDictionary(track => track.Key, track => track.Max(p => p.To));
+
+        var from = (until is { } cut && cut < stated ? cut : stated) - ClipEndReach;
+        if (from > TimeSpan.Zero)
+        {
+            var interval = string.Create(CultureInfo.InvariantCulture, $"{from.TotalSeconds:0.######}%{TailWindowEnd}");
+            var tail = Ends(await ReadSoundPacketsAsync(path, interval, ct).ConfigureAwait(false));
+            if (tail is not null && streams.All(tail.ContainsKey))
+            {
+                return tail;
+            }
+        }
+
+        // A track with no packet near the end (it ended early), or a seek that found none: the file is read whole.
+        return Ends(await ReadSoundPacketsAsync(path, null, ct).ConfigureAwait(false));
+    }
+
+    /// <summary>The sound packets of <paramref name="interval"/>, or of the whole file when it is null.</summary>
+    private async Task<IReadOnlyList<(int Stream, TimeSpan From, TimeSpan To)>?> ReadSoundPacketsAsync(
+        string path, string? interval, CancellationToken ct)
+    {
+        var args = FfmpegArgs.ForFfprobe().Raw("-v", "error", "-select_streams", "a");
+        if (interval is not null)
+        {
+            args.Raw("-read_intervals", interval);
+        }
+
+        args.Raw("-show_entries", "packet=stream_index,pts_time,dts_time,duration_time", "-print_format", "json=compact=1")
+            .WithPresentationTimes(path)
+            .Input(path);
+
+        FfprobePacketsRoot? root;
+        try
+        {
+            root = JsonDeserialize<FfprobePacketsRoot>(await _ffprobe.RunJsonAsync(args, ct).ConfigureAwait(false));
+        }
+        catch (Exception ex) when (ex is FfprobeException or JsonException)
+        {
+            return null;
+        }
+
+        var packets = new List<(int Stream, TimeSpan From, TimeSpan To)>();
+        foreach (var packet in root?.Packets ?? new List<FfprobePacket>())
+        {
+            if (packet.StreamIndex is not { } stream
+                || (!TryParseSeconds(packet.PtsTime, out var from) && !TryParseSeconds(packet.DtsTime, out from)))
+            {
+                continue;
+            }
+
+            var lasts = TryParseSeconds(packet.DurationTime, out var length) && length > TimeSpan.Zero ? length : TimeSpan.Zero;
+            packets.Add((stream, from, from + lasts));
+        }
+
+        return packets;
     }
 
     /// <inheritdoc />

@@ -12,6 +12,11 @@ goal; `0.1.0` is the first end-to-end, shippable cut.
   carried before is out of support and gets no more security fixes. Nothing to install: the runtime still ships inside the app.
 
 ### Fixed
+- **A join now says when uncompressed sound gets out of step with the picture.** Some cameras record uncompressed (PCM)
+  sound. Where a clip's sound ends a little before its picture, as a trimmed clip's often does, joining into an `.mp4`,
+  `.mov` or `.avi` moved all the later sound up into the difference, a little more at every joint, and the join was reported
+  done with no word. The join is still made, and the result line now says how far the sound is out and by which clip. An
+  `.mkv` output keeps each clip's sound with its picture.
 - **A join now says when a clip was cut off part way.** A partial download, or a recording that stopped, can still state
   its whole length. The join then held a stretch with no picture or sound where the missing part belonged, and was reported
   done with no word. The join is still made, and the result line now names the clip, how much is missing and where the gap
