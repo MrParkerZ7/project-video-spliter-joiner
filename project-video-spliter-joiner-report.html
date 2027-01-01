@@ -1,0 +1,867 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="generator" content="static_site.py"><meta name="viewport" content="width=device-width, initial-scale=1">
+<!-- project-report/2: change this file only with static_site.py (add, remove, rename, order, group), never by hand.
+     Its format: shared/workflows/project-report-format.md in the prompt master. -->
+<title>project-video-spliter-joiner</title>
+<script type="application/json" id="ss-data">{"v":2,"project":"project-video-spliter-joiner","stamp":"1f24638b","file":"project-video-spliter-joiner-report.html",
+"tabs":[
+{"key":"project-skills","label":"Skills","title":"project-video-spliter-joiner — skills and commands","page":"docs/_page/project-skills.html","kind":"static","by":"","sources":[],"lang":"en","time":"2027-01-01T19:03:41.828140Z","placed":"","hash":"ee0b3be2e5fe06ac"}],
+"left-out":[]}</script>
+<script type="application/json" id="ss-text">{"tabs":"The pages of this site","updated":"Updated {time}","changed":"Changed since you last opened it","missing":"The page is not there: {page}. Run its command again to make it, or take the tab out.","nokey":"This site has no tab named “{key}”. Pick one in the menu.","none":"This site has no tab yet.","print":"To print “{label}”, use the Print button.","noscript":"The tabs need JavaScript. The pages of this site:","home":"Home","page1":"1 page","pages":"{n} pages","last":"Last opened:","show_side":"Show the side tab","open_side":"Open the side tab","mini_side":"Minimize the side tab","hide_side":"Hide the side tab","collapse_all":"Collapse all in {name}","expand_all":"Expand all in {name}","tools":"The page shown","hash":"Addresses","hash_title":"Turn the # links of the page shown on or off: each part’s address","copy":"Copy address","part_link":"Address of {name}","copy_title":"Copy the address of what is on screen","copied":"Address copied","copy_failed":"Not copied - use the address bar","print_btn":"Print","print_title":"Print the page shown"}</script>
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%2032%2032%22%3E%3Crect%20width%3D%2232%22%20height%3D%2232%22%20rx%3D%227%22%20fill%3D%22%231A237E%22%2F%3E%3Cpath%20d%3D%22M9%206h10l5%205v15H9z%22%20fill%3D%22%23fff%22%2F%3E%3Cpath%20d%3D%22M19%206v5h5%22%20fill%3D%22%23C5CAE9%22%2F%3E%3Crect%20x%3D%2212%22%20y%3D%2214%22%20width%3D%229%22%20height%3D%222%22%20rx%3D%221%22%20fill%3D%22%231A237E%22%2F%3E%3Crect%20x%3D%2212%22%20y%3D%2218%22%20width%3D%229%22%20height%3D%222%22%20rx%3D%221%22%20fill%3D%22%233949AB%22%2F%3E%3Crect%20x%3D%2212%22%20y%3D%2222%22%20width%3D%226%22%20height%3D%222%22%20rx%3D%221%22%20fill%3D%22%23F59E0B%22%2F%3E%3C%2Fsvg%3E"><style id="ss-css">
+html, body { height:100%; margin:0; background:#fff; }
+body { display:flex; flex-direction:column; }
+/* the menu (static-web.md section 3d): a side tab that is open (a dark column), minimized (a strip of icons) or hidden (the grouped bar
+   across the top). <html data-side> says which; without JavaScript there is no menu, only the plain list */
+.ss-nav { display:none; flex:none; box-sizing:border-box; margin:0; background:#0D1452; color:#C5CAE9;
+  font:600 13px/1.2 'Segoe UI','Leelawadee UI',system-ui,-apple-system,sans-serif; }
+.tb-js .ss-nav { display:flex; }
+.tb-js[data-side="open"] body, .tb-js[data-side="mini"] body { flex-direction:row; }
+.ss-head { display:flex; flex:none; align-items:center; gap:6px; }
+.ss-name { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; color:#fff; font-size:15px; font-weight:700; }
+.ss-btn { display:none; flex:none; align-items:center; justify-content:center; width:28px; height:28px; padding:0; border:1px solid #3B4394;
+  border-radius:6px; background:transparent; color:#C5CAE9; cursor:pointer; }
+.ss-btn svg { width:15px; height:15px; }
+[data-side="open"] .ss-min, [data-side="open"] .ss-hide, [data-side="mini"] .ss-open, [data-side="mini"] .ss-hide,
+[data-side="hidden"] .ss-show { display:inline-flex; }
+.ss-list { display:flex; min-width:0; }
+.ss-grp, .ss-tabs { display:flex; flex-direction:column; gap:2px; min-width:0; }
+.ss-only { display:contents; }
+.ss-sec { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; color:#9FA8DA; font-size:10px; font-weight:800; letter-spacing:.08em;
+  text-transform:uppercase; }
+/* a group inside a section: the column names it under the section's name, the bar after it, in one cell of its own */
+.ss-gname { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; color:#C5CAE9; font-size:12px; font-weight:700; }
+/* in the open column each of those names is a button, the whole row, that folds away what is under it; a section that holds a group shares
+   its row with the button for all its groups. The strip and the bars fold nothing and keep the plain names */
+.ss-fold { appearance:none; position:relative; display:flex; flex:none; align-items:center; gap:5px; box-sizing:border-box; width:100%;
+  min-height:24px; margin:0; padding:3px 10px 0; border:0; border-radius:6px; background:transparent; font:inherit; text-align:left;
+  cursor:pointer; }
+.ss-fsec { color:#9FA8DA; font-size:10px; font-weight:800; letter-spacing:.08em; text-transform:uppercase; }
+.ss-fgrp { color:#C5CAE9; font-size:12px; font-weight:700; letter-spacing:normal; text-transform:none; }
+.ss-fold:hover { background:#252B63; color:#fff; }
+.ss-fold.ss-holds { color:#fff; }
+.ss-fold:focus-visible { outline:2px solid #93C5FD; outline-offset:-2px; }
+.ss-fn { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.ss-arrow { display:inline-flex; flex:none; }
+.ss-arrow svg { width:10px; height:10px; }
+.ss-fold[aria-expanded="false"] .ss-arrow { transform:rotate(-90deg); }
+.ss-fold .ss-dot { margin-left:auto; }
+.ss-sechead { display:flex; flex:none; }
+/* the scrollbar's room is kept: a press that lets the column fit would else slide the button from under the pointer, onto the name */
+[data-side="open"] .ss-list:has(.ss-all) { scrollbar-gutter:stable; }
+.ss-sechead > .ss-fold { flex:1 1 0; width:auto; min-width:0; }
+.ss-all { appearance:none; display:flex; flex:none; align-items:center; justify-content:center; box-sizing:border-box; width:24px;
+  min-height:24px; margin:0; padding:3px 0 0; border:0; border-radius:6px; background:transparent; color:#9FA8DA; cursor:pointer; }
+.ss-all svg { width:13px; height:13px; }
+.ss-all:hover { background:#252B63; color:#fff; }
+.ss-all:focus-visible { outline:2px solid #93C5FD; outline-offset:-2px; }
+.ss-tab { appearance:none; position:relative; display:flex; flex:none; align-items:center; gap:9px; min-width:0; margin:0; border:0;
+  border-radius:6px; background:transparent; color:inherit; font:inherit; cursor:pointer; }
+.ss-btn:hover, .ss-tab:hover { background:#252B63; color:#fff; }
+.ss-tab[aria-selected="true"] { background:#fff; color:#1A237E; font-weight:700; }
+.ss-btn:focus-visible, .ss-tab:focus-visible { outline:2px solid #93C5FD; outline-offset:-2px; }
+.ss-tab[aria-selected="true"]:focus-visible { outline-color:#1457B3; }
+.ss-ic { display:inline-flex; flex:none; align-items:center; justify-content:center; min-width:16px; height:16px; }
+.ss-ic svg { width:15px; height:15px; }
+.ss-abc { font-size:11px; font-weight:800; white-space:nowrap; }
+.ss-label { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.ss-sr, [data-side="mini"] .ss-label, [data-side="mini"] .ss-word, [data-side="hidden"] .ss-word { position:absolute; width:1px;
+  height:1px; margin:-1px; overflow:hidden; clip-path:inset(50%); white-space:nowrap; }
+.ss-dot { display:inline-block; flex:none; width:8px; height:8px; border-radius:50%; background:#F59E0B; }
+.ss-dot[hidden] { display:none; }
+[data-side="open"] .ss-nav, [data-side="mini"] .ss-nav { flex-direction:column; overflow:hidden; }
+/* the tabs scroll under the buttons, which stay where they are */
+[data-side="open"] .ss-list, [data-side="mini"] .ss-list { flex:1 1 auto; flex-direction:column; gap:2px; min-height:0; overflow:hidden auto;
+  scrollbar-width:thin; scrollbar-color:#3B4394 transparent; }
+[data-side="open"] .ss-row, [data-side="mini"] .ss-row, [data-side="hidden"] .ss-row { display:contents; }
+[data-side="open"] .ss-nav { width:208px; padding:10px 8px; gap:2px; }
+[data-side="open"] .ss-head { padding:0 2px 6px 10px; }
+[data-side="open"] .ss-name { flex:1 1 auto; }
+[data-side="open"] .ss-sec, [data-side="open"] .ss-gname, [data-side="mini"] .ss-gname, [data-side="hidden"] .ss-gname { display:none; }
+[data-side="open"] .ss-only { display:flex; flex:none; flex-direction:column; }
+[data-side="open"] .ss-secshut > .ss-tabs, [data-side="open"] .ss-secshut > .ss-fgrp, [data-side="open"] .ss-secshut.ss-more,
+[data-side="open"] .ss-grpshut > .ss-tabs { display:none; }
+[data-side="open"] .ss-sub .ss-tabs { padding-left:10px; }
+[data-side="open"] .ss-grp + .ss-bare { margin-top:5px; padding-top:6px; border-top:1px solid #3B4394; }
+[data-side="open"] .ss-tab { width:100%; min-height:28px; padding:0 10px; text-align:left; }
+[data-side="open"] .ss-label { flex:1 1 auto; }
+[data-side="mini"] .ss-nav { align-items:center; width:56px; padding:10px 0; gap:4px; }
+[data-side="mini"] .ss-head { flex-direction:column; gap:4px; }
+[data-side="mini"] .ss-name, [data-side="mini"] .ss-sec { display:none; }
+[data-side="mini"] .ss-list, [data-side="mini"] .ss-grp, [data-side="mini"] .ss-tabs { align-items:center; }
+[data-side="mini"] .ss-grp::before { content:''; width:28px; height:1px; margin:3px 0; background:#3B4394; }
+[data-side="mini"] .ss-tab { justify-content:center; width:36px; height:30px; padding:0; }
+[data-side="mini"] .ss-tab .ss-dot { position:absolute; top:3px; right:3px; }
+[data-side="hidden"] .ss-nav { gap:12px; max-height:45vh; overflow-y:auto; padding:8px 14px 0; }
+[data-side="hidden"] .ss-head { align-self:flex-end; align-items:flex-end; gap:12px; }
+[data-side="hidden"] .ss-btn { margin-bottom:4px; }
+[data-side="hidden"] .ss-name { max-width:220px; padding-bottom:9px; }
+[data-side="hidden"] .ss-list { flex:1 1 0; flex-wrap:wrap; align-content:flex-start; align-items:flex-end; gap:6px 12px; }
+[data-side="hidden"] .ss-grp { gap:3px; max-width:100%; padding-left:10px; border-left:1px solid #3B4394; }
+[data-side="hidden"] .ss-sec { padding-left:13px; }
+[data-side="hidden"] .ss-grp.ss-here .ss-sec { color:#fff; }
+/* "Section · Group": the section's part gives way first, so the group's stays whole as long as it can */
+[data-side="hidden"] .ss-sub .ss-sec { display:flex; }
+.ss-sn { min-width:0; overflow:hidden; text-overflow:ellipsis; }
+.ss-gn { flex:none; max-width:100%; overflow:hidden; text-overflow:ellipsis; white-space:pre; }
+[data-side="hidden"] .ss-tabs { flex-direction:row; flex-wrap:wrap; }
+[data-side="hidden"] .ss-tab { gap:6px; max-width:260px; height:34px; padding:0 13px; border-radius:7px 7px 0 0; }
+[data-side="hidden"] .ss-tab[data-tab] .ss-ic { display:none; }
+[data-side="hidden"] .ss-tab[aria-selected="true"] { background:#EEF0FB; }
+/* the shown page's # switch, Copy address and Print, once for every tab: a group that is no tab, at the foot of the column or of the
+   strip, and beside the button that brings the side tab back when the column is hidden */
+.ss-tools { display:flex; flex:none; flex-direction:column; gap:2px; }
+.ss-tools.ss-none { display:none; }
+.ss-tool { appearance:none; position:relative; display:flex; flex:none; align-items:center; gap:9px; min-width:0; margin:0; border:0;
+  border-radius:6px; background:transparent; color:inherit; font:inherit; cursor:pointer; }
+.ss-tool[hidden] { display:none; }
+.ss-tool:hover { background:#252B63; color:#fff; }
+.ss-tool[aria-pressed="true"] { background:#C5CAE9; color:#0D1452; }
+.ss-tool:focus-visible { outline:2px solid #93C5FD; outline-offset:-2px; }
+.ss-tool[aria-pressed="true"]:focus-visible { outline-color:#1457B3; }
+.ss-hash { font:700 14px/1 ui-monospace,'Cascadia Mono',Consolas,monospace; }
+.ss-word { min-width:0; }
+[data-side="open"] .ss-tools { margin-top:6px; padding-top:6px; border-top:1px solid #3B4394; }
+[data-side="open"] .ss-tool { width:100%; min-height:28px; padding:2px 10px; text-align:left; }
+[data-side="mini"] .ss-tools { align-items:center; padding-top:6px; border-top:1px solid #3B4394; }
+[data-side="mini"] .ss-tool { justify-content:center; width:36px; height:30px; padding:0; }
+[data-side="hidden"] .ss-tools { flex-direction:row; gap:4px; margin-bottom:4px; }
+[data-side="hidden"] .ss-tool { justify-content:center; width:28px; height:28px; padding:0; border:1px solid #3B4394; }
+/* the bar keeps their room, so no tab moves as one comes or goes */
+[data-side="hidden"] .ss-tools.ss-none { display:flex; }
+[data-side="hidden"] .ss-tool[hidden] { display:flex; visibility:hidden; }
+/* the # links of Home's parts and of the menu's names, there while the # button reads pressed (<html class="ss-marks">). The stylesheet
+   draws the mark, so no name's words change. The strip of icons has no names, and no links */
+.ss-wl { display:none; }
+.ss-wl::after { content:'#'; }
+.ss-wl[data-wa="1"]::after { content:'\2713'; }
+.ss-wl[data-wa="0"]::after { content:'\2717'; }
+.ss-marks[data-side="open"] .ss-nav .ss-wl { display:block; position:relative; z-index:2; flex:none; align-self:flex-end; width:22px; height:0;
+  margin:-2px 3px 0 0; text-decoration:none; }
+.ss-marks[data-side="open"] .ss-nav .ss-wl::after { position:absolute; right:0; bottom:3px; width:22px; height:20px; border-radius:5px;
+  background:#1B2468; color:#C5CAE9; font:700 12px/20px ui-monospace,'Cascadia Mono',Consolas,monospace; text-align:center; cursor:pointer; }
+.ss-marks[data-side="open"] .ss-nav .ss-only > .ss-wl { margin-top:0; }          /* Home's box has no gap to take back */
+.ss-marks[data-side="open"] .ss-secshut > .ss-fgrp + .ss-wl { display:none; }
+.ss-marks[data-side="open"] .ss-nav .ss-tab, .ss-marks[data-side="open"] .ss-nav .ss-fold { padding-right:30px; }
+/* beside the button for all groups the mark has no width of its own: it stays over the end of the name's button */
+.ss-marks[data-side="open"] .ss-nav .ss-sechead > .ss-wl { width:0; margin:0; }
+.ss-marks[data-side="open"] .ss-nav .ss-sechead > .ss-wl::after { right:3px; }
+.ss-marks[data-side="hidden"] .ss-nav .ss-wl { display:block; position:relative; z-index:2; flex:none; align-self:stretch; width:0;
+  margin-left:-2px; text-decoration:none; }
+.ss-marks[data-side="hidden"] .ss-nav .ss-only > .ss-wl { margin-left:-12px; }
+/* in the bar a mark is a badge on the name's corner, so no name moves as the marks come */
+.ss-marks[data-side="hidden"] .ss-nav .ss-wl::after { position:absolute; right:0; top:0; width:13px; height:13px; border-radius:4px;
+  background:#1B2468; color:#C5CAE9; font:700 10px/13px ui-monospace,'Cascadia Mono',Consolas,monospace; text-align:center; cursor:pointer; }
+.ss-marks .ss-nav .ss-wl:hover::after { background:#3B4394; color:#fff; }
+.ss-marks .ss-nav .ss-wl:focus-visible { outline:none; }
+.ss-marks .ss-nav .ss-wl:focus-visible::after { outline:2px solid #93C5FD; }
+.ss-marks .ss-home .ss-wl { display:inline-block; min-width:18px; margin-left:6px; padding:0 4px; border:1px solid transparent;
+  border-radius:5px; color:#475569; font:700 12px/18px ui-monospace,'Cascadia Mono',Consolas,monospace; text-align:center;
+  text-decoration:none; vertical-align:middle; }
+.ss-marks .ss-home .ss-wl:hover, .ss-marks .ss-home .ss-wl:focus-visible { border-color:currentColor; outline:none; }
+.ss-marks .ss-home .ss-cell > .ss-wl { position:absolute; top:6px; right:6px; margin:0; }
+.ss-marks .ss-card b { padding-right:28px; }
+.ss-marks .ss-at { outline:3px solid #2563EB; outline-offset:3px; border-radius:6px; }
+@media screen and (max-width:640px) { .ss-marks[data-side="hidden"] .ss-nav .ss-only > .ss-wl { display:none; } }
+@media print { .ss-nav .ss-wl, .ss-home .ss-wl { display:none !important; } .ss-marks .ss-at { outline:0; } }
+.ss-area { display:none; position:relative; flex:1 1 auto; min-height:0; background:#fff; }
+.tb-js .ss-area { display:block; }
+/* a hidden frame keeps its size, so its page keeps its layout and its scroll place, which this page cannot read */
+.ss-frame { position:absolute; inset:0; width:100%; height:100%; border:0; background:#fff; visibility:hidden; }
+.ss-frame.ss-on { visibility:visible; }
+.ss-note { margin:24px; font:15px/1.6 'Segoe UI','Leelawadee UI',system-ui,sans-serif; color:#334155; overflow-wrap:anywhere; }
+.ss-note[hidden] { display:none; }
+.ss-print { display:none; }
+.ss-plain { margin:24px; font:15px/1.8 'Segoe UI','Leelawadee UI',system-ui,sans-serif; color:#334155; }
+/* Home: what the site holds, drawn from the list; over the frames, which stay as they are under it */
+.ss-home { position:absolute; inset:0; overflow:auto; box-sizing:border-box; padding:20px 24px 32px; background:#fff; color:#334155;
+  font:14px/1.5 'Segoe UI','Leelawadee UI',system-ui,sans-serif; overflow-wrap:anywhere; }
+.ss-home[hidden] { display:none; }
+.ss-home h1 { margin:0; color:#1A237E; font-size:22px; line-height:1.3; }
+.ss-sum, .ss-last, .ss-empty { margin:4px 0 0; }
+.ss-sum { color:#475569; }
+.ss-last[hidden] { display:none; }
+.ss-last a { color:#1457B3; font-weight:600; }
+.ss-group { margin-top:20px; }
+.ss-group h2 { margin:0 0 8px; color:#1A237E; font-size:15px; line-height:1.3; }
+.ss-group h3 { margin:14px 0 8px; color:#334155; font-size:13px; line-height:1.3; }
+.ss-group h2 + h3 { margin-top:0; }
+.ss-named + .ss-loose { border-top:1px solid #CBD5E1; padding-top:20px; }
+.ss-cards { display:grid; grid-template-columns:repeat(auto-fill,minmax(min(240px,100%),1fr)); gap:12px; }
+.ss-cell { display:flex; position:relative; flex-direction:column; min-width:0; }
+.ss-cell > .ss-card { flex:1 1 auto; }
+.ss-card { display:flex; flex-direction:column; gap:4px; min-width:0; padding:12px 14px; border:1px solid #CBD5E1; border-radius:9px;
+  color:#334155; text-decoration:none; }
+.ss-card:hover { border-color:#1A237E; background:#EEF0FB; }
+.ss-card:focus-visible, .ss-last a:focus-visible { outline:2px solid #1457B3; outline-offset:2px; }
+.ss-card b { color:#1A237E; font-size:15px; line-height:1.35; }
+.ss-when { margin-top:auto; color:#475569; font-size:12px; }
+.ss-mark { display:flex; align-items:center; gap:6px; color:#92400E; font-size:12px; font-weight:600; }
+.ss-mark[hidden] { display:none; }
+.ss-mark .ss-dot { -webkit-print-color-adjust:exact; print-color-adjust:exact; }
+/* a narrow window's bar is one row that scrolls sideways, Home held at its left */
+@media screen and (max-width:640px) {
+  [data-side="hidden"] .ss-nav { gap:8px; max-height:none; overflow:visible; padding:6px 8px 0; }
+  [data-side="hidden"] .ss-head { gap:6px; }
+  [data-side="hidden"] .ss-name { display:none; }
+  [data-side="hidden"] .ss-list { flex-wrap:nowrap; overflow-x:auto; scrollbar-width:none; }
+  [data-side="hidden"] .ss-row { display:flex; flex:none; align-items:flex-end; gap:8px; width:max-content; }
+  [data-side="hidden"] .ss-grp { flex:none; max-width:none; }
+  [data-side="hidden"] .ss-tabs { flex-wrap:nowrap; }
+  /* a group's longer name does not widen its cell: it is cut to its tabs' width, a cell never narrower than a year's name takes */
+  [data-side="hidden"] .ss-sub { min-width:5em; }
+  [data-side="hidden"] .ss-sub .ss-sec { box-sizing:border-box; width:0; min-width:100%; }
+  [data-side="hidden"] .ss-tab[data-tab] { max-width:min(260px, var(--ss-room, 260px)); }
+  [data-side="hidden"] .ss-hometab { position:sticky; left:0; z-index:1; box-shadow:6px 0 0 #0D1452; }
+  /* what scrolls past goes under Home: the section names above it too */
+  [data-side="hidden"] .ss-hometab::before { content:''; position:absolute; left:0; right:-6px; bottom:100%; height:24px; background:#0D1452; }
+  [data-side="hidden"] .ss-hometab[aria-selected="false"] { background:#0D1452; }
+  [data-side="hidden"] .ss-hometab[aria-selected="false"]:hover { background:#252B63; }
+}
+@media print { .tb-js[data-side] body { display:block !important; } .ss-nav, .ss-area, .ss-plain { display:none !important; } .ss-print { display:block; margin:0; font:12pt/1.5 'Segoe UI','Leelawadee UI',sans-serif; } }
+/* Home prints whole, on as many pages as it takes: the page is not held to one screen, and the line for a tab is left out */
+@media print {
+  .ss-at-home, .ss-at-home body { height:auto !important; }
+  .ss-at-home body { display:block !important; }
+  .ss-at-home .ss-area { display:block !important; }
+  .ss-at-home .ss-home { position:static; overflow:visible; padding:0; }
+  .ss-at-home .ss-frame, .ss-at-home .ss-print { display:none !important; }
+  .ss-card { break-inside:avoid; }
+  .ss-group h2, .ss-group h3 { break-after:avoid; }
+}
+</style></head><body>
+<nav class="ss-nav"><div class="ss-head"><span class="ss-name">project-video-spliter-joiner</span></div><div class="ss-list" role="tablist" aria-label="The pages of this site"></div></nav>
+<main class="ss-area"><div class="ss-home" role="tabpanel" hidden></div><p class="ss-note" role="status" hidden></p></main>
+<p class="ss-print"></p>
+<noscript><div class="ss-plain"><p>The tabs need JavaScript. The pages of this site:</p><ul>
+<li><a href="docs/_page/project-skills.html">Skills</a></li>
+</ul></div></noscript>
+<script id="ss-js">(() => {
+  'use strict';
+  const D = JSON.parse(document.getElementById('ss-data').textContent), W = JSON.parse(document.getElementById('ss-text').textContent);
+  const $ = (s) => document.querySelector(s);
+  const list = $('.ss-list'), area = $('.ss-area'), note = $('.ss-note'), paper = $('.ss-print'), front = $('.ss-home');
+  const SITE = location.href.split('#')[0];
+  const has = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
+  const dec = (v) => { try { return decodeURIComponent(v); } catch (e) { return v; } };
+  const arg = (n) => { const m = new RegExp('(?:^#|&)' + n + '=([^&]*)').exec(location.hash); return m ? dec(m[1]) : ''; };
+  const fill = (s, o) => s.replace(/\{(\w+)\}/g, (m, k) => (has(o, k) ? String(o[k]) : m));
+  const get = (k) => { try { return window.localStorage.getItem(k); } catch (e) { return null; } };
+  const set = (k, v) => { try { window.localStorage.setItem(k, v); } catch (e) { /* storage off */ } };
+  const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text !== undefined) e.textContent = text; return e; };
+  // two names are one whatever their letter case, as `_fold` reads them: the dotless i is no i
+  const fold = (s) => String(s).normalize('NFC').split('\u0131').map((p) => p.toLowerCase().toUpperCase().toLowerCase()).join('\u0131');
+  // one for each tab. frame: made the first time the tab is shown. heard: its page answers messages (web_address.py's SITE_JS); own: the
+  // frame shows the tab's own page, not one its links led to; part: that page's own address, after the #; tools: what that page says
+  // the side tab's # switch and Print act on ({wa, on}), null for a page that says nothing of them
+  const TABS = D.tabs.map((t) => ({ t, btn: null, dot: null, mark: null, frame: null, loads: 0, heard: false, own: true, part: '', gone: false,
+    tools: null, names: [] }));                                              // names: the folding names over it, its section's first
+  let cur = null, atHome = false, lastTab = null;                               // cur: the shown tab; atHome: Home is shown
+  let homeAt = '';                                                            // the part of Home its address names
+  // the side tab: open (a dark column), mini (a strip of icons) or hidden (the grouped bar across the top), kept in this browser for this
+  // site. With none kept, a narrow window starts with it hidden
+  const SIDE = 'ss:side:' + location.pathname;
+  let side = get(SIDE);
+  if (side !== 'open' && side !== 'mini' && side !== 'hidden') side = window.matchMedia('(max-width:640px)').matches ? 'hidden' : 'open';
+  // the names that fold in the open column, each section's and each group's. What is folded is kept in this browser for each report, by its
+  // section and group as `fold` compares names; a kept value that does not read is none, and with storage off a fold lasts for the visit
+  const NAMES = [], FOLD = 'ss:fold:' + location.pathname;
+  const folded = (() => { try { return new Set(JSON.parse(get(FOLD)).map((p) => JSON.stringify(p.map(fold)))); } catch (e) { return new Set(); } })();
+  const keep = () => set(FOLD, JSON.stringify(NAMES.filter((x) => x.shut).map((x) => x.key)));
+  const unfolded = (n) => !n.shut && n.groups.some((x) => !x.shut);           // the section and one of its groups show what they hold
+  const byKey = (k) => { const n = String(k || '').normalize('NFC').toLowerCase(); return n ? TABS.find((r) => r.t.key === n) || null : null; };
+  const enc = (p) => p.split('/').map((s) => (s === '..' ? s : encodeURIComponent(s))).join('/');
+  const file = (r) => enc(r.t.page);
+  const url = (r, part) => file(r) + (part ? '#' + part : '');
+  const mine = (r, m) => String(m.page) === dec(new URL(file(r), SITE).pathname);        // the page that says so is the tab's own
+  const post = (r, m) => { try { r.frame.contentWindow.postMessage(Object.assign({ ss: 1 }, m), '*'); } catch (e) { /* the frame is gone */ } };
+
+  // this page inside a report's tab or its viewer (a link led there): the page it would show, never a report inside a report
+  let inside = false;
+  try { inside = window.parent !== window && /^(ss-report|tw-view-frame)$/.test(window.name); } catch (e) { inside = false; }
+  if (inside && TABS.length) { const r = byKey(arg('tab')) || TABS[0]; location.replace(url(r, arg('to'))); return; }
+
+  // what the reader kept in this browser under an address this report's pages had before: the status table's (its saved views, marks and
+  // `#` switch) while the table was the page at this address, and the tabs' while they were a site of their own. Moved once, before a tab
+  // shows: the old key goes, so nothing deleted later comes back, and what the new address has already wins
+  const STATUS = TABS.find((r) => r.t.kind === 'report' && /^[^\/]+-table\.html$/i.test(r.t.page)) || null;
+  const pathOf = (u) => new URL(u, SITE).pathname;
+  const carry = (from, to, kinds) => {
+    try {
+      const ls = window.localStorage, keys = [];
+      for (let i = 0; i < ls.length; i++) keys.push(ls.key(i));
+      keys.forEach((k) => {
+        const p = kinds.find((x) => k.indexOf(x) === 0);
+        if (!p || dec(k.slice(p.length)) !== dec(from) || k === p + to) return;
+        if (ls.getItem(p + to) === null) ls.setItem(p + to, ls.getItem(k));
+        ls.removeItem(k);
+      });
+    } catch (e) { /* storage off, or full: what was kept stays where it is */ }
+  };
+  if (STATUS) carry(location.pathname, pathOf(file(STATUS)), ['tw:view:', 'tw:marks:', 'tw:views:', 'tw:view-name:', 'wa:on:']);
+  // an address saved while the table was this page (a view, a row, a section) becomes the table's own, before the address is read below
+  const older = () => {
+    const h = location.hash.slice(1);
+    if (!STATUS || !h || arg('tab') || /^home(&|$)/i.test(h)) return;
+    const to = '#tab=' + encodeURIComponent(STATUS.t.key) + '&to=' + encodeURIComponent(h);
+    try { history.replaceState(history.state, '', to); } catch (e) { location.replace(to); }
+  };
+  older();
+  window.addEventListener('hashchange', older);
+  if (typeof D.site === 'string' && D.site) carry(pathOf(enc(D.site)), location.pathname, ['ss:last:', 'ss:seen:']);
+
+  // what changed since the reader last opened it: each tab's hash as it was then, kept in this browser under this site's own path
+  const SEEN = 'ss:seen:' + location.pathname, LAST = 'ss:last:' + location.pathname;
+  const seen = () => { try { const o = JSON.parse(get(SEEN)); return o && typeof o === 'object' && !Array.isArray(o) ? o : null; } catch (e) { return null; } };
+  if (!seen()) set(SEEN, JSON.stringify(Object.fromEntries(TABS.map((r) => [r.t.key, r.t.hash]))));      // the first visit marks nothing
+  const when = (s) => { const d = new Date(s), p = (n) => String(n).padStart(2, '0');
+    return isNaN(d) ? s : d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()) + ' ' + p(d.getHours()) + ':' + p(d.getMinutes()); };
+  const dots = () => {
+    const s = seen();
+    TABS.forEach((r) => {
+      const on = !!s && !(has(s, r.t.key) && s[r.t.key] === r.t.hash);
+      r.dot.hidden = !on;
+      r.mark.hidden = !on;                                                   // the same on its card on Home
+      r.btn.title = [r.t.label].concat(r.where || [], r.t.title && r.t.title !== r.t.label ? r.t.title : [],
+        fill(W.updated, { time: when(r.t.time) }), on ? W.changed : []).join('\n');
+    });
+    marks();
+  };
+  // the folded name that hides a tab, its section's before its group's, or null: nothing folds but in the open column
+  const tucked = (r) => (side === 'open' && r.names.find((n) => n.shut)) || null;
+  // a folded name stands for what it hides: lit while it holds the shown tab, with the dot while it holds a tab that has one. While the
+  // shown tab is folded away, Home takes the list's tab stop
+  const marks = () => {
+    NAMES.forEach((n) => {
+      n.btn.setAttribute('aria-expanded', String(!n.shut));
+      n.btn.classList.toggle('ss-holds', n.shut && n.tabs.indexOf(cur) >= 0);
+      n.dot.hidden = !(n.shut && n.tabs.some((r) => !r.dot.hidden));
+      if (!n.all) return;
+      const open = unfolded(n), word = fill(open ? W.collapse_all : W.expand_all, { name: n.name });
+      if (n.all.title === word) return;
+      n.all.title = word;
+      n.all.setAttribute('aria-label', word);
+      n.all.innerHTML = svg(open ? 'M7 11l5-5 5 5M7 18l5-5 5 5' : 'M7 6l5 5 5-5M7 13l5 5 5-5');     // two chevrons, up or down
+    });
+    cells.forEach((g) => {
+      g.box.classList.toggle('ss-secshut', !!(g.sec && g.sec.shut));
+      g.box.classList.toggle('ss-grpshut', !!(g.grp && g.grp.shut));
+    });
+    first.tabIndex = cur && !tucked(cur) ? -1 : 0;
+  };
+  const opened = (r) => { const s = seen() || {}; s[r.t.key] = r.t.hash; set(SEEN, JSON.stringify(s)); set(LAST, r.t.key); dots(); };
+
+  // the address: #home, with &to=<a part of Home> when one was named, or #tab=<key> and &to=<the page's own address> while the tab shows its
+  // own page. Rewritten in place: no step for Back
+  const to = (r) => '#tab=' + encodeURIComponent(r.t.key);
+  const put = () => {
+    const h = atHome ? '#home' + (homeAt ? '&to=' + encodeURIComponent(homeAt) : '')
+      : to(cur) + (cur.own && cur.part ? '&to=' + encodeURIComponent(cur.part) : '');
+    if (location.hash !== h) { try { history.replaceState(history.state, '', h); } catch (e) { /* a file the browser will not rewrite */ } }
+  };
+  const say = (text) => { note.textContent = text; note.hidden = !text; };
+  const paint = () => {
+    TABS.forEach((r) => {
+      const on = r === cur;
+      r.btn.setAttribute('aria-selected', String(on));
+      r.btn.tabIndex = on ? 0 : -1;
+      if (r.frame) r.frame.classList.toggle('ss-on', on);
+    });
+    first.setAttribute('aria-selected', String(atHome));
+    front.hidden = !atHome;
+    document.documentElement.classList.toggle('ss-at-home', atHome);                  // Home has print rules of its own
+    cells.forEach((g) => g.box.classList.toggle('ss-here', g.tabs.indexOf(cur) >= 0));
+    marks();
+    inView();
+    offer();
+    if (cur) say(cur.gone ? fill(W.missing, { page: cur.t.page }) : '');
+    else if (atHome) say('');
+    document.title = (cur ? titled(cur) + ' · ' : '') + D.project;
+    paper.textContent = cur ? fill(W.print, { label: titled(cur) }) : D.project;
+  };
+  // whether the page is there: the browser reads it as a script, which runs nothing of an HTML file, and says when there is none
+  const check = (r) => {
+    const s = document.createElement('script');
+    const hush = (e) => { if (!e.filename || e.filename === s.src) e.preventDefault(); };      // "an HTML file is no script", in the console
+    const done = (gone) => {
+      setTimeout(() => window.removeEventListener('error', hush), 0);
+      s.remove();
+      if (!gone || r.heard) return;
+      r.gone = true;
+      r.tools = null;
+      if (r.frame) { r.frame.remove(); r.frame = null; }                                       // the next click on the tab looks again
+      if (r === cur) paint();
+    };
+    window.addEventListener('error', hush);
+    s.addEventListener('load', () => done(false));
+    s.addEventListener('error', () => done(true));
+    s.src = file(r);
+    document.head.appendChild(s);
+  };
+  const make = (r, part) => {
+    const f = document.createElement('iframe');
+    f.className = 'ss-frame';
+    f.name = r.t.kind === 'report' ? 'ss-report' : 'tw-view-frame';          // table_web.py: a page framed under that name draws no Explorer
+    f.title = titled(r);
+    f.setAttribute('role', 'tabpanel');
+    f.setAttribute('allow', 'clipboard-write');                              // the Copy buttons
+    r.loads = 0; r.heard = false; r.own = true; r.part = ''; r.gone = false; r.tools = null;
+    f.addEventListener('load', () => {
+      if (r.frame !== f) return;
+      r.tools = null;                                                        // another document: what the last one said is gone
+      if (r === cur) offer();
+      if (++r.loads > 1) {                                                   // a link led the frame to a page: its answer says which
+        r.heard = false; r.own = false; r.part = '';
+        if (r === cur) put();
+      }
+      r.asked = true;
+      post(r, { type: 'who' });                                              // a page of these engines answers; only then is it greeted, once
+    });
+    f.src = url(r, part);
+    r.frame = f;
+    area.appendChild(f);
+    check(r);
+  };
+  const restore = (r, part) => {                                              // the tab's own page again, on a part
+    r.loads = 0; r.heard = false; r.own = true; r.part = '';
+    try { r.frame.contentWindow.location.replace(new URL(url(r, part), SITE).href); } catch (e) { /* the frame is gone */ }
+  };
+  // a tab a link led to another page keeps it while the reader looks at other tabs; its address, or a click on it when it is shown, goes
+  // back to its own page
+  const show = (r, part, write) => {
+    const again = r === cur;
+    cur = r;
+    atHome = false;
+    if (!r.frame) make(r, part);
+    else if (!r.own && (again || !write)) restore(r, part);
+    else if (part && r.heard) post(r, { type: 'go', hash: part });
+    else if (part) restore(r, part);
+    paint();
+    opened(r);
+    if (write) put();
+  };
+  const lastLine = () => {                                                   // Home's line for the tab last open in this browser
+    lastTab = byKey(get(LAST));
+    last.hidden = !lastTab;
+    if (lastTab) { lastLink.textContent = titled(lastTab); lastLink.href = to(lastTab); }
+  };
+  const showHome = (write, id) => {                                          // Home opens no page, so it clears no mark; id: a part
+    cur = null;
+    atHome = true;
+    lastLine();
+    paint();
+    Array.from(front.querySelectorAll('.ss-at'), (x) => x.classList.remove('ss-at'));
+    const at = id ? document.getElementById(id) : null;
+    homeAt = at && front.contains(at) ? id : '';
+    if (homeAt) { at.classList.add('ss-at'); at.scrollIntoView({ block: 'nearest' }); }
+    if (write) put();
+  };
+  // a link on Home does what a click on that tab in the menu does; with a key held, the browser's own: the tab's address in a new one
+  const leads = (a, pick) => a.addEventListener('click', (e) => {
+    if (e.button || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) return;
+    e.preventDefault();
+    const r = pick();
+    if (r) { (tucked(r) ? tucked(r).btn : r.btn).focus(); show(r, '', true); }              // a folded tab: its name
+  });
+  // the pages of the table's set are tabs here, so such a page hides the menu it has for itself (table_web.py, with_pages)
+  const inSet = (r) => /^report(-page)?$/.test(r.t.kind) && TABS.some((x) => x.t.kind === 'report-page');
+  window.addEventListener('message', (e) => {                                // from its own frames only
+    const m = e.data, r = TABS.find((x) => x.frame && x.frame.contentWindow === e.source);
+    if (!r || !m || m.ss !== 1 || !(e.origin === location.origin || /^(null|file:\/\/)$/.test(e.origin))) return;     // no page of the web
+    if (m.type === 'me' && !r.asked) return;
+    if (m.type === 'me') { r.asked = false; post(r, Object.assign({ type: 'hello' }, mine(r, m) ? { site: SITE, tab: r.t.key, set: inSet(r), tools: true } : {})); return; }
+    if (m.type === 'tools') {                                                // what the side tab's buttons act on, from the tab's own page
+      if (mine(r, m)) { r.tools = m.none === true ? null : { wa: m.wa === true, on: m.on === true }; if (r === cur) offer(); }
+      return;
+    }
+    if (m.type !== 'here') return;
+    r.heard = true;
+    r.own = mine(r, m);
+    r.part = r.own ? String(m.hash || '') : '';
+    if (r === cur && (arg('tab') || !m.first)) put();                        // the bare address stays bare until the reader does something
+  });
+
+  // the menu: Home first, then a button for each tab under its section's name. A picture is one path of a 24 by 24 box: a tab's `icon`
+  // (one of static_site.py's ICONS), the house and the side tab's buttons
+  const ICONS = { percent: 'M5 19L19 5M7 5a2 2 0 1 0 .01 0M17 15a2 2 0 1 0 .01 0', flag: 'M5 21V4M5 4h13l-3 4 3 4H5',
+    trend: 'M3 17l6-6 4 4 8-8M15 7h6v6', car: 'M4 16v-4l2-5h12l2 5v4zM4 12h16M7 16v3M17 16v3', briefcase: 'M4 8h16v11H4zM9 8V5h6v3M4 13h16',
+    bars: 'M5 20V11M12 20V4M19 20v-6', shield: 'M12 3l8 3v6c0 5-3.5 8-8 9-4.5-1-8-4-8-9V6z', document: 'M6 3h9l4 4v14H6zM15 3v4h4M9 12h7M9 16h7' };
+  const svg = (d) => '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" '
+    + 'stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="' + d + '"/></svg>';
+  // a tab with no icon shows the first two letters of its label, a letter with its marks (Thai) counting as one
+  const letters = (s) => {
+    const all = window.Intl && Intl.Segmenter ? Array.from(new Intl.Segmenter().segment(s), (x) => x.segment) : Array.from(s);
+    const word = all.filter((c) => /^[\p{L}\p{N}]/u.test(c));
+    return (word.length ? word : all).slice(0, 2).join('');
+  };
+  const entry = (label, picture) => {                                        // the picture is hidden from a screen reader, the name is not
+    const b = el('button', 'ss-tab'), ic = el('span', picture ? 'ss-ic' : 'ss-ic ss-abc');
+    b.type = 'button';
+    b.setAttribute('role', 'tab');
+    ic.setAttribute('aria-hidden', 'true');
+    if (picture) ic.innerHTML = svg(picture); else ic.textContent = letters(label);
+    b.appendChild(ic);
+    b.appendChild(el('span', 'ss-label', label));
+    return b;
+  };
+  const first = entry(W.home, 'M3 11l9-8 9 8M5 10v10h14V10');               // a house
+  first.classList.add('ss-hometab');
+  first.title = W.home;
+  TABS.forEach((r) => {
+    const b = entry(r.t.label, has(ICONS, r.t.icon) ? ICONS[r.t.icon] : '');
+    b.setAttribute('data-tab', r.t.key);
+    r.dot = el('span', 'ss-dot');
+    r.dot.setAttribute('role', 'img');
+    r.dot.setAttribute('aria-label', W.changed);
+    b.appendChild(r.dot);
+    r.btn = b;
+  });
+  // the menu's bands: a section holds all its tabs and stands where its first one does; the tabs in no section that end up next to each
+  // other are a band with no name. The list's order is not changed
+  const bands = [], named = new Map();
+  // a band in cells: in a section, its tabs with no group first, then each group, in the order of its first tab; one in no section is one cell
+  const split = (band) => {
+    const bare = { name: '', tabs: [] }, subs = new Map();
+    band.tabs.forEach((r) => {
+      const k = band.name && r.t.group ? fold(r.t.group) : '';
+      if (!k) { bare.tabs.push(r); return; }
+      if (!subs.has(k)) subs.set(k, { name: r.t.group, tabs: [] });
+      subs.get(k).tabs.push(r);
+    });
+    return (bare.tabs.length ? [bare] : []).concat(Array.from(subs.values()));
+  };
+  const titled = (r) => r.t.label + (r.group ? ' · ' + r.group : '');        // labels can be the same from group to group
+  // Home's parts have ids by their names, so an address stays when the order of the sections changes
+  const slug = (v) => fold(v).replace(/[\s#&%=]+/g, '-');
+  const secId = (section) => 'home-' + slug(section), grpId = (section, group) => secId(section) + '-' + slug(group);
+  const atHomePart = (id) => '#home&to=' + encodeURIComponent(id);
+  // a # link on a part of Home or a name of the menu: a press goes there and copies the report's address of it, as a page's # does
+  const hlink = (what, at, go) => {
+    const a = el('a', 'ss-wl');
+    a.href = at;
+    a.title = fill(W.part_link, { name: what });
+    a.setAttribute('aria-label', a.title);
+    let timer = 0;
+    a.addEventListener('click', (e) => {
+      e.stopPropagation();
+      if (e.button || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) return;
+      e.preventDefault();
+      go();
+      copy(SITE + at, (ok) => { a.setAttribute('data-wa', ok ? '1' : '0'); clearTimeout(timer); timer = setTimeout(() => a.removeAttribute('data-wa'), 1400); });
+    });
+    return a;
+  };
+  TABS.forEach((r) => {
+    const k = r.t.section ? fold(r.t.section) : '';
+    let g = k ? named.get(k) : bands[bands.length - 1];
+    if (!g || (!k && g.name)) {
+      g = { name: k ? r.t.section : '', tabs: [] };
+      bands.push(g);
+      if (k) named.set(k, g);
+    }
+    g.tabs.push(r);
+  });
+  const row = el('div', 'ss-row'), cells = [];                               // a cell: a section's loose tabs, or one of its groups
+  const only = el('div', 'ss-only');                                         // Home's own box
+  only.appendChild(first);
+  only.appendChild(hlink(W.home, '#home', () => showHome(true)));
+  row.appendChild(only);
+  const LISTS = [{ box: only, name: W.home }];                               // the tablists of the open column while its names are buttons
+  // a name that folds: a section's, or with `group` a group's inside it, which the button's own name says too
+  const folder = (section, group, tabs) => {
+    const b = el('button', 'ss-fold ' + (group ? 'ss-fgrp' : 'ss-fsec')), arrow = el('span', 'ss-arrow'), dot = el('span', 'ss-dot');
+    b.type = 'button';
+    b.title = group ? section + ' \u00b7 ' + group : section;                  // whole where the column cuts it, as a tab's tooltip is
+    arrow.setAttribute('aria-hidden', 'true');
+    arrow.innerHTML = svg('M6 9l6 6 6-6');                                   // down while open; the stylesheet turns it right
+    b.appendChild(el('span', 'ss-fn', group || section));
+    b.appendChild(arrow);
+    if (group) b.appendChild(el('span', 'ss-sr', ', ' + section));
+    dot.setAttribute('role', 'img');
+    dot.setAttribute('aria-label', W.changed);
+    b.appendChild(dot);
+    const key = [fold(section), fold(group)];
+    const id = group ? grpId(section, group) : secId(section);
+    const link = hlink(group ? group + ', ' + section : section, atHomePart(id), () => showHome(true, id));
+    const n = { key, name: group || section, tabs, btn: b, link, dot, groups: [], shut: folded.has(JSON.stringify(key)) };
+    b.addEventListener('click', () => {                                      // only a press folds or opens
+      n.shut = !n.shut;
+      keep();
+      marks();
+    });
+    tabs.forEach((r) => r.names.push(n));
+    NAMES.push(n);
+    return n;
+  };
+  const heading = (cls, text) => {                                           // no tab: each tab's own name ends with it
+    const h = el('div', cls, text);
+    h.setAttribute('aria-hidden', 'true');
+    return h;
+  };
+  let sec = null;                                                            // the folding name of the section being drawn
+  bands.forEach((band) => split(band).forEach((g, i) => {
+    if (!i) sec = band.name ? folder(band.name, '', band.tabs) : null;
+    const box = el('div', band.name ? 'ss-grp' : 'ss-grp ss-bare'), tabs = el('div', 'ss-tabs');
+    if (i) box.classList.add('ss-more');                                     // the column has the section's name once
+    if (g.name) {
+      box.classList.add('ss-sub');
+      const h = heading('ss-sec');
+      h.appendChild(el('span', 'ss-sn', band.name));
+      h.appendChild(el('span', 'ss-gn', ' · ' + g.name));
+      box.appendChild(h);
+      box.appendChild(heading('ss-gname', g.name));
+    } else if (band.name) box.appendChild(heading('ss-sec', band.name));
+    g.tabs.forEach((r) => {
+      r.group = g.name;
+      if (band.name) r.btn.appendChild(el('span', 'ss-sr', (g.name ? ', ' + g.name : '') + ', ' + band.name));
+      r.where = g.name ? band.name + ' · ' + g.name : '';                    // said by the tooltip, for the minimized strip
+      tabs.appendChild(r.btn);
+      tabs.appendChild(hlink(titled(r), to(r), () => show(r, '', true)));
+    });
+    box.appendChild(tabs);
+    row.appendChild(box);
+    const grp = g.name ? folder(band.name, g.name, g.tabs) : null;
+    if (grp) sec.groups.push(grp);
+    cells.push({ box, tabs: g.tabs, list: tabs, sec, grp, head: i ? null : sec });
+    LISTS.push({ box: tabs, name: g.name ? g.name + ', ' + band.name : band.name || list.getAttribute('aria-label') });
+  }));
+  // a section that holds a group has one button for all its groups, at the end of its name's row, beside the name's button and its #.
+  // While the section and one of them are open a press folds every group; else it opens the section and every group of it
+  NAMES.filter((n) => n.groups.length).forEach((n) => {
+    n.row = el('div', 'ss-sechead');
+    n.all = el('button', 'ss-all');
+    n.all.type = 'button';
+    n.all.addEventListener('click', () => {
+      const shut = unfolded(n);
+      if (!shut) n.shut = false;
+      n.groups.forEach((x) => { x.shut = shut; });
+      keep();
+      marks();
+    });
+    n.row.append(n.btn, n.link, n.all);
+  });
+  list.appendChild(row);
+  const MENU = [{ btn: first, tab: null, go: () => showHome(true) }]
+    .concat(...cells.map((g) => g.tabs.map((r) => ({ btn: r.btn, tab: r, go: () => show(r, '', true) }))));
+  MENU.forEach((m) => {                                                      // the keys move over the tabs that show, in the order shown
+    m.btn.addEventListener('click', m.go);
+    m.btn.addEventListener('keydown', (e) => {
+      const shows = MENU.filter((x) => !(x.tab && tucked(x.tab))), n = shows.length, i = shows.indexOf(m), k = e.key;
+      const at = k === 'ArrowRight' || k === 'ArrowDown' ? i + 1 : k === 'ArrowLeft' || k === 'ArrowUp' ? i - 1 : k === 'Home' ? 0 : k === 'End' ? n - 1 : null;
+      if (at === null || e.ctrlKey || e.metaKey || e.altKey) return;
+      e.preventDefault();
+      const x = shows[(at + n) % n];
+      x.btn.focus();
+      x.go();
+    });
+  });
+
+  // the side tab's buttons; the stylesheet shows each in the states it belongs to
+  const head = $('.ss-head'), name = $('.ss-name'), panel = 'M4 4h16v16H4zM9 4v16';
+  const control = (cls, word, picture, to) => {
+    const b = el('button', 'ss-btn ' + cls);
+    b.type = 'button';
+    b.title = word;
+    b.setAttribute('aria-label', word);
+    b.innerHTML = svg(picture);
+    b.addEventListener('click', () => turn(to));
+    return b;
+  };
+  const toShow = control('ss-show', W.show_side, panel + 'M13 9l3 3-3 3', 'open'), toOpen = control('ss-open', W.open_side, 'M13 7l5 5-5 5M6 7l5 5-5 5', 'open'),
+    toMini = control('ss-min', W.mini_side, 'M11 7l-5 5 5 5M18 7l-5 5 5 5', 'mini'), toHide = control('ss-hide', W.hide_side, panel + 'M16 9l-3 3 3 3', 'hidden');
+  head.insertBefore(toShow, name);
+  head.insertBefore(toOpen, name);
+  head.appendChild(toMini);
+  head.appendChild(toHide);
+
+  // the shown page's # switch, Copy address and Print, drawn once for every tab: a page offered this hides its own (web_address.py). They
+  // are no tabs: a group of their own, which the keys over the tabs do not enter. Home has a # switch of its own, kept for this report
+  const ART = { copy: 'M9 9h11v11H9zM15 9V4H4v11h5', print: 'M7 9V3h10v6M7 18H4v-7h16v7h-3M7 14h10v7H7z', ok: 'M5 12l5 5 9-10', no: 'M6 6l12 12M18 6L6 18' };
+  const nav = $('.ss-nav'), kit = el('div', 'ss-tools');
+  kit.setAttribute('role', 'group');
+  kit.setAttribute('aria-label', W.tools);
+  const tool = (cls, word, title, picture) => {
+    const b = el('button', 'ss-tool ' + cls), ic = el('span', picture ? 'ss-ic' : 'ss-ic ss-hash', picture ? undefined : '#');
+    b.type = 'button';
+    b.title = title;
+    ic.setAttribute('aria-hidden', 'true');
+    if (picture) ic.innerHTML = svg(picture);
+    b.appendChild(ic);
+    b.appendChild(el('span', 'ss-word', word));
+    kit.appendChild(b);
+    return b;
+  };
+  // Copy address first, as in a page's own row: # and Print, pinned at the foot or kept in the bar, do not move as it comes
+  const copyBtn = tool('ss-copy', W.copy, W.copy_title, ART.copy), waBtn = tool('ss-wa', W.hash, W.hash_title, ''),
+    printBtn = tool('ss-pr', W.print_btn, W.print_title, ART.print);
+  let copyTimer = 0, copyFor = null;                                          // the tab, or Home, whose copy the button's words tell of
+  const WA = 'ss:wa:' + location.pathname;                                    // Home's # switch
+  let homeOn = get(WA) === '1';
+  const offer = () => {
+    if (copyFor && copyFor !== (atHome ? 'home' : cur)) { clearTimeout(copyTimer); copyFor = null; copyFace(W.copy, W.copy_title, ART.copy); }
+    const t = cur ? cur.tools : null, has = atHome || !!(t && t.wa), on = has && (atHome ? homeOn : t.on);
+    waBtn.hidden = !has;
+    waBtn.setAttribute('aria-pressed', String(on));
+    copyBtn.hidden = !on;
+    printBtn.hidden = !(t || atHome);
+    kit.classList.toggle('ss-none', waBtn.hidden && printBtn.hidden);
+    document.documentElement.classList.toggle('ss-marks', on);              // the menu's and Home's # links go with what is on screen
+  };
+  const copy = (text, done) => {                                             // as a page's own Copy address does it (web_address.py)
+    const legacy = () => {
+      const held = document.activeElement, ta = el('textarea');
+      ta.value = text; ta.setAttribute('readonly', ''); ta.style.cssText = 'position:fixed;left:0;top:0;opacity:0';
+      document.body.appendChild(ta); ta.select();
+      let ok = false; try { ok = document.execCommand('copy'); } catch (e) { ok = false; }
+      ta.remove();
+      if (held) held.focus({ preventScroll: true });
+      done(ok);
+    };
+    if (navigator.clipboard && window.isSecureContext) navigator.clipboard.writeText(text).then(() => done(true), legacy);
+    else legacy();
+  };
+  const copyFace = (word, title, picture) => { copyBtn.lastChild.textContent = word; copyBtn.title = title; copyBtn.firstChild.innerHTML = svg(picture); };
+  waBtn.addEventListener('click', () => {
+    if (atHome) { homeOn = !homeOn; set(WA, homeOn ? '1' : '0'); offer(); }
+    else if (cur && cur.tools) post(cur, { type: 'wa', on: !cur.tools.on });
+  });
+  copyBtn.addEventListener('click', () => {                                  // the report's address of the shown tab or Home, and part
+    if (!cur && !atHome) return;
+    const at = atHome ? '#home' + (homeAt ? '&to=' + encodeURIComponent(homeAt) : '') : to(cur) + (cur.part ? '&to=' + encodeURIComponent(cur.part) : '');
+    const shown = atHome ? 'home' : cur;
+    copy(SITE + at, (ok) => {
+      const word = ok ? W.copied : W.copy_failed;
+      copyFace(word, word, ok ? ART.ok : ART.no);
+      copyFor = shown;
+      clearTimeout(copyTimer);
+      copyTimer = setTimeout(() => copyFace(W.copy, W.copy_title, ART.copy), 1600);
+    });
+  });
+  printBtn.addEventListener('click', () => { if (atHome) window.print(); else if (cur) post(cur, { type: 'print' }); });
+  const dress = () => {
+    document.documentElement.setAttribute('data-side', side);
+    // in the open column each name is a button, so no one tablist holds the tabs there, which would hold the buttons too: each box of tabs
+    // is its own. Else, and with no section, the list is the one tablist
+    const parted = side === 'open' && NAMES.length > 0;
+    list.setAttribute('role', parted ? 'group' : 'tablist');
+    if (parted) list.removeAttribute('aria-orientation');
+    else list.setAttribute('aria-orientation', side === 'hidden' ? 'horizontal' : 'vertical');
+    LISTS.forEach((x) => [['role', 'tablist'], ['aria-orientation', 'vertical'], ['aria-label', x.name]].forEach(([a, v]) => {
+      if (parted) x.box.setAttribute(a, v); else x.box.removeAttribute(a);
+    }));
+    cells.forEach((g) => [g.head, g.grp].forEach((n) => {                    // the buttons are there in the open column alone
+      if (!n) return;
+      (n.row ? [n.row] : [n.btn, n.link]).forEach((e) => { if (side === 'open') g.box.insertBefore(e, g.list); else e.remove(); });
+    }));
+    marks();
+    if (side === 'hidden') head.insertBefore(kit, name); else nav.appendChild(kit);       // beside the show button, or at the foot
+  };
+  const inView = () => {                                     // the shown tab in sight, right of Home where that is held at the left
+    const held = first.offsetWidth + 8;                      // no tab of a narrow window's row is wider than what Home leaves
+    list.style.scrollPaddingLeft = side === 'hidden' ? held + 'px' : '';
+    list.style.setProperty('--ss-room', Math.max(list.clientWidth - held, 60) + 'px');
+    if (cur) (tucked(cur) ? tucked(cur).btn : cur.btn).scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  };
+  const turn = (to) => {                                     // the button pressed goes away, so the one that undoes it takes the focus
+    side = to;
+    set(SIDE, side);
+    dress();
+    (to === 'mini' ? toOpen : to === 'hidden' ? toShow : toMini).focus();
+    inView();
+  };
+  let across = window.innerWidth;                            // a change of height alone leaves the menu where the reader has it
+  window.addEventListener('resize', () => { if (window.innerWidth !== across) { across = window.innerWidth; inView(); } });
+  list.addEventListener('wheel', (e) => {                    // the one-row bar of a narrow window moves with the wheel too
+    if (e.ctrlKey || side !== 'hidden' || list.scrollWidth <= list.clientWidth || Math.abs(e.deltaY) <= Math.abs(e.deltaX)) return;   // Ctrl: zoom
+    e.preventDefault();
+    list.scrollLeft += e.deltaY;
+  }, { passive: false });
+
+  // Home, drawn once from the list: the project, how many pages and the newest time, the tab last open, then each section's name with a
+  // card for each of its tabs, the sections in the order of their first tab and the tabs in none last; in a section each group's name
+  // stands over its cards, after those in no group. Every word of the site is text
+  const blurb = (t) => {                                                     // its about line, else a title that says more than its names
+    if (t.about) return t.about;
+    const name = String(t.page).split('/').pop(), stem = name.replace(/\.html?$/i, '').replace(/ \(v\d+\)$/i, '');
+    return t.title && ![t.label, name, stem].some((x) => fold(x) === fold(t.title)) ? t.title : '';
+  };
+  front.setAttribute('aria-label', W.home);
+  const linked = (e, id, what) => { e.id = id; e.appendChild(hlink(what, atHomePart(id), () => showHome(true, id))); return e; };
+  front.appendChild(linked(el('h1', '', D.project), 'home-title', D.project));
+  const newest = TABS.reduce((a, r) => (r.t.time > a ? r.t.time : a), '');
+  const sum = TABS.length ? el('p', 'ss-sum', (TABS.length === 1 ? W.page1 : fill(W.pages, { n: TABS.length }))
+    + (newest ? ' · ' + fill(W.updated, { time: when(newest) }) : '')) : el('p', 'ss-empty', W.none);
+  front.appendChild(linked(sum, 'home-count', sum.textContent));
+  const last = el('p', 'ss-last'), lastLink = el('a');
+  last.appendChild(document.createTextNode(W.last + ' '));
+  last.appendChild(lastLink);
+  front.appendChild(linked(last, 'home-last', W.last));
+  leads(lastLink, () => lastTab);
+  const groups = new Map(), loose = [];
+  TABS.forEach((r) => {
+    if (!r.t.section) { loose.push(r); return; }
+    const k = fold(r.t.section);
+    if (!groups.has(k)) groups.set(k, { name: r.t.section, tabs: [] });
+    groups.get(k).tabs.push(r);
+  });
+  Array.from(groups.values()).concat(loose.length ? [{ name: '', tabs: loose }] : []).forEach((g) => {
+    const box = el('section', 'ss-group ' + (g.name ? 'ss-named' : 'ss-loose'));
+    if (g.name) box.appendChild(linked(el('h2', '', g.name), secId(g.name), g.name));
+    split(g).forEach((part) => {
+      const cards = el('div', 'ss-cards');
+      if (part.name) box.appendChild(linked(el('h3', '', part.name), grpId(g.name, part.name), part.name + ', ' + g.name));
+      part.tabs.forEach((r) => {
+        const a = el('a', 'ss-card'), text = blurb(r.t);
+        a.href = to(r);
+        a.setAttribute('data-card', r.t.key);
+        a.appendChild(el('b', '', r.t.label));
+        if (text) a.appendChild(el('span', 'ss-about', text));
+        if (r.t.time) a.appendChild(el('span', 'ss-when', fill(W.updated, { time: when(r.t.time) })));
+        r.mark = el('span', 'ss-mark');                                      // the menu's dot, with its words
+        r.mark.appendChild(el('span', 'ss-dot'));
+        r.mark.appendChild(document.createTextNode(W.changed));
+        a.appendChild(r.mark);
+        leads(a, () => r);
+        const cell = el('div', 'ss-cell'), id = 'home-card-' + r.t.key;      // a link cannot stand inside the card, which is a link itself
+        a.id = id;
+        cell.appendChild(a);
+        cell.appendChild(hlink(r.t.label + (part.name ? ' · ' + part.name : ''), atHomePart(id), () => showHome(true, id)));
+        cards.appendChild(cell);
+      });
+      box.appendChild(cards);
+    });
+    front.appendChild(box);
+  });
+
+  const read = () => {                                                       // the address as opened, typed or pasted
+    const k = arg('tab');
+    if (k && TABS.length) {                                                  // a site with no tab is Home, whatever its address names
+      const r = byKey(k);
+      if (r) { show(r, arg('to'), false); return; }
+      cur = null;
+      atHome = false;
+      paint();
+      say(fill(W.nokey, { key: k }));
+      return;
+    }
+    const home = /^#home(&|$)/i.test(location.hash);
+    if (cur && location.hash && !home) show(cur, '', false);                 // another #: the shown tab stays
+    else showHome(false, home ? arg('to') : '');                             // #home, and the bare address, which stays bare
+  };
+  window.addEventListener('hashchange', read);
+  window.addEventListener('storage', (e) => {                                // the site open in another window
+    if (e.key === SEEN) dots();
+    if (e.key === LAST) lastLine();
+    if (e.key === WA) { homeOn = e.newValue === '1'; offer(); }
+  });
+  window.addEventListener('keydown', (e) => {                                            // Ctrl+P on the menu: the shown page's own Print
+    const p = /^p$/i.test(e.key) || (e.code === 'KeyP' && !/^[a-z]$/i.test(e.key));
+    if (!p || !(e.ctrlKey || e.metaKey) || e.altKey || e.shiftKey || !cur || !cur.heard) return;
+    e.preventDefault();
+    post(cur, { type: 'print' });
+  });
+  document.documentElement.classList.add('tb-js');
+  dress();
+  dots();
+  read();
+})();</script></body></html>
