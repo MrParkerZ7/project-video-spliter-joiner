@@ -211,6 +211,12 @@ internal sealed class Mp4Track
 
     public int EntryCount { get; set; } = 1;
 
+    /// <summary>
+    /// The <c>avcC</c> record an <c>avc1</c> / <c>avc3</c> entry holds, or null for none (T-431). The default keeps four reference
+    /// pictures, as x264's default does.
+    /// </summary>
+    public byte[]? AvcC { get; set; } = MatroskaBuilder.AvcC(4);
+
     public uint Timescale { get; set; } = 30000;
 
     /// <summary>The <c>mdhd</c> version (1 writes 64-bit times).</summary>
@@ -311,7 +317,10 @@ internal sealed class Mp4Track
 
     private byte[] StsdBox()
     {
-        var entry = Mp4Builder.Box(Entry, new byte[78]);
+        var fields = new byte[78];
+        var entry = Entry.StartsWith("avc", StringComparison.Ordinal) && AvcC is not null
+            ? Mp4Builder.Box(Entry, Mp4Builder.Concat(fields, Mp4Builder.Box("avcC", AvcC)))
+            : Mp4Builder.Box(Entry, fields);
         var entries = Enumerable.Repeat(entry, EntryCount).ToArray();
         return Mp4Builder.FullBox("stsd", 0, 0, Mp4Builder.Concat(Mp4Builder.U32((uint)EntryCount), Mp4Builder.Concat(entries)));
     }

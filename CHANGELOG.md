@@ -117,6 +117,10 @@ goal; `0.1.0` is the first end-to-end, shippable cut.
   screen recording, a camera, slides), a part could open with seconds of the part before it, and splitting into all the parts could leave
   much of the sound unheard, with no warning. Parts of ordinary files also no longer run a couple of frames past their end. Where the
   video cannot be checked, the result says so. A split into all parts can still hide up to a quarter of a second of sound at a cut.
+- **An `.mp4` or `.mov` with H.264 video that keeps one reference picture is offered all its cut points again.** Some encoders
+  (x264's fastest settings and Windows' own H.264 encoder among them) leave some out of the file's own index, so a cut could snap
+  to one further away, with a warning about a long keyframe gap. Such a file is now read from end to end, as before 1.3.0, so a
+  large one takes longer to be ready to cut.
 
 ### Added
 - **The app notes why an MP4 or MOV had to be read from end to end.** When a video's keyframes cannot be taken from its own

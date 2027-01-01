@@ -89,16 +89,22 @@ internal sealed class MatroskaBuilder
     public static byte[] Private(byte[] record) => El(0x63A2, record);
 
     /// <summary>
-    /// A baseline <c>avcC</c> record whose sequence parameter set keeps <paramref name="references"/> reference pictures (0-6):
-    /// ids and frame numbering zero, picture order count type 2, then <c>max_num_ref_frames</c> as Exp-Golomb bits.
+    /// A baseline <c>avcC</c> record with one sequence parameter set for each of <paramref name="references"/>, keeping that many
+    /// reference pictures (0-6): ids and frame numbering zero, picture order count type 2, then <c>max_num_ref_frames</c> as
+    /// Exp-Golomb bits.
     /// </summary>
-    public static byte[] AvcC(int references)
+    public static byte[] AvcC(params int[] references)
     {
-        var code = Convert.ToString(references + 1, 2);
-        var bits = "11" + "011" + new string('0', code.Length - 1) + code;
-        bits = bits.PadRight(16, '0');
-        var tail = new[] { Convert.ToByte(bits[..8], 2), Convert.ToByte(bits[8..16], 2) };
-        return new byte[] { 1, 0x42, 0, 0x1E, 0xFF, 0xE1, 0, 6, 0x67, 0x42, 0, 0x1E, tail[0], tail[1] };
+        var record = new List<byte> { 1, 0x42, 0, 0x1E, 0xFF, (byte)(0xE0 | references.Length) };
+        foreach (var count in references)
+        {
+            var code = Convert.ToString(count + 1, 2);
+            var bits = "11" + "011" + new string('0', code.Length - 1) + code;
+            bits = bits.PadRight(16, '0');
+            record.AddRange([0, 6, 0x67, 0x42, 0, 0x1E, Convert.ToByte(bits[..8], 2), Convert.ToByte(bits[8..16], 2)]);
+        }
+
+        return record.ToArray();
     }
 
     public static byte[] Audio(ulong number) => Track(number, 2, "A_AAC");

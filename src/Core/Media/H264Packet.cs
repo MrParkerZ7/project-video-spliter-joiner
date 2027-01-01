@@ -309,25 +309,46 @@ internal static class H264Packet
     private static readonly int[] ProfilesWithChromaFormat = [100, 110, 122, 244, 44, 83, 86, 118, 128, 138, 139, 134, 135];
 
     /// <summary>
-    /// The <c>max_num_ref_frames</c> of the first sequence parameter set of an <c>avcC</c> record (T-369), or null when it cannot
-    /// be read.
+    /// The smallest <c>max_num_ref_frames</c> among the sequence parameter sets of an <c>avcC</c> record (T-369, T-431): the
+    /// pictures use whichever their picture parameter set names. Null when the record holds none, or one cannot be read.
     /// </summary>
     internal static int? MaxReferenceFrames(ReadOnlySpan<byte> record)
     {
-        // version, profile, compatibility, level, length size, SPS count, then the first SPS behind its two-byte length.
+        // version, profile, compatibility, level, length size, SPS count, then each SPS behind its two-byte length.
         if (record.Length < 9 || record[0] != 1 || (record[5] & 0x1F) == 0)
         {
             return null;
         }
 
-        var length = (record[6] << 8) | record[7];
-        if (length < 5 || length > record.Length - 8 || (record[8] & 0x1F) != 7)
+        int? fewest = null;
+        var at = 6;
+        for (var set = 0; set < (record[5] & 0x1F); set++)
         {
-            return null;
+            if (record.Length - at < 3)
+            {
+                return null;
+            }
+
+            var length = (record[at] << 8) | record[at + 1];
+            at += 2;
+            if (length < 5 || length > record.Length - at || (record[at] & 0x1F) != 7
+                || ReferenceFramesOf(record.Slice(at + 1, length - 1)) is not { } frames)
+            {
+                return null;
+            }
+
+            fewest = fewest is { } other ? Math.Min(other, frames) : frames;
+            at += length;
         }
 
+        return fewest;
+    }
+
+    /// <summary>The <c>max_num_ref_frames</c> of a sequence parameter set, from behind its NAL header; null when it cannot be read.</summary>
+    private static int? ReferenceFramesOf(ReadOnlySpan<byte> payload)
+    {
         // profile_idc, the constraint flags and level_idc, then Exp-Golomb fields.
-        var bits = Unescape(record.Slice(9, length - 1));
+        var bits = Unescape(payload);
         if (bits.Length < 4)
         {
             return null;

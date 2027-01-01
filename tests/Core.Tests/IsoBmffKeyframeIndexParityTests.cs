@@ -33,6 +33,7 @@ public class IsoBmffKeyframeIndexParityTests
         nameof(SampleTableFixtures.H264Bframes),           // H.264 with B-frames, moov at the end
         nameof(SampleTableFixtures.H264BframesFaststart),  // the same remuxed +faststart (moov in front)
         nameof(SampleTableFixtures.H264NoBframes),
+        nameof(SampleTableFixtures.H264TwoReferences),     // T-431: a scene-cut clip that keeps two reference pictures
         nameof(SampleTableFixtures.Hvc1),
         nameof(SampleTableFixtures.Hev1),
         nameof(SampleTableFixtures.HevcMain10),
@@ -128,6 +129,27 @@ public class IsoBmffKeyframeIndexParityTests
         var fromCues = shape is nameof(SampleTableFixtures.Matroska) or nameof(SampleTableFixtures.MatroskaNamedMp4);
         probe.LastScanPath.Should().Be(fromCues ? KeyframeScanPath.Cues : KeyframeScanPath.Packets);
         viaProbe.Should().Equal(scanned);
+    }
+
+    // T-431: with one reference picture ffmpeg's parser calls a scene cut's non-IDR I picture a keyframe by itself. The table is
+    // written from the encoder's flags and does not list it, and the two end windows cannot see a gap in the middle.
+    [SkippableFact]
+    [Trait("serves-spec", "SPEC-004")]
+    public async Task H264WithOneReferencePicture_ListsThePacketScansKeyframes()
+    {
+        Skip();
+        var path = _samples.H264OneReference;
+        var probe = NewProbe();
+        var scanned = await probe.ScanKeyframesFromPacketsForTestAsync(path);
+        var bytes = await File.ReadAllBytesAsync(path);
+        var listed = (int)BinaryPrimitives.ReadUInt32BigEndian(bytes.AsSpan(FindBox(bytes, "stss") + 4));
+        _output.WriteLine($"stss lists {listed} keyframes; the packet scan {scanned.Count}");
+        listed.Should().BeLessThan(scanned.Count, "precondition: the table holds fewer than ffprobe flags");
+
+        (await probe.GetKeyframesAsync(path)).Should().Equal(scanned);
+        probe.LastScanPath.Should().Be(KeyframeScanPath.Packets);
+        IsoBmffKeyframeIndex.TryRead(() => File.OpenRead(path), out var reason).Should().BeNull();
+        reason.Should().StartWith("H.264 with one reference picture");
     }
 
     [SkippableFact]

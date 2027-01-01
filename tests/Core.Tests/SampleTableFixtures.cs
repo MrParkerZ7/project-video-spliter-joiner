@@ -32,6 +32,16 @@ public sealed class SampleTableFixtures : IDisposable
     /// <summary>H.264 without B-frames: no ctts, an edit list with media_time 0.</summary>
     public string H264NoBframes => Get("h264_nobframes.mp4", out_ => Encode(out_, X264, "-bf", "0"));
 
+    /// <summary>
+    /// H.264 with one reference picture (x264 <c>veryfast</c> with no B-frames) and a scene cut half a second after a keyframe:
+    /// ffmpeg's parser flags that cut's non-IDR I picture <c>K</c> by itself, and the table does not list it. It sits in the
+    /// middle, where neither end window looks (T-431).
+    /// </summary>
+    public string H264OneReference => Get("h264_one_reference.mp4", out_ => SceneCuts(out_, "-bf", "0"));
+
+    /// <summary>The same shots with two reference pictures, the fewest at which ffmpeg's parser adds no keyframe.</summary>
+    public string H264TwoReferences => Get("h264_two_references.mp4", out_ => SceneCuts(out_, "-bf", "0", "-x264-params", "ref=2"));
+
     /// <summary>H.264 where every frame is a keyframe: no stss at all (every sample is a sync sample).</summary>
     public string IntraOnly => Get("intra_only.mp4", out_ => Encode(out_, "-c:v", "libx264", "-g", "1", "-pix_fmt", "yuv420p"));
 
@@ -193,10 +203,13 @@ public sealed class SampleTableFixtures : IDisposable
         return p.ExitCode == 0 ? trace : throw new InvalidOperationException($"trace_headers failed (exit {p.ExitCode}) for '{path}'.");
     }
 
-    /// <summary>A file of 50 MB or more with the moov at the end: 12 s of 1080p at a constant 36 Mbit/s (x264 filler).</summary>
+    /// <summary>
+    /// A file of 50 MB or more with the moov at the end: 12 s of 1080p at a constant 36 Mbit/s (x264 filler). Two reference
+    /// pictures: <c>ultrafast</c>'s one is a shape the reader declines (T-431).
+    /// </summary>
     public string Large => Get("large_50mb.mp4", out_ =>
         Run("-y", "-f", "lavfi", "-i", "testsrc2=duration=12:size=1920x1080:rate=30", "-c:v", "libx264", "-preset", "ultrafast", "-b:v", "36M", "-minrate", "36M",
-            "-maxrate", "36M", "-bufsize", "36M", "-x264-params", "nal-hrd=cbr:keyint=60:min-keyint=60:scenecut=0", "-pix_fmt", "yuv420p", out_));
+            "-maxrate", "36M", "-bufsize", "36M", "-x264-params", "nal-hrd=cbr:keyint=60:min-keyint=60:scenecut=0:ref=2", "-pix_fmt", "yuv420p", out_));
 
     /// <summary>A path inside the fixture folder for a test's own file (a copy to patch, a truncated copy).</summary>
     public string PathFor(string name) => Path.Combine(_dir, name);
@@ -217,6 +230,13 @@ public sealed class SampleTableFixtures : IDisposable
     }
 
     // ---- recipes -------------------------------------------------------------------------------------------------------
+
+    // Four shots cut one into the next, the second only half a second long: too soon after its keyframe for an IDR at the next cut.
+    private static void SceneCuts(string output, params string[] references) =>
+        Run(["-y", "-f", "lavfi", "-i",
+            "testsrc=s=320x240:r=30:d=3.3[a];testsrc2=s=320x240:r=30:d=0.5,format=yuv420p[b];rgbtestsrc=s=320x240:r=30:d=4,format=yuv420p[c];"
+            + "smptebars=s=320x240:r=30:d=4[d];[a][b][c][d]concat=n=4",
+            "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p", .. references, output]);
 
     private static readonly string[] X264 =
         ["-c:v", "libx264", "-g", "30", "-keyint_min", "30", "-sc_threshold", "0", "-pix_fmt", "yuv420p"];

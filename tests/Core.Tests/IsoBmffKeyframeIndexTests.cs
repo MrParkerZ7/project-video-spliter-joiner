@@ -110,6 +110,87 @@ public class IsoBmffKeyframeIndexTests
         AssertReads(b, ZeroOneTwo);
     }
 
+    // T-431: with one reference picture ffmpeg's parser adds keyframes the table does not list, so H.264 is read only where the
+    // sample entry's avcC record says two or more.
+    [Theory]
+    [InlineData("avc1", 2)]
+    [InlineData("avc1", 6)]
+    [InlineData("avc3", 2)]
+    [Trait("serves-spec", "SPEC-004")]
+    public void H264KeepingTwoOrMoreReferencePictures_IsRead(string entry, int references)
+    {
+        var b = new Mp4Builder();
+        Video(b).Entry = entry;
+        Video(b).AvcC = MatroskaBuilder.AvcC(references);
+        AssertReads(b, ZeroOneTwo);
+    }
+
+    [Theory]
+    [InlineData("avc1", 0)]
+    [InlineData("avc1", 1)]
+    [InlineData("avc3", 1)]
+    [Trait("serves-spec", "SPEC-004")]
+    public void H264KeepingFewerThanTwoReferencePictures_IsDeclined(string entry, int references)
+    {
+        var b = new Mp4Builder();
+        Video(b).Entry = entry;
+        Video(b).AvcC = MatroskaBuilder.AvcC(references);
+        AssertDeclines(b, "one reference picture");
+    }
+
+    [Fact]
+    [Trait("serves-spec", "SPEC-004")]
+    public void H264WithASecondParameterSetKeepingOneReferencePicture_IsDeclined()
+    {
+        var b = new Mp4Builder();
+        Video(b).AvcC = MatroskaBuilder.AvcC(4, 1);
+        AssertDeclines(b, "one reference picture");
+    }
+
+    [Theory]
+    [InlineData("avc1")]
+    [InlineData("avc3")]
+    [Trait("serves-spec", "SPEC-004")]
+    public void H264WhoseSampleEntrySaysNothingAboutReferencePictures_IsDeclined(string entry)
+    {
+        // No record; a record with no sequence header (parameter sets in the stream only); a record cut short.
+        var noSps = MatroskaBuilder.AvcC(4);
+        noSps[5] = 0xE0;
+        foreach (var record in new[] { null, noSps, MatroskaBuilder.AvcC(4)[..9] })
+        {
+            var b = new Mp4Builder();
+            Video(b).Entry = entry;
+            Video(b).AvcC = record;
+            AssertDeclines(b, "no sequence header");
+        }
+    }
+
+    [Fact]
+    [Trait("serves-spec", "SPEC-004")]
+    public void H264WithOneReferencePicture_WhoseTableListsEverySample_IsStillRead()
+    {
+        // Nothing for ffmpeg's parser to add: no stss (every sample is a sync sample), or an stss that names every one.
+        foreach (var stss in new[] { null, Enumerable.Range(1, 90).Select(n => (uint)n).ToArray() })
+        {
+            var b = new Mp4Builder();
+            Video(b).Stss = stss;
+            Video(b).AvcC = MatroskaBuilder.AvcC(1);
+            var read = Read(b.Build(), out var reason);
+            read.Should().NotBeNull(reason);
+            read!.Keyframes.Should().HaveCount(90);
+        }
+    }
+
+    [Fact]
+    [Trait("serves-spec", "SPEC-004")]
+    public void AReferenceCountIsAskedOfH264Only()
+    {
+        var b = new Mp4Builder();
+        Video(b).Entry = "hvc1";
+        Video(b).AvcC = null;
+        AssertReads(b, ZeroOneTwo);
+    }
+
     [Fact]
     [Trait("serves-spec", "SPEC-004")]
     public void ChunkOffsetsAs64Bit_Co64_AreNotInTheWay()

@@ -156,7 +156,7 @@ A .NET 10 WPF app that splits and joins video **without re-encoding**. See [READ
   entry, on disk too, or a restart silently loses it.
 - **The keyframe scan reads the container's own index first (T-194, T-369).** `MediaProbe.GetKeyframesAsync` reads an
   MP4/MOV file's `moov` sample table (`IsoBmffKeyframeIndex`: the `moov` and some box headers, never the media
-  data) or a Matroska/WebM file's `Cues` (`MatroskaKeyframeIndex`: never a cluster; only for a measured writer,
+  data; H.264 whose table skips samples only with two or more reference pictures, T-431) or a Matroska/WebM file's `Cues` (`MatroskaKeyframeIndex`: never a cluster; only for a measured writer,
   ffmpeg's or mkvmerge's, and H.264 only with two or more reference pictures), chosen by the file's first bytes and checked against two short ffprobe packet
   windows at the ends of the file (the read runs on the thread pool: the scan starts from the UI thread); then the demux
   packet-flag scan (`-show_packets`, keeping `K`-flag packets), when the reader declines the file or a window disagrees; then

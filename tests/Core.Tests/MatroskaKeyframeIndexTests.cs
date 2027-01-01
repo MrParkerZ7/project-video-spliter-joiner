@@ -179,6 +179,29 @@ public sealed class MatroskaKeyframeIndexTests
     public void TheReferencePictures_AreReadFromTheSequenceHeader(int references) =>
         H264Packet.MaxReferenceFrames(B.AvcC(references)).Should().Be(references);
 
+    // T-431: a picture uses whichever parameter set its picture parameter set names, so the fewest of them is what counts.
+    [Theory]
+    [InlineData(1, 4, 1)]
+    [InlineData(4, 1, 1)]
+    [InlineData(2, 4, 2)]
+    public void WithTwoSequenceHeaders_TheFewestReferencePicturesAreSaid(int first, int second, int fewest) =>
+        H264Packet.MaxReferenceFrames(B.AvcC(first, second)).Should().Be(fewest);
+
+    [Fact]
+    public void ASecondSequenceHeaderThatCannotBeRead_LeavesTheRecordSayingNothing()
+    {
+        var record = B.AvcC(4, 4);
+        var second = B.AvcC(4).Length;
+        for (var length = second; length < record.Length - 1; length++)
+        {
+            H264Packet.MaxReferenceFrames(record.AsSpan(0, length)).Should().BeNull($"cut to {length} bytes");
+        }
+
+        var otherUnit = (byte[])record.Clone();
+        otherUnit[second + 2] = 0x68;
+        H264Packet.MaxReferenceFrames(otherUnit).Should().BeNull();
+    }
+
     [Fact]
     public void AnAvcRecordCutShort_OrWithNoSequenceHeader_SaysNothing_AndNeverThrows()
     {

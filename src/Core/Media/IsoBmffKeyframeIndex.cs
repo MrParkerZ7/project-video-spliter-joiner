@@ -82,6 +82,12 @@ internal static class IsoBmffKeyframeIndex
     private static readonly uint GroupSync = Fcc("sync");
 
     private static readonly uint Av01 = Fcc("av01");
+    private static readonly uint Avc1 = Fcc("avc1");
+    private static readonly uint Avc3 = Fcc("avc3");
+    private static readonly uint AvcC = Fcc("avcC");
+
+    // The bytes of a video sample entry's own fields, before its child boxes (ISO/IEC 14496-12, VisualSampleEntry).
+    private const int VideoSampleEntryFields = 78;
 
     // The sample entries of the codecs the reader has been checked against: H.264 and HEVC, with their parameter sets
     // in the sample entry (avc1, hvc1) or in the stream (avc3, hev1), AV1 and VP9 (T-368). MPEG-4 Part 2 (mp4v) has no rows.
@@ -539,6 +545,14 @@ internal static class IsoBmffKeyframeIndex
             throw new DeclineException("fewer than two sync samples");
         }
 
+        // T-431: where H.264 keeps one reference picture, ffmpeg's parser calls a non-IDR I picture a keyframe by itself, which
+        // the encoder did not flag: the packet scan then lists more than the table, and the end windows see none in the middle.
+        // A table that lists every sample can miss none.
+        if ((sampleEntry == Avc1 || sampleEntry == Avc3) && syncSamples.Count < sampleCount && !KeepsTwoReferencePictures(moov, stsd.Value))
+        {
+            throw new DeclineException("H.264 with one reference picture, or with no sequence header the reader can read");
+        }
+
         // Their composition times, in decode order.
         var cts = new long[syncSamples.Count];
         var previous = long.MinValue;
@@ -630,6 +644,25 @@ internal static class IsoBmffKeyframeIndex
         }
 
         return entryType;
+    }
+
+    /// <summary>
+    /// Whether the <c>avcC</c> record of an H.264 sample entry says two or more reference pictures. False when it says nothing: no
+    /// record, or no sequence header in it (an <c>avc3</c> file may keep its parameter sets in the stream only).
+    /// </summary>
+    private static bool KeepsTwoReferencePictures(byte[] moov, Box stsd)
+    {
+        var entry = Children(moov, stsd.Start + 8, stsd.End)[0]; // behind version/flags and the entry count
+        foreach (var box in Children(moov, entry.Start + VideoSampleEntryFields, entry.End))
+        {
+            if (box.Type == AvcC)
+            {
+                // The first record is the one ffmpeg takes; every parameter set in it is judged.
+                return H264Packet.MaxReferenceFrames(moov.AsSpan(box.Start, box.End - box.Start)) > 1;
+            }
+        }
+
+        return false;
     }
 
     /// <summary>
