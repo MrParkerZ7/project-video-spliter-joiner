@@ -998,8 +998,9 @@ public sealed class MediaProbe : IMediaProbe, IReadLengthProbe, IVideoFrameProbe
     /// The keyframes of an MP4/MOV file from its sample table, or why not (T-367) when the reader declines the file or ffprobe
     /// disagrees with the table at either end. Inside the one shared scan of the file, so there is still one scan per file per key (T-093): the
     /// reader runs here, then two short ffprobe packet windows — one from the start of the file to just past the second keyframe,
-    /// one from just past the last keyframe to the end — and the table is used only when both windows list exactly the keyframes
-    /// the table puts there (<see cref="AnchorAgrees"/>). They cost about a GOP each, bounded by the GOP, not by the file.
+    /// one from just past the last keyframe to the end (for AV1 from just past the one before it, so the last is read in
+    /// sequence, T-368) — and the table is used only when both windows list exactly the keyframes the table puts there
+    /// (<see cref="AnchorAgrees"/>). They cost about a GOP each, AV1's tail two: bounded by the GOP, not by the file.
     /// A failing window (a non-zero exit, output that is not JSON) is a disagreement; a cancellation or a missing ffprobe is
     /// not, and escapes as it does from the packet scan.
     /// </summary>
@@ -1019,6 +1020,13 @@ public sealed class MediaProbe : IMediaProbe, IReadLengthProbe, IVideoFrameProbe
         if (tailStart <= TimeSpan.Zero)
         {
             return (null, "the last keyframe is not after zero"); // -read_intervals cannot start before zero
+        }
+
+        // T-368: a seek onto an AV1 frame can leave the table's own flag on it, so the window starts one keyframe earlier and
+        // reads the last one in sequence. With two keyframes the head window reads both in sequence already.
+        if (read.JudgeLastInSequence && index.Count > 2)
+        {
+            tailStart = index[^2] + AnchorMargin;
         }
 
         // Both windows run at once: each is mostly the start of an ffprobe process.
@@ -1077,7 +1085,8 @@ public sealed class MediaProbe : IMediaProbe, IReadLengthProbe, IVideoFrameProbe
     /// <item>The HEAD window starts at the beginning of the file and ends just past the second keyframe: it must list every
     /// keyframe of the table before that end, and no other. There is no lower bound, so a keyframe the table has and ffprobe
     /// does not list (one before an edit list's start, say) is a disagreement.</item>
-    /// <item>The TAIL window starts just past the last keyframe: ffprobe seeks back to the keyframe at or before the start and
+    /// <item>The TAIL window starts just past the last keyframe (AV1 with three or more: the one before it): ffprobe seeks back
+    /// to the keyframe at or before the start and
     /// lists every packet from there, so it must list every keyframe of the table from its FIRST packet on, and no other. A last
     /// "keyframe" that is not one makes the seek land on the one before it, and the table then has an entry the window lacks.</item>
     /// <item>Each window must list at least one keyframe.</item>

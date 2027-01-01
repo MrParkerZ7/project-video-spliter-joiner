@@ -7,8 +7,11 @@ namespace VideoSplitJoiner.Core.Media;
 /// The keyframe list of an MP4 / MOV file read from the file's own sample table (<c>moov → trak → stbl</c>: <c>stss</c>, <c>stts</c>,
 /// <c>ctts</c>, with the track's <c>mdhd</c> time scale and its edit list), and the bytes the read took (T-194). The times are what
 /// <c>ffprobe -show_packets</c> prints as <c>pts_time</c> for the packets it flags <c>K</c>: sorted, distinct, TimeSpan-equal.
+/// <c>JudgeLastInSequence</c> is true for AV1 (T-368): ffmpeg's parser cannot read an AV1 frame header without the frames before
+/// it, so after a seek onto a frame that is not a keyframe it can keep the table's own flag. The probe's windows then have to
+/// read the last keyframe in sequence to judge it.
 /// </summary>
-internal sealed record SampleTableKeyframes(IReadOnlyList<TimeSpan> Keyframes, long BytesRead);
+internal sealed record SampleTableKeyframes(IReadOnlyList<TimeSpan> Keyframes, long BytesRead, bool JudgeLastInSequence = false);
 
 /// <summary>What the sample-table reader answered: the list it read, or why it declined (T-367).</summary>
 internal readonly record struct SampleTableAnswer(SampleTableKeyframes? Read, string? Declined)
@@ -76,9 +79,11 @@ internal static class IsoBmffKeyframeIndex
     private static readonly uint GroupRap = Fcc("rap ");
     private static readonly uint GroupSync = Fcc("sync");
 
+    private static readonly uint Av01 = Fcc("av01");
+
     // The sample entries of the codecs the reader has been checked against: H.264 and HEVC, with their parameter sets
-    // in the sample entry (avc1, hvc1) or in the stream (avc3, hev1).
-    private static readonly uint[] SupportedEntries = [Fcc("avc1"), Fcc("avc3"), Fcc("hvc1"), Fcc("hev1")];
+    // in the sample entry (avc1, hvc1) or in the stream (avc3, hev1), AV1 and VP9 (T-368). MPEG-4 Part 2 (mp4v) has no rows.
+    private static readonly uint[] SupportedEntries = [Fcc("avc1"), Fcc("avc3"), Fcc("hvc1"), Fcc("hev1"), Av01, Fcc("vp09")];
 
     private static readonly byte[] CoverArtTag = "covr"u8.ToArray();
 
@@ -107,8 +112,8 @@ internal static class IsoBmffKeyframeIndex
         {
             using var stream = open();
             var moov = ReadMoov(stream, out var fileLength, ref bytesRead, ct);
-            var keyframes = ReadKeyframes(moov, fileLength, ct);
-            return new SampleTableKeyframes(keyframes, bytesRead);
+            var (keyframes, sampleEntry) = ReadKeyframes(moov, fileLength, ct);
+            return new SampleTableKeyframes(keyframes, bytesRead, JudgeLastInSequence: sampleEntry == Av01);
         }
         catch (DeclineException ex)
         {
@@ -337,7 +342,7 @@ internal static class IsoBmffKeyframeIndex
 
     // ---- The movie: which track, which subset ---------------------------------------------------------------------------
 
-    private static IReadOnlyList<TimeSpan> ReadKeyframes(byte[] moov, long fileLength, CancellationToken ct)
+    private static (IReadOnlyList<TimeSpan> Keyframes, uint SampleEntry) ReadKeyframes(byte[] moov, long fileLength, CancellationToken ct)
     {
         uint movieTimescale = 0;
         Box? videoTrack = null;
@@ -398,7 +403,7 @@ internal static class IsoBmffKeyframeIndex
         return false;
     }
 
-    private static IReadOnlyList<TimeSpan> ReadVideoTrack(byte[] moov, long fileLength, Box trak, uint movieTimescale, CancellationToken ct)
+    private static (IReadOnlyList<TimeSpan> Keyframes, uint SampleEntry) ReadVideoTrack(byte[] moov, long fileLength, Box trak, uint movieTimescale, CancellationToken ct)
     {
         Box? mdhd = null;
         Box? stbl = null;
@@ -506,7 +511,7 @@ internal static class IsoBmffKeyframeIndex
             throw new DeclineException("incomplete sample table");
         }
 
-        CheckSampleEntry(moov, stsd.Value);
+        var sampleEntry = CheckSampleEntry(moov, stsd.Value);
         CheckChunksInsideFile(moov, chunks.Value, chunks64, fileLength);
 
         // The sample count: stsz, stts and ctts must agree on it (a table that does not is not read).
@@ -602,10 +607,11 @@ internal static class IsoBmffKeyframeIndex
             throw new DeclineException("fewer than two keyframes");
         }
 
-        return times.ToList().AsReadOnly();
+        return (times.ToList().AsReadOnly(), sampleEntry);
     }
 
-    private static void CheckSampleEntry(byte[] moov, Box stsd)
+    /// <summary>The codec of the track's one sample entry; declines two entries, and a codec the reader was not checked against.</summary>
+    private static uint CheckSampleEntry(byte[] moov, Box stsd)
     {
         // version/flags (4), entry count (4), then the entries, each a box whose type is the codec.
         Require(stsd, 16, "stsd");
@@ -618,8 +624,10 @@ internal static class IsoBmffKeyframeIndex
         var entryType = BinaryPrimitives.ReadUInt32BigEndian(moov.AsSpan(stsd.Start + 12));
         if (Array.IndexOf(SupportedEntries, entryType) < 0)
         {
-            throw new DeclineException("sample entry '" + FccText(entryType) + "' is not avc1, avc3, hvc1 or hev1");
+            throw new DeclineException("sample entry '" + FccText(entryType) + "' is not avc1, avc3, hvc1, hev1, av01 or vp09");
         }
+
+        return entryType;
     }
 
     /// <summary>

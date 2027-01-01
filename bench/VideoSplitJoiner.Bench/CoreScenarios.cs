@@ -75,7 +75,9 @@ internal static class CoreScenarios
         if (read is not null)
         {
             var head = "%" + Interval(read.Keyframes[1] + TimeSpan.FromMilliseconds(1));
-            var tail = Interval(read.Keyframes[^1] + TimeSpan.FromMilliseconds(1)) + "%1000000000";
+            var earlier = read.JudgeLastInSequence && read.Keyframes.Count > 2; // AV1: one keyframe earlier (T-368)
+            var from = read.Keyframes[earlier ? ^2 : ^1] + TimeSpan.FromMilliseconds(1);
+            var tail = Interval(from) + "%1000000000";
             string[] headJson = { string.Empty }, tailJson = { string.Empty };
             var (ws, wu) = await Meter.Run(async () =>
             {

@@ -100,6 +100,8 @@ public class IsoBmffKeyframeIndexTests
     [InlineData("hev1")]
     [InlineData("avc3")]
     [InlineData("avc1")]
+    [InlineData("av01")]
+    [InlineData("vp09")]
     [Trait("serves-spec", "SPEC-004")]
     public void SupportedSampleEntries_AreRead(string entry)
     {
@@ -463,8 +465,8 @@ public class IsoBmffKeyframeIndexTests
 
     [Theory]
     [InlineData("mp4v")]
-    [InlineData("vp09")]
-    [InlineData("av01")]
+    [InlineData("vp08")]
+    [InlineData("dvh1")]
     [InlineData("jpeg")]
     [InlineData("encv")]
     [Trait("serves-spec", "SPEC-004")]

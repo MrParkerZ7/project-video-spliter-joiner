@@ -75,7 +75,7 @@ public sealed class KeyframeScanLogTests : IDisposable
     [Trait("serves-spec", "SPEC-004")]
     public async Task ADeclinedFile_LeavesOneLine_WithTimeExtensionSizePathReasonAndSeconds_AndNoName()
     {
-        var path = NewVideo(".MP4", entry: "av01");
+        var path = NewVideo(".MP4", entry: "mp4v");
         var probe = new MediaProbe(Fake(), scanLog: Log());
 
         await probe.GetKeyframesAsync(path);
@@ -84,7 +84,7 @@ public sealed class KeyframeScanLogTests : IDisposable
         var size = (new FileInfo(path).Length / (1024.0 * 1024.0)).ToString("0.0", CultureInfo.InvariantCulture);
         line.Should().MatchRegex(
             @"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}Z ext=\.mp4 size=" + size.Replace(".", @"\.") + @"MB path=packets seconds=\d+\.\d reason=.+$");
-        line.Should().EndWith("reason=sample entry 'av01' is not avc1, avc3, hvc1 or hev1");
+        line.Should().EndWith("reason=sample entry 'mp4v' is not avc1, avc3, hvc1, hev1, av01 or vp09");
         ShouldNameNoFile(line, path);
     }
 
@@ -110,7 +110,7 @@ public sealed class KeyframeScanLogTests : IDisposable
         var runner = new AnswersAfterItsCallerLeft(cts);
         var probe = new MediaProbe(runner, scanLog: Log());
 
-        runner.Path = NewVideo(entry: "av01");
+        runner.Path = NewVideo(entry: "mp4v");
         var call = probe.StartKeyframeScan(runner.Path, cts.Token);
         await call.Invoking(c => c.Keyframes).Should().ThrowAsync<OperationCanceledException>();
         await call.Invoking(c => c.Ended.WaitAsync(TimeSpan.FromSeconds(30))).Should().ThrowAsync<OperationCanceledException>();
@@ -126,7 +126,7 @@ public sealed class KeyframeScanLogTests : IDisposable
     [Trait("serves-spec", "SPEC-004")]
     public async Task ASecondLoadOfTheSameFile_ScansNothing_AndAddsNoLine()
     {
-        var path = NewVideo(entry: "av01");
+        var path = NewVideo(entry: "mp4v");
         var probe = new MediaProbe(Fake(), scanLog: Log());
 
         await probe.GetKeyframesAsync(path);
@@ -160,7 +160,7 @@ public sealed class KeyframeScanLogTests : IDisposable
     [Trait("serves-spec", "SPEC-004")]
     public async Task AFileThatIsNoMp4OrMovByItsName_LeavesNoLine(string extension)
     {
-        var path = NewVideo(extension, entry: "av01");
+        var path = NewVideo(extension, entry: "mp4v");
         var probe = new MediaProbe(Fake(), scanLog: Log());
 
         await probe.GetKeyframesAsync(path);
@@ -185,7 +185,7 @@ public sealed class KeyframeScanLogTests : IDisposable
     [Trait("serves-spec", "SPEC-004")]
     public async Task AKeptScanThatAnswersFromTheStore_LeavesNoLine()
     {
-        var path = NewVideo(entry: "av01");
+        var path = NewVideo(entry: "mp4v");
         var store = new KeyframeDiskStore(Path.Combine(_root, "keyframes"), "build", maxEntries: 8, maxBytes: 1_000_000);
         MediaProbe.TryBuildCacheKey(path, out var key).Should().BeTrue();
         store.Save(key, new KeyframeScan(new[] { TimeSpan.Zero, TimeSpan.FromSeconds(2) }, Array.Empty<KeyframeSeekPoint>(), null, null));
@@ -230,7 +230,7 @@ public sealed class KeyframeScanLogTests : IDisposable
     {
         var probe = new MediaProbe(Fake(full: """{"packets":[]}"""), scanLog: Log());
 
-        await probe.GetKeyframesAsync(NewVideo(entry: "av01"));
+        await probe.GetKeyframesAsync(NewVideo(entry: "mp4v"));
 
         Lines().Should().ContainSingle().Which.Should().Contain(" path=frames ");
     }
@@ -239,13 +239,13 @@ public sealed class KeyframeScanLogTests : IDisposable
     [Trait("serves-spec", "SPEC-004")]
     public async Task AScanThatFailsAltogether_IsRecordedAsFailed_AndStillThrows()
     {
-        var path = NewVideo(entry: "av01");
+        var path = NewVideo(entry: "mp4v");
         var probe = new MediaProbe(Fake(full: null, frames: null), scanLog: Log());
 
         await probe.Invoking(p => p.GetKeyframesAsync(path)).Should().ThrowAsync<FfprobeException>();
 
         var line = Lines().Should().ContainSingle().Which;
-        line.Should().Contain(" path=failed ").And.Contain("reason=sample entry 'av01'");
+        line.Should().Contain(" path=failed ").And.Contain("reason=sample entry 'mp4v'");
         ShouldNameNoFile(line, path);
     }
 
@@ -257,7 +257,7 @@ public sealed class KeyframeScanLogTests : IDisposable
         var probe = new MediaProbe(runner, scanLog: Log());
         using var cts = new CancellationTokenSource();
 
-        var call = probe.StartKeyframeScan(NewVideo(entry: "av01"), cts.Token);
+        var call = probe.StartKeyframeScan(NewVideo(entry: "mp4v"), cts.Token);
         await runner.Entered.Task.WaitAsync(TimeSpan.FromSeconds(30));
         await cts.CancelAsync();
 
@@ -292,7 +292,7 @@ public sealed class KeyframeScanLogTests : IDisposable
         File.WriteAllText(blocked, "x");
         var probe = new MediaProbe(Fake(), scanLog: new KeyframeScanLog(blocked));
 
-        var keyframes = await probe.GetKeyframesAsync(NewVideo(entry: "av01"));
+        var keyframes = await probe.GetKeyframesAsync(NewVideo(entry: "mp4v"));
 
         keyframes.Should().HaveCount(3);
     }
@@ -411,7 +411,7 @@ public sealed class KeyframeScanLogRealFileTests : IDisposable
 
     [SkippableTheory]
     [InlineData(nameof(SampleTableFixtures.Fragmented), "reason=fragmented file (moof)")]
-    [InlineData(nameof(SampleTableFixtures.FirstTrackMpeg4), "reason=sample entry 'mp4v' is not avc1, avc3, hvc1 or hev1")]
+    [InlineData(nameof(SampleTableFixtures.FirstTrackMpeg4), "reason=sample entry 'mp4v' is not avc1, avc3, hvc1, hev1, av01 or vp09")]
     [Trait("serves-spec", "SPEC-004")]
     public async Task ADeclinedRealFile_SaysWhy(string shape, string reason)
     {

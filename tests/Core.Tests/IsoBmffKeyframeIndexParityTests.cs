@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Text.RegularExpressions;
 using FluentAssertions;
 using VideoSplitJoiner.Core.Ffmpeg;
 using VideoSplitJoiner.Core.Media;
@@ -48,6 +49,19 @@ public class IsoBmffKeyframeIndexParityTests
         nameof(SampleTableFixtures.AudioTrackFirst),       // the first trak is audio
         nameof(SampleTableFixtures.JoinStyle),             // video starts 0.021 s after the format's start 0
         nameof(SampleTableFixtures.Mp4NamedMkv),           // an MP4 under another name: the reader goes by the bytes
+        nameof(SampleTableFixtures.Av1Aom),                // T-368: AV1 and VP9, with hidden and re-shown frames
+        nameof(SampleTableFixtures.Av1Svt),
+        nameof(SampleTableFixtures.Av1TenBit),
+        nameof(SampleTableFixtures.Av1IntraOnly),          // no stss
+        nameof(SampleTableFixtures.Vp9),
+        nameof(SampleTableFixtures.Vp9AltRef),
+        nameof(SampleTableFixtures.Vp9TenBit),
+        nameof(SampleTableFixtures.Av1WithSound),
+        nameof(SampleTableFixtures.Vp9WithSound),
+        nameof(SampleTableFixtures.Av1FromMatroska),       // uneven frame steps
+        nameof(SampleTableFixtures.Vp9FromWebm),
+        nameof(SampleTableFixtures.Av1FirstSampleNotKey),  // the first sample is not a sync sample
+        nameof(SampleTableFixtures.Vp9FirstSampleNotKey),
     };
 
     /// <summary>Shapes the reader declines (and so the packet scan answers).</summary>
@@ -59,6 +73,7 @@ public class IsoBmffKeyframeIndexParityTests
         nameof(SampleTableFixtures.MatroskaNamedMp4),      // an MKV under an .mp4 name
         nameof(SampleTableFixtures.NegativeCtsOffsets),    // ctts version 1 with negative offsets
         nameof(SampleTableFixtures.FirstTrackMpeg4),       // v:0 is an mp4v track, an avc1 track follows
+        nameof(SampleTableFixtures.Av1ForwardRefresh),     // one sync sample: the later refresh pictures are not keyframes
     };
 
     private string Path(string shape) =>
@@ -155,6 +170,14 @@ public class IsoBmffKeyframeIndexParityTests
     [InlineData(nameof(SampleTableFixtures.Hvc1), 2.5)]
     [InlineData(nameof(SampleTableFixtures.Fps60), 1.2)]
     [InlineData(nameof(SampleTableFixtures.H264NoBframes), 2.5)]
+    [InlineData(nameof(SampleTableFixtures.Av1Aom), 0.3)]
+    [InlineData(nameof(SampleTableFixtures.Av1Aom), 2.5)]
+    [InlineData(nameof(SampleTableFixtures.Av1Svt), 1.2)]
+    [InlineData(nameof(SampleTableFixtures.Av1Svt), 3.1)]
+    [InlineData(nameof(SampleTableFixtures.Av1Svt), 4.5)]     // two keyframes left, the first in the pre-roll
+    [InlineData(nameof(SampleTableFixtures.Vp9), 1.2)]
+    [InlineData(nameof(SampleTableFixtures.Vp9AltRef), 0.3)]
+    [InlineData(nameof(SampleTableFixtures.Vp9AltRef), 2.5)]
     [Trait("serves-spec", "SPEC-004")]
     public async Task TrimmedCopies_StartingBetweenFrames_AreReadLikeFfprobe(string shape, double start)
     {
@@ -179,6 +202,86 @@ public class IsoBmffKeyframeIndexParityTests
         read.Should().NotBeNull(reason);
         read!.Keyframes[0].Should().BeNegative("the first GOP's keyframe lies before the edit list's start (ffprobe: flags KD, pts < 0)");
         (await NewProbe().GetKeyframesAsync(path)).Should().Equal(read.Keyframes);
+    }
+
+    [SkippableTheory]
+    [InlineData(nameof(SampleTableFixtures.Av1Aom))]
+    [InlineData(nameof(SampleTableFixtures.Vp9AltRef))]
+    [Trait("serves-spec", "SPEC-004")]
+    public void TrimmedAv1AndVp9_ListThePreRollKeyframeAtANegativeTime(string shape)
+    {
+        Skip();
+        var path = _samples.TrimmedCopy(shape, 2.5);
+        var read = IsoBmffKeyframeIndex.TryRead(() => File.OpenRead(path), out var reason);
+        read.Should().NotBeNull(reason);
+        read!.Keyframes[0].Should().BeNegative("the cut fell between keyframes, and the edit list starts after the first one");
+    }
+
+    // ---- AV1 and VP9 (T-368) ----------------------------------------------------------------------------------------
+
+    // With two keyframes the AV1 tail window stays at the last one: the head window is the one that reads it in sequence.
+    [SkippableFact]
+    [Trait("serves-spec", "SPEC-004")]
+    public async Task TwoKeyframeAv1Trim_WithAWrongLastEntry_IsRefused()
+    {
+        Skip();
+        var bytes = File.ReadAllBytes(_samples.TrimmedCopy(nameof(SampleTableFixtures.Av1Svt), 4.5));
+        var stss = FindBox(bytes, "stss");
+        BinaryPrimitives.ReadUInt32BigEndian(bytes.AsSpan(stss + 4)).Should().Be(2, "the trim leaves two sync samples");
+        var last = stss + 8 + 4;
+        BinaryPrimitives.WriteUInt32BigEndian(bytes.AsSpan(last), BinaryPrimitives.ReadUInt32BigEndian(bytes.AsSpan(last)) + 1);
+        var patched = _samples.PathFor("two_keyframes_wrong_last.mp4");
+        File.WriteAllBytes(patched, bytes);
+
+        var probe = NewProbe();
+        var scanned = await probe.ScanKeyframesFromPacketsForTestAsync(patched);
+        var viaProbe = await probe.GetKeyframesAsync(patched);
+
+        probe.LastScanPath.Should().Be(KeyframeScanPath.Packets, "ffprobe disagrees with the table");
+        viaProbe.Should().Equal(scanned);
+    }
+
+    // The rows above prove nothing about hidden frames unless the fixtures really hold them: an encoder's next version could stop.
+    [SkippableTheory]
+    [InlineData(nameof(SampleTableFixtures.Av1Aom), true)]
+    [InlineData(nameof(SampleTableFixtures.Av1Svt), true)]
+    [InlineData(nameof(SampleTableFixtures.Vp9), false)]      // libvpx shows its alt-ref through a later frame, not by name
+    [InlineData(nameof(SampleTableFixtures.Vp9AltRef), false)]
+    [Trait("serves-spec", "SPEC-004")]
+    public void HiddenFrameFixtures_ReallyHoldHiddenFrames(string shape, bool shownAgainByName)
+    {
+        Skip();
+        var headers = SampleTableFixtures.FrameHeaders(Path(shape));
+        Regex.IsMatch(headers, @"\bshow_frame\s+0 = 0").Should().BeTrue("a frame is decoded and not shown");
+        if (shownAgainByName)
+        {
+            Regex.IsMatch(headers, @"\bshow_existing_frame\s+1 = 1").Should().BeTrue("a hidden frame is shown again");
+        }
+    }
+
+    // Measured for the reader (ADR 0025): for AV1 and VP9, as for H.264, ffmpeg takes the keyframe flag from the stream and not
+    // from stss. A table that is wrong only in the middle is therefore not seen by the two end windows.
+    [SkippableTheory]
+    [InlineData(nameof(SampleTableFixtures.Av1Svt))]
+    [InlineData(nameof(SampleTableFixtures.Vp9))]
+    [Trait("serves-spec", "SPEC-004")]
+    public async Task Av1AndVp9_FfprobeFlagsKeyframesFromTheStream_NotFromTheTable(string shape)
+    {
+        Skip();
+        var bytes = File.ReadAllBytes(Path(shape));
+        var stss = FindBox(bytes, "stss");
+        var entry = stss + 8 + (4 * 2); // the third sync sample, in the middle of six
+        BinaryPrimitives.WriteUInt32BigEndian(bytes.AsSpan(entry), BinaryPrimitives.ReadUInt32BigEndian(bytes.AsSpan(entry)) + 1);
+        var patched = _samples.PathFor($"middle_{shape}.mp4");
+        File.WriteAllBytes(patched, bytes);
+
+        var probe = NewProbe();
+        var scanned = await probe.ScanKeyframesFromPacketsForTestAsync(patched);
+        scanned.Should().Equal(await probe.ScanKeyframesFromPacketsForTestAsync(Path(shape)), "ffprobe does not follow the table");
+
+        var read = IsoBmffKeyframeIndex.TryRead(() => File.OpenRead(patched), out var reason);
+        read.Should().NotBeNull(reason);
+        read!.Keyframes.Should().NotEqual(scanned, "the reader does follow it");
     }
 
     // ---- Edit lists that ffmpeg reads in ways a formula can miss ---------------------------------------------------
@@ -303,14 +406,20 @@ public class IsoBmffKeyframeIndexParityTests
     // ---- The table and ffprobe disagree ----------------------------------------------------------------------------
 
     [SkippableTheory]
-    [InlineData(1)]   // the second sync sample is moved by one sample: the head window sees a different second keyframe
-    [InlineData(-1)]  // the last sync sample is moved by one sample: the tail window sees a different last keyframe
+    // 1: the second sync sample is moved by one sample, and the head window sees a different second keyframe.
+    // -1: the last sync sample is moved by one sample, and the tail window sees a different last keyframe.
+    [InlineData(nameof(SampleTableFixtures.H264Bframes), 1)]
+    [InlineData(nameof(SampleTableFixtures.H264Bframes), -1)]
+    [InlineData(nameof(SampleTableFixtures.Av1Svt), 1)]
+    [InlineData(nameof(SampleTableFixtures.Av1Svt), -1)]
+    [InlineData(nameof(SampleTableFixtures.Vp9), 1)]
+    [InlineData(nameof(SampleTableFixtures.Vp9), -1)]
     [Trait("serves-spec", "SPEC-004")]
-    public async Task TableThatDisagreesWithFfprobe_IsNotTrusted_ThePacketListIsUsedAndCached(int which)
+    public async Task TableThatDisagreesWithFfprobe_IsNotTrusted_ThePacketListIsUsedAndCached(string shape, int which)
     {
         Skip();
-        var patched = _samples.PathFor($"disagree_{which}.mp4");
-        var bytes = File.ReadAllBytes(_samples.H264Bframes);
+        var patched = _samples.PathFor($"disagree_{shape}_{which}.mp4");
+        var bytes = File.ReadAllBytes(Path(shape));
         var stss = FindBox(bytes, "stss");
         var count = BinaryPrimitives.ReadUInt32BigEndian(bytes.AsSpan(stss + 4));
         var entry = which > 0 ? stss + 8 + 4 : stss + 8 + (4 * ((int)count - 1));

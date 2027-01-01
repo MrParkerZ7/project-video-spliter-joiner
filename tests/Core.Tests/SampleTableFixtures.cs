@@ -128,6 +128,71 @@ public sealed class SampleTableFixtures : IDisposable
         Run("-y", "-f", "concat", "-safe", "0", "-i", list, "-c", "copy", out_);
     });
 
+    // ---- AV1 and VP9 (T-368): 6 s, a keyframe every second ---------------------------------------------------------------
+
+    /// <summary>AV1 from libaom: hidden frames, shown again later (<c>show_existing_frame</c>).</summary>
+    public string Av1Aom => Get("av1_aom.mp4", out_ => Encode(out_, Aom, Yuv420, Duration(6)));
+
+    /// <summary>AV1 from SVT-AV1 (the encoder the app's own Exact cut uses): hidden and re-shown frames.</summary>
+    public string Av1Svt => Get("av1_svt.mp4", out_ => Encode(out_, Svt, Yuv420, Duration(6)));
+
+    /// <summary>AV1 where every frame is a keyframe: no <c>stss</c> at all.</summary>
+    public string Av1IntraOnly => Get("av1_intra_only.mp4", out_ => Encode(out_, "-c:v", "libsvtav1", "-preset", "10", "-g", "1", Yuv420, Duration(3)));
+
+    public string Av1TenBit => Get("av1_10bit.mp4", out_ => Encode(out_, Svt, Yuv420TenBit, Duration(6)));
+
+    /// <summary>VP9 from libvpx in one realtime pass: alt-ref frames, hidden inside superframes.</summary>
+    public string Vp9 => Get("vp9.mp4", out_ => Encode(out_, Vpx, Yuv420, Duration(6)));
+
+    /// <summary>VP9 in two passes with automatic alt-ref frames, the way a good VP9 encode is made.</summary>
+    public string Vp9AltRef => Get("vp9_altref.mp4", out_ => Vp9TwoPass(out_, "yuv420p"));
+
+    public string Vp9TenBit => Get("vp9_10bit.mp4", out_ => Vp9TwoPass(out_, "yuv420p10le"));
+
+    public string Av1WithSound => Get("av1_sound.mp4", out_ => WithSound(out_, Aom, "aac"));
+
+    public string Vp9WithSound => Get("vp9_sound.mp4", out_ => WithSound(out_, Vpx, "libopus"));
+
+    /// <summary>AV1 remuxed from Matroska, whose millisecond clock leaves uneven frame steps in <c>stts</c> (a download merged into MP4).</summary>
+    public string Av1FromMatroska => Get("av1_from_mkv.mp4", out_ => Remux(out_, Av1Aom, "av1_source.mkv"));
+
+    /// <summary>VP9 remuxed from WebM.</summary>
+    public string Vp9FromWebm => Get("vp9_from_webm.mp4", out_ => Remux(out_, Vp9, "vp9_source.webm"));
+
+    /// <summary>The first packet (a keyframe) dropped: the file's first sample is not a keyframe.</summary>
+    public string Av1FirstSampleNotKey => Get("av1_no_first_key.mp4", out_ => DropFirstPacket(out_, Av1Svt));
+
+    /// <inheritdoc cref="Av1FirstSampleNotKey"/>
+    public string Vp9FirstSampleNotKey => Get("vp9_no_first_key.mp4", out_ => DropFirstPacket(out_, Vp9AltRef));
+
+    /// <summary>
+    /// AV1 with SVT-AV1's forward refresh (open GOP): after the first, the refresh pictures are intra-only frames, not keyframes,
+    /// and the table lists one sync sample.
+    /// </summary>
+    public string Av1ForwardRefresh => Get("av1_forward_refresh.mp4", out_ =>
+        Encode(out_, Svt, Yuv420, "-svtav1-params", "irefresh-type=1:keyint=30", Duration(6)));
+
+    /// <summary>What ffmpeg's <c>trace_headers</c> filter prints for the video stream: the frame headers, hidden frames included.</summary>
+    public static string FrameHeaders(string path)
+    {
+        var psi = new ProcessStartInfo
+        {
+            FileName = FfmpegTestBinaries.FfmpegRequired,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+        };
+        foreach (var a in new[] { "-hide_banner", "-i", path, "-map", "0:v:0", "-c", "copy", "-bsf:v", "trace_headers", "-f", "null", "-" })
+        {
+            psi.ArgumentList.Add(a);
+        }
+
+        using var p = Process.Start(psi)!;
+        var trace = p.StandardError.ReadToEnd();
+        p.WaitForExit();
+        return p.ExitCode == 0 ? trace : throw new InvalidOperationException($"trace_headers failed (exit {p.ExitCode}) for '{path}'.");
+    }
+
     /// <summary>A file of 50 MB or more with the moov at the end: 12 s of 1080p at a constant 36 Mbit/s (x264 filler).</summary>
     public string Large => Get("large_50mb.mp4", out_ =>
         Run("-y", "-f", "lavfi", "-i", "testsrc2=duration=12:size=1920x1080:rate=30", "-c:v", "libx264", "-preset", "ultrafast", "-b:v", "36M", "-minrate", "36M",
@@ -164,6 +229,45 @@ public sealed class SampleTableFixtures : IDisposable
 
     private static readonly string[] LongGopArgs =
         ["-c:v", "libx264", "-g", "250", "-keyint_min", "250", "-sc_threshold", "0", "-bf", "2", "-pix_fmt", "yuv420p"];
+
+    private static readonly string[] Aom =
+        ["-c:v", "libaom-av1", "-cpu-used", "8", "-row-mt", "1", "-crf", "35", "-b:v", "0", "-g", "30", "-keyint_min", "30"];
+
+    private static readonly string[] Svt = ["-c:v", "libsvtav1", "-preset", "10", "-g", "30"];
+
+    private static readonly string[] Vpx =
+        ["-c:v", "libvpx-vp9", "-deadline", "realtime", "-cpu-used", "6", "-b:v", "300k", "-g", "30", "-keyint_min", "30"];
+
+    private static readonly string[] Yuv420 = ["-pix_fmt", "yuv420p"];
+
+    private static readonly string[] Yuv420TenBit = ["-pix_fmt", "yuv420p10le"];
+
+    private void Vp9TwoPass(string output, string pixelFormat)
+    {
+        var log = Path.Combine(_dir, Path.GetFileNameWithoutExtension(output) + "-pass");
+        string[] common =
+        [
+            "-y", "-f", "lavfi", "-i", "testsrc=duration=6:size=320x240:rate=30", "-c:v", "libvpx-vp9", "-deadline", "good", "-cpu-used", "4",
+            "-b:v", "300k", "-g", "30", "-keyint_min", "30", "-auto-alt-ref", "1", "-lag-in-frames", "25", "-pix_fmt", pixelFormat,
+            "-passlogfile", log,
+        ];
+        Run([.. common, "-pass", "1", "-f", "null", "-"]);
+        Run([.. common, "-pass", "2", output]);
+    }
+
+    private static void WithSound(string output, string[] video, string audioCodec) =>
+        Run(["-y", "-f", "lavfi", "-i", "testsrc=duration=6:size=320x240:rate=30", "-f", "lavfi", "-i", "sine=frequency=440:duration=6",
+            .. video, "-pix_fmt", "yuv420p", "-c:a", audioCodec, output]);
+
+    private void Remux(string output, string source, string between)
+    {
+        var middle = Path.Combine(_dir, between);
+        Run("-y", "-i", source, "-c", "copy", middle);
+        Run("-y", "-i", middle, "-c", "copy", output);
+    }
+
+    private static void DropFirstPacket(string output, string source) =>
+        Run("-y", "-i", source, "-c", "copy", "-bsf:v", "noise=drop=eq(n\\,0)", output);
 
     private string Get(string name, Action<string> build)
     {

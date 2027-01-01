@@ -108,6 +108,47 @@ public sealed class MediaProbeSampleTableTests : IDisposable
         probe.LastScanPath.Should().Be(KeyframeScanPath.Index);
     }
 
+    // T-368: ffmpeg's AV1 parser cannot read a frame header without the frames before it, so a seek onto a frame that is not a
+    // keyframe can keep the table's own flag. The AV1 tail window reads the last keyframe in sequence: it starts one earlier.
+    [Theory]
+    [InlineData("av01", "1.001%1000000000")]
+    [InlineData("vp09", "2.001%1000000000")]
+    [InlineData("avc1", "2.001%1000000000")]
+    [InlineData("hvc1", "2.001%1000000000")]
+    [Trait("serves-spec", "SPEC-004")]
+    public async Task TheTailWindow_StartsOneKeyframeEarlier_ForAv1Only(string entry, string interval)
+    {
+        var tail = entry == "av01"
+            ? """{"packets":[{"pts_time":"1.000000","flags":"K__"},{"pts_time":"2.000000","flags":"K__"}]}"""
+            : TailAgrees;
+        var fake = Fake(tail: tail);
+        var probe = new MediaProbe(fake);
+
+        var keyframes = await probe.GetKeyframesAsync(NewMp4(b => b.Tracks[0].Entry = entry));
+
+        fake.TailInterval.Should().Be(interval);
+        keyframes.Should().Equal(IndexList);
+        probe.LastScanPath.Should().Be(KeyframeScanPath.Index);
+    }
+
+    [Fact]
+    [Trait("serves-spec", "SPEC-004")]
+    public async Task AnAv1TableOfTwoKeyframes_KeepsTheTailAtTheLast_SinceTheHeadWindowReadsBothInSequence()
+    {
+        // A trimmed file with the first keyframe in the pre-roll: a tail from the one before would be the whole file again.
+        var table = new[] { TimeSpan.FromSeconds(-0.5), TimeSpan.FromSeconds(0.5) };
+        var head = """{"packets":[{"pts_time":"-0.500000","flags":"K__"},{"pts_time":"0.500000","flags":"K__"}]}""";
+        var fake = Fake(head: head, tail: """{"packets":[{"pts_time":"0.500000","flags":"K__"}]}""");
+        var probe = new MediaProbe(fake) { KeyframeIndexReader = (_, _) => new SampleTableKeyframes(table, 0, JudgeLastInSequence: true) };
+
+        var keyframes = await probe.GetKeyframesAsync(NewMp4());
+
+        fake.HeadInterval.Should().Be("%0.501");
+        fake.TailInterval.Should().Be("0.501%1000000000");
+        keyframes.Should().Equal(table);
+        probe.LastScanPath.Should().Be(KeyframeScanPath.Index);
+    }
+
     // ---- Disagreement: the packet scan answers --------------------------------------------------------------------------
 
     [Fact]
