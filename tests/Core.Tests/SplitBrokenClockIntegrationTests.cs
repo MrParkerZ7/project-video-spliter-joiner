@@ -297,6 +297,180 @@ public sealed class SplitBrokenClockIntegrationTests : IDisposable
         await InStepAsync(last);
     }
 
+    // ----- a sound that stops where the picture runs on ---------------------------------------------------------------------
+
+    // serves-spec: SPEC-001#I84 - T-449 repro, written first: the sound's gaps were read only across a long step of the picture,
+    // so ffmpeg took the pause for a broken clock and everything after it came out 15 s early.
+    [Trait("serves-spec", "SPEC-001")]
+    [SkippableTheory]
+    [InlineData("mpegts")]
+    [InlineData("dvd")]
+    public async Task A_split_keeps_sound_that_pauses_while_the_picture_runs(string format)
+    {
+        RequireBinaries();
+        var clip = await SourceAsync("pause" + Extension(format), format, 30, soundFilter: "aselect='lt(t,8)+gt(t,23)'");
+
+        var split = await SplitAsync(clip, new[] { 2 });
+
+        var last = split.Segments[^1].Path;
+        LongestGap(await SoundAsync(last)).Should().BeApproximately(15, 0.3, "the pause is the file's own");
+        await InStepAsync(last);
+    }
+
+    // serves-spec: SPEC-001#I84 - T-449 repro: the tracks' times were read as one, so a second track's pause was filled by the
+    // first and it came out 20 s early.
+    [Trait("serves-spec", "SPEC-001")]
+    [SkippableFact]
+    public async Task A_split_keeps_a_second_tracks_pause_over_a_still_picture()
+    {
+        RequireBinaries();
+        var clip = await TwoTracksAsync("two.ts", 40, "select='lt(t,10)+gt(t,24)'", "aselect='lt(t,8)+gt(t,28)'");
+
+        var split = await SplitAsync(clip, new[] { 2 });
+
+        var last = split.Segments[^1].Path;
+        await InStepAsync(last);
+        await InStepAsync(last, "a:1");
+    }
+
+    // serves-spec: SPEC-001#I84 - T-449 repro: after a jump, a second track that comes back 14 s after the first came out 14 s early.
+    [Trait("serves-spec", "SPEC-001")]
+    [SkippableFact]
+    public async Task A_split_keeps_a_second_track_that_comes_back_late_after_a_jump()
+    {
+        RequireBinaries();
+        var first = await TwoTracksAsync("first.ts", 3, null, null);
+        var late = await TwoTracksAsync("late.ts", 24, null, "aselect='gt(t,14)'");
+        var clip = EndToEnd("jumped.ts", first, await MovedAsync(late, "moved.ts", "600"));
+
+        var split = await SplitAsync(clip, new[] { 2 });
+
+        var last = split.Segments[^1].Path;
+        LongestGap(await PictureAsync(last)).Should().BeLessThan(0.2, "the jump itself is still mended");
+        await InStepAsync(last);
+        await InStepAsync(last, "a:1");
+    }
+
+    // ----- a time two stretches of a restarted clock both have --------------------------------------------------------------
+
+    // serves-spec: SPEC-001#I94 - T-449 repro: a part written on its own was sought in the later stretch.
+    [Trait("serves-spec", "SPEC-001")]
+    [SkippableTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_part_at_a_time_two_stretches_share_is_written_from_the_first(bool toTheEnd)
+    {
+        RequireBinaries();
+        var first = await SourceAsync("first.ts", "mpegts", 12);
+        var second = await SourceAsync("second.ts", "mpegts", 12, pictureFilter: "negate");
+        var clip = EndToEnd("shared.ts", first, await MovedAsync(second, "later.ts", "6.25"));
+        var cuts = toTheEnd ? new[] { 9.0 } : new[] { 9.0, 10.2 };
+
+        var split = await SplitAtAsync(clip, cuts, selected: new[] { 2 });
+
+        var part = split.Segments.Single().Path;
+        var source = await PictureDataAsync(first);
+        var written = await PictureDataAsync(part);
+        source.Should().Contain(written[0], "the part starts in the first stretch, which holds its time first");
+        var times = await PictureAsync(part);
+        var length = times[^1] - times[0];
+        if (toTheEnd)
+        {
+            length.Should().BeGreaterThan(14, "the rest of the first stretch and all of the second");
+        }
+        else
+        {
+            length.Should().BeInRange(0.9, 1.5);
+        }
+    }
+
+    // ----- a program stream with no sound ------------------------------------------------------------------------------------
+
+    // serves-spec: SPEC-001#I84 - T-449 repro: ffmpeg mended the still, so a cut after it was refused as a jumping clock and the
+    // still's seconds were gone from the part that held it.
+    [Trait("serves-spec", "SPEC-001")]
+    [SkippableTheory]
+    [InlineData("dvd")]
+    [InlineData("mpeg")]
+    public async Task A_split_keeps_a_silent_program_streams_still(string format)
+    {
+        RequireBinaries();
+        var clip = await SilentAsync("still" + Extension(format), format, 30, "select='lt(t,3)+gt(t,17)'");
+
+        var before = await SplitAsync(clip, new[] { 2 }, into: "before");
+        LongestGap(await PictureAsync(before.Segments[^1].Path)).Should().BeApproximately(14, 0.3);
+
+        var after = await SplitAsync(clip, new[] { 10 }, into: "after");
+        after.Segments.Should().HaveCount(2);
+        LongestGap(await PictureAsync(after.Segments[0].Path)).Should().BeApproximately(14, 0.3);
+        after.Warnings.Should().NotContain(w => w.Contains("clock"));
+    }
+
+    // ----- a later stretch whose first keyframe states no decoding time -------------------------------------------------------
+
+    // serves-spec: SPEC-001#I84 - T-449 repro of the review's crafted file: a recording with no sound between two with it, the
+    // later ones muxed by ffmpeg's vob muxer.
+    [Trait("serves-spec", "SPEC-001")]
+    [SkippableFact]
+    public async Task A_split_of_vob_muxed_recordings_keeps_every_picture_in_its_place()
+    {
+        RequireBinaries();
+        var sounded = await SourceAsync("first.vob", "dvd", 9);
+        var silent = await SilentAsync("silent.vob", "dvd", 12);
+        var clip = EndToEnd(
+            "three.vob",
+            sounded,
+            await MovedAsync(silent, "middle.vob", "600", sound: false, muxer: "vob"),
+            await MovedAsync(sounded, "last.vob", "1200", muxer: "vob"));
+
+        var split = await SplitAsync(clip, new[] { 5 });
+
+        foreach (var part in split.Segments)
+        {
+            LongestGap(await PictureAsync(part.Path)).Should().BeLessThan(0.2, Path.GetFileName(part.Path));
+        }
+
+        await InStepAsync(split.Segments[^1].Path);
+    }
+
+    // ----- one damaged picture time ------------------------------------------------------------------------------------------
+
+    // serves-spec: SPEC-001#I93 - T-449 repro: ffmpeg acts on one damaged time and never undoes it, and the split said nothing.
+    [Trait("serves-spec", "SPEC-001")]
+    [SkippableTheory]
+    [InlineData(-3, 3)]
+    [InlineData(5, 5)]
+    public async Task A_damaged_picture_time_is_said(double shift, int seconds)
+    {
+        RequireBinaries();
+        var clip = await SourceAsync("damaged.ts", "mpegts", 12);
+        Damage(clip, picture: 125, shift);
+
+        var split = await SplitAsync(clip, new[] { 12 });
+
+        split.Warnings.Should().Contain(
+            $"Part 1 holds a damaged picture time, about 0:05 in: it may show one picture, with no sound, for about {seconds} s there.");
+        split.Warnings.Should().Contain(
+            $"The cuts after the damaged picture time about 0:05 in may fall about {seconds} s early.");
+        LongestGap(await PictureAsync(split.Segments[0].Path)).Should().BeGreaterThan(seconds - 0.5, "the break the warning is about");
+    }
+
+    // serves-spec: SPEC-001#I93 - a part written on its own after the damaged time is sought past it, and is not told of it.
+    [Trait("serves-spec", "SPEC-001")]
+    [SkippableFact]
+    public async Task A_part_sought_past_a_damaged_time_is_not_told_of_it()
+    {
+        RequireBinaries();
+        var clip = await SourceAsync("damaged.ts", "mpegts", 12);
+        Damage(clip, picture: 125, -3);
+
+        var split = await SplitAsync(clip, new[] { 12 }, selected: new[] { 2 });
+
+        split.Warnings.Should().NotContain(w => w.Contains("damaged"));
+        var times = await PictureAsync(split.Segments.Single().Path);
+        (times[^1] - times[0]).Should().BeInRange(4, 5.5, "from 7.2 s to the end");
+    }
+
     // ----- helpers ----------------------------------------------------------------------------------------------------------
 
     private void RequireBinaries()
@@ -346,29 +520,123 @@ public sealed class SplitBrokenClockIntegrationTests : IDisposable
     }
 
     /// <summary>Picture only, as <see cref="SourceAsync"/> makes it.</summary>
-    private async Task<string> SilentAsync(string name, string format, int seconds)
+    private async Task<string> SilentAsync(string name, string format, int seconds, string? pictureFilter = null)
+    {
+        var path = In(name);
+        var args = FfmpegArgs.ForFfmpeg().Raw("-y", "-loglevel", "error")
+            .Raw("-f", "lavfi", "-i", $"testsrc=duration={seconds}:size=320x240:rate=25");
+        if (pictureFilter is not null)
+        {
+            args.Raw("-vf", pictureFilter, "-fps_mode", "passthrough");
+        }
+
+        await MakeAsync(args
+            .Raw("-c:v", format == "mpegts" ? "libx264" : "mpeg2video", "-bf", format == "mpegts" ? "0" : "2", "-g", "15")
+            .Raw("-f", format).Output(path));
+        return path;
+    }
+
+    /// <summary>A transport stream as <see cref="SourceAsync"/> makes it, with a second sound track.</summary>
+    private async Task<string> TwoTracksAsync(
+        string name, int seconds, string? pictureFilter, string? secondSoundFilter)
     {
         var path = In(name);
         await MakeAsync(FfmpegArgs.ForFfmpeg().Raw("-y", "-loglevel", "error")
             .Raw("-f", "lavfi", "-i", $"testsrc=duration={seconds}:size=320x240:rate=25")
-            .Raw("-c:v", format == "mpegts" ? "libx264" : "mpeg2video", "-bf", format == "mpegts" ? "0" : "2", "-g", "15")
-            .Raw("-f", format).Output(path));
+            .Raw("-f", "lavfi", "-i", $"sine=frequency=440:sample_rate=48000:duration={seconds}")
+            .Raw("-f", "lavfi", "-i", $"sine=frequency=600:sample_rate=48000:duration={seconds}")
+            .Raw("-filter_complex", $"[0:v]{pictureFilter ?? "null"}[v];[2:a]{secondSoundFilter ?? "anull"}[b]")
+            .Raw("-map", "[v]", "-map", "1:a", "-map", "[b]", "-fps_mode", "passthrough")
+            .Raw("-c:v", "libx264", "-bf", "0", "-g", "15", "-c:a", "ac3", "-f", "mpegts").Output(path));
         return path;
     }
 
     /// <summary>
     /// A copy with its clock moved on by <paramref name="seconds"/>. A sound that starts late is looked for well into the file.
     /// </summary>
-    private async Task<string> MovedAsync(string path, string name, string seconds, bool sound = true)
+    private async Task<string> MovedAsync(string path, string name, string seconds, bool sound = true, string muxer = "dvd")
     {
         var moved = In(name);
         await MakeAsync(FfmpegArgs.ForFfmpeg().Raw("-y", "-loglevel", "error", "-analyzeduration", "40M", "-probesize", "100M")
             .Input(path).Raw("-map", "0:v").Raw(sound ? new[] { "-map", "0:a" } : Array.Empty<string>()).Raw("-c", "copy")
             .Raw(path.EndsWith(".ts", StringComparison.Ordinal) ? "-output_ts_offset" : "-muxpreload", seconds)
-            .Raw("-f", path.EndsWith(".ts", StringComparison.Ordinal) ? "mpegts" : "dvd")
+            .Raw("-f", path.EndsWith(".ts", StringComparison.Ordinal) ? "mpegts" : muxer)
             .Output(moved));
         return moved;
     }
+
+    /// <summary>Moves the times of one picture of a transport stream, by number, in the file's own bytes: a damaged time.</summary>
+    private static void Damage(string path, int picture, double seconds)
+    {
+        var bytes = File.ReadAllBytes(path);
+        var seen = -1;
+        for (var at = 0; at + 188 <= bytes.Length; at += 188)
+        {
+            if ((bytes[at + 1] & 0x40) == 0)
+            {
+                continue; // no PES packet starts here
+            }
+
+            var pes = at + 4 + ((bytes[at + 3] & 0x20) != 0 ? 1 + bytes[at + 4] : 0);
+            if (pes + 19 > at + 188 || bytes[pes] != 0 || bytes[pes + 1] != 0 || bytes[pes + 2] != 1
+                || (bytes[pes + 3] & 0xF0) != 0xE0 || ++seen != picture)
+            {
+                continue;
+            }
+
+            if ((bytes[pes + 7] & 0x80) != 0)
+            {
+                Shift(bytes, pes + 9, seconds);
+            }
+
+            if ((bytes[pes + 7] & 0x40) != 0)
+            {
+                Shift(bytes, pes + 14, seconds);
+            }
+
+            File.WriteAllBytes(path, bytes);
+            return;
+        }
+
+        throw new InvalidOperationException($"no picture {picture}");
+    }
+
+    /// <summary>Adds to one 33-bit 90 kHz time of a PES header.</summary>
+    private static void Shift(byte[] b, int at, double seconds)
+    {
+        var time = ((long)((b[at] >> 1) & 7) << 30) | ((long)b[at + 1] << 22) | ((long)(b[at + 2] >> 1) << 15)
+            | ((long)b[at + 3] << 7) | (long)(b[at + 4] >> 1);
+        time += (long)(seconds * 90000);
+        b[at] = (byte)((b[at] & 0xF1) | (int)(((time >> 30) & 7) << 1));
+        b[at + 1] = (byte)(time >> 22);
+        b[at + 2] = (byte)((((time >> 15) & 0x7F) << 1) | 1);
+        b[at + 3] = (byte)(time >> 7);
+        b[at + 4] = (byte)(((time & 0x7F) << 1) | 1);
+    }
+
+    /// <summary>A checksum of each picture packet's bytes, in the order stored.</summary>
+    private static async Task<IReadOnlyList<string>> PictureDataAsync(string path)
+    {
+        var args = FfmpegArgs.ForFfprobe().Raw("-v", "error", "-select_streams", "v:0", "-show_data_hash", "md5")
+            .Raw("-show_entries", "packet=data_hash", "-print_format", "json").Input(path);
+        using var json = JsonDocument.Parse(await new FfprobeRunner(Locator()).RunJsonAsync(args));
+        return json.RootElement.GetProperty("packets").EnumerateArray()
+            .Select(p => p.GetProperty("data_hash").GetString()!)
+            .ToList();
+    }
+
+    /// <summary>Splits at the first keyframe at or after each of those times, counted from the first keyframe.</summary>
+    private async Task<SplitResult> SplitAtAsync(string clip, double[] after, int[]? selected = null)
+    {
+        var probe = new MediaProbe(new FfprobeRunner(Locator()));
+        await probe.ProbeAsync(clip);
+        var keyframes = await probe.GetKeyframesAsync(clip);
+        var times = after.Select(s => keyframes.First(k => k >= keyframes[0] + TimeSpan.FromSeconds(s - 0.001))).ToArray();
+        return await new SplitEngine(new FfmpegRunner(Locator()), probe, new ErrorLogWriter(In("logs")))
+            .SplitAsync(new SplitRequest(clip, times, In("parts"), SelectedSegmentIndices: selected));
+    }
+
+    private static Task<IReadOnlyList<double>> SoundAsync(string path) => TimesAsync(path, "a:0");
 
     /// <summary>The files put end to end, byte for byte: each part keeps its own clock.</summary>
     private string EndToEnd(string name, params string[] parts)
@@ -440,10 +708,10 @@ public sealed class SplitBrokenClockIntegrationTests : IDisposable
     private static double LongestGap(IReadOnlyList<double> times) => times.Zip(times.Skip(1), (a, b) => b - a).Max();
 
     /// <summary>The picture and the sound of a part that holds the end of its clip end together, as the clip's do.</summary>
-    private static async Task InStepAsync(string part)
+    private static async Task InStepAsync(string part, string track = "a:0")
     {
         var picture = await PictureAsync(part);
-        var sound = await TimesAsync(part, "a:0");
-        Math.Abs(picture[^1] - sound[^1]).Should().BeLessThan(0.5, Path.GetFileName(part));
+        var sound = await TimesAsync(part, track);
+        Math.Abs(picture[^1] - sound[^1]).Should().BeLessThan(0.5, $"{Path.GetFileName(part)} {track}");
     }
 }
