@@ -20,6 +20,9 @@ namespace VideoSplitJoiner.App.Tests;
 /// direction is worse than none: it had a standing warning about two SPEC-008 invariants that were by
 /// then covered, and stayed silent about everything added since. This test recounts and compares, so the
 /// numbers can only be wrong deliberately.</para>
+///
+/// <para>The release's test step leaves this class out (T-428): its job is given no docs. A new test that reads the
+/// docs belongs here, or in the filter.</para>
 /// </summary>
 public sealed class SpecIndexFreshnessTests
 {

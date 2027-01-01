@@ -15,6 +15,9 @@ namespace VideoSplitJoiner.App.Tests;
 /// <c>RELEASE_PAT</c>; <c>publish</c> alone is, and it publishes only files that match the checksums
 /// <c>build</c> handed over, under a version it works out itself.
 ///
+/// <para>T-428: <c>build</c> is given no token for the private docs repository either, so it has no docs and its test
+/// step leaves out the one class that reads them.</para>
+///
 /// <para>The workflow cannot be run here (it needs the secrets, and a run publishes), so the two checksum
 /// scripts are read out of it and run by Windows PowerShell on stand-in files. The runner uses PowerShell 7.</para>
 /// </summary>
@@ -74,11 +77,11 @@ public sealed class ReleaseWorkflowTests : IDisposable
     public void Dispose() => Directory.Delete(_folder, recursive: true);
 
     /// <summary>
-    /// No job but <c>publish</c> reads a secret other than the docs token: named, by index, all at once, or handed to
-    /// a called workflow.
+    /// No job but <c>publish</c> reads a secret, and that one reads <c>RELEASE_PAT</c> alone: named, by index, all at
+    /// once, or handed to a called workflow.
     /// </summary>
     [Fact]
-    public void OnlyThePublishJobReadsTheReleaseToken()
+    public void OnlyThePublishJobReadsASecret()
     {
         var others = new List<string>();
         foreach (var file in Directory.EnumerateFiles(RepoPaths.Source(".github", "workflows"), "*.y*ml"))
@@ -91,8 +94,7 @@ public sealed class ReleaseWorkflowTests : IDisposable
                 .SelectMany(top => SecretsRead(top.Value).Select(read => $"{name}:{Text(top.Key)} {read}")));
         }
 
-        others.Where(o => !o.EndsWith(" secrets.DOCS_REPO_TOKEN") && o != "release.yml:publish secrets.RELEASE_PAT")
-            .Should().BeEmpty();
+        others.Where(o => o != "release.yml:publish secrets.RELEASE_PAT").Should().BeEmpty();
         others.Should().Contain("release.yml:publish secrets.RELEASE_PAT");
     }
 
@@ -116,6 +118,20 @@ public sealed class ReleaseWorkflowTests : IDisposable
         var steps = Steps("publish");
         StartsOrFetchesSomething.IsMatch(Value(steps[1], "run")).Should().BeFalse();
         OneWarning.IsMatch(Value(steps[3], "run")).Should().BeTrue("the last step only prints a warning");
+    }
+
+    /// <summary>
+    /// T-428 — the release runs every test but the class that checks the docs, which the build job does not have.
+    /// A local test run of a checkout with the docs still runs it.
+    /// </summary>
+    [Fact]
+    public void TheReleasesTestStepLeavesOutOnlyTheDocsChecks()
+    {
+        var tests = Steps("build").Single(s => Value(s, "run").StartsWith("dotnet test "));
+
+        Value(tests, "run").TrimEnd().Should().Be(
+            "dotnet test VideoSplitJoiner.sln -c Debug --nologo " +
+            $"--filter \"FullyQualifiedName!~{typeof(SpecIndexFreshnessTests).FullName}.\"");
     }
 
     [Fact]

@@ -6,9 +6,10 @@
 #     gh secret set RELEASE_PAT -R MrParkerZ7/project-video-spliter-joiner
 # Until it is set, the build still runs and the publish step is skipped (never a hard red).
 #
-# T-426: two jobs. `build` runs tools it downloads (FFmpeg, Inno Setup) as administrator, so it is never given
-# RELEASE_PAT. Only `publish` is: it has its own runner, checks nothing out, runs no downloaded tool and no test,
-# and publishes only files that match the checksums `build` handed over.
+# T-426: two jobs. `build` runs tools it downloads (FFmpeg, Inno Setup) as administrator, so it is given no repository
+# secret: not RELEASE_PAT, and (T-428) no token for the private docs repo, which it therefore does not check out. Only
+# `publish` is given one: it has its own runner, checks nothing out, runs no downloaded tool and no test, and
+# publishes only files that match the checksums `build` handed over.
 #
 # The local counterpart is `release-local`, which builds + publishes from a dev machine
 # using `gh` auth and needs no PAT at all. v1.0.0 was cut that way.
@@ -45,13 +46,6 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Check out the docs repo (docs layout v2)
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with:
-          repository: MrParkerZ7/project-video-spliter-joiner-documentation
-          path: docs
-          token: ${{ secrets.DOCS_REPO_TOKEN }}
-          persist-credentials: false
       - name: Resolve version
         id: ver
         shell: pwsh
@@ -89,13 +83,15 @@ jobs:
         shell: pwsh
         run: ./packaging/fetch-ffmpeg-shared.ps1
 
+      # T-428: every test but SpecIndexFreshnessTests, which reads the docs and checks them against themselves, not
+      # the app. This job has no docs; a local test run of a checkout with the docs still runs it.
       - name: Test (release gate)
         env:
           # Point the integration tests at what we just fetched, and make a missing binary a hard
           # FAILURE rather than a skip: on the release gate, "did not run" is not an acceptable pass.
           VSJ_FFMPEG_DIR: ${{ github.workspace }}/ffmpeg-shared
           VSJ_REQUIRE_FFMPEG: '1'
-        run: dotnet test VideoSplitJoiner.sln -c Debug --nologo
+        run: dotnet test VideoSplitJoiner.sln -c Debug --nologo --filter "FullyQualifiedName!~VideoSplitJoiner.App.Tests.SpecIndexFreshnessTests."
 
       - name: Package (self-contained exe + ffmpeg + portable zip)
         shell: pwsh
