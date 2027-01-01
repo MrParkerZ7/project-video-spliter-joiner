@@ -12,6 +12,14 @@ goal; `0.1.0` is the first end-to-end, shippable cut.
   carried before is out of support and gets no more security fixes. Nothing to install: the runtime still ships inside the app.
 
 ### Fixed
+- **A join no longer freezes a stretch of a `.ts`, `.mpg` or `.vob` and reports done.** A `.ts` whose clock goes back partway
+  through (stream segments put end to end) was joined with about half its pictures standing still, and a file whose clock
+  jumps ahead, picture and sound together, left one picture on screen for the whole jump. Both are now refused before the
+  join starts, with the way that works: split the file on the Split tab with a cut before that point and join the two parts.
+  Where a split would not mend it (a `.ts` that goes back by 10 seconds or less, or a jump in a `.ts` that also holds a
+  long still), the message says to join the separate files it was made from. A split of a `.ts` whose sound runs a little
+  past a jump now mends it. A picture that stands still while the sound runs on joins as before, for over an hour too
+  (such a `.mpg` or `.vob` was refused).
 - **A join no longer writes `.mpg` or `.vob` pictures at wrong times and reports done.** Where a file's clock goes back
   partway through (a second recording whose clock starts over, as a disc can hold), the joined video froze for a stretch.
   Such a join is now refused before it starts: split the file in two on the Split tab and join the two parts. An `.mpg` with an H.264 or

@@ -160,23 +160,24 @@ public sealed class MediaProbeKeyframeStoreTests : IDisposable
         runner.TotalCalls.Should().Be(0, "it is kept with the list");
     }
 
-    // T-445: where the picture's decoding time stops running on, and a picture with no time. One packet a word, "decode:shown";
+    // T-445: where the picture's decoding time stops running on (and the least it goes back, T-447), and a picture with no time. One packet a word, "decode:shown";
     // "-" leaves a time out. Only a step back of over 0.1 s, or one of over an hour ahead, that the next packet goes on from
     // is a clock started again: one damaged time is not.
     [Trait("serves-spec", "SPEC-004")]
     [Theory]
-    [InlineData("0:0 1:1 2:2", null, false)]
-    [InlineData("10:10 11:11 12:12 10.5:10.5 11.5:11.5", 2.0, false)]
-    [InlineData("1:1 2:2 1.95:1.95 2.05:2.05", null, false)]
-    [InlineData("0.5:0.5 0.8:0.8 0.5:0.5 0.54:0.54", 0.3, false)]
-    [InlineData("0:0 1:1 2:2 1:1 2.08:2.08 2.12:2.12", null, false)]
-    [InlineData("1:1 9000:9000 1.08:1.08 1.12:1.12", null, false)]
-    [InlineData("0:0 1:1 2:2 1:1", null, false)]
-    [InlineData("0.5:0.5 1.5:1.5 95444:95444 95445:95445", 1.0, false)]
-    [InlineData("0:0 1:1 900:900", null, false)]
-    [InlineData("0:0 -:- 2:2 1:1 1.04:1.04", 2.0, true)]
-    [InlineData("0:0 1:- 2:2", null, true)]
-    public async Task What_the_clock_does_is_read_with_the_list_and_kept(string packets, double? breaks, bool untimed)
+    [InlineData("0:0 1:1 2:2", null, null, false)]
+    [InlineData("10:10 11:11 12:12 10.5:10.5 11.5:11.5", 2.0, 1.5, false)]
+    [InlineData("1:1 2:2 1.95:1.95 2.05:2.05", null, null, false)]
+    [InlineData("0.5:0.5 0.8:0.8 0.5:0.5 0.54:0.54", 0.3, 0.3, false)]
+    [InlineData("0:0 1:1 2:2 1:1 2.08:2.08 2.12:2.12", null, null, false)]
+    [InlineData("1:1 9000:9000 1.08:1.08 1.12:1.12", null, null, false)]
+    [InlineData("0:0 1:1 2:2 1:1", null, null, false)]
+    [InlineData("0.5:0.5 1.5:1.5 95444:95444 95445:95445", 1.0, null, false)]
+    [InlineData("0:0 12:12 0.1:0.1 5:5 0.3:0.3 0.4:0.4", 12.0, 4.7, false)]  // two restarts: the shorter step back
+    [InlineData("0:0 1:1 900:900", null, null, false)]
+    [InlineData("0:0 -:- 2:2 1:1 1.04:1.04", 2.0, 1.0, true)]
+    [InlineData("0:0 1:- 2:2", null, null, true)]
+    public async Task What_the_clock_does_is_read_with_the_list_and_kept(string packets, double? breaks, double? back, bool untimed)
     {
         var json = "{\"packets\":[" + string.Join(",", packets.Split(' ').Select(p =>
         {
@@ -195,7 +196,7 @@ public sealed class MediaProbeKeyframeStoreTests : IDisposable
             return "{" + string.Join(",", fields) + "}";
         })) + "]}";
         var file = NewFile("a.vob");
-        var expected = new ClipClock(breaks is { } b ? Seconds(b) : null, untimed);
+        var expected = new ClipClock(breaks is { } b ? Seconds(b) : null, untimed, back is { } s ? Seconds(s) : null);
         var first = new MediaProbe(new ScanRunner { Packets = json, Duration = 1 }, Store());
         await first.ProbeAsync(file);
 
@@ -205,6 +206,195 @@ public sealed class MediaProbeKeyframeStoreTests : IDisposable
         var second = new MediaProbe(runner, Store());
         (await second.GetClipClockAsync(file)).Should().Be(expected);
     }
+
+    // T-447: a step ahead of the picture's decoding time is a jump where the sound jumps with it: a gap in the sound of over
+    // 10.5 s that leaves at most 9.5 s of the step with sound, which ffmpeg can mend. One time a word, for picture and sound.
+    [Trait("serves-spec", "SPEC-004")]
+    [Theory]
+    [InlineData("0 1 2 602 603", "0 1 2 602 603", 2.0, 600.0)]            // the sound jumps with the picture
+    [InlineData("0 1 2 602 603", "0 1 2 2.9 601.2 602 603", 2.0, 600.0)]  // sound stored a little apart from its pictures
+    [InlineData("0 1 2 22 23", "0 5 10 15 20 23", null, null)]            // it runs on: a picture that stands still
+    [InlineData("0 1 2 602 603", "", null, null)]                         // no sound: nothing tells
+    [InlineData("0 1 2 602 603", "0 1 2", null, null)]                    // the sound ended before the step
+    [InlineData("0 1 2 602 603", "602 603", null, null)]                  // it starts after the step
+    [InlineData("0 1 2 12 13", "0 1 2 12 13", null, null)]                // 10 s is a running clock still
+    [InlineData("0 1 2 3700 3701", "0 1 2 3700 3701", null, null)]        // over an hour: a clock that started again
+    [InlineData("0 30 31 631 632", "0 5 10 15 20 25 30 31 631 632", 31.0, 600.0)] // past a still, to the jump
+    [InlineData("0 1 2 602 603", "0 1 2 3 4 5 602 603", 2.0, 600.0)]      // the sound runs on a little past its picture
+    [InlineData("0 1 2 602 603", "0 1 2 598 600 601 602 603", 2.0, 600.0)] // and the later one runs a little ahead
+    [InlineData("0 1 2 22 23", "0 1 2 8 14 20 22 23", null, null)]        // short gaps in the sound under a still
+    [InlineData("0 1 2 16 17", "0 1 2 3 4 5 6 14 16 17", null, null)]     // a sound gap ffmpeg cannot mend (8 of 14 s)
+    [InlineData("0 1 2 32 33", "0 1 2 18 19 20 32 33", null, null)]       // one that leaves too much of the step with sound
+    [InlineData("0 1 2 14 15", "0 1 2 13.5 14 15", 2.0, 12.0)]            // one it can: 11.5 of 12 s
+    public async Task A_step_ahead_the_sound_takes_too_is_a_jump(string picture, string sound, double? from, double? length)
+    {
+        var runner = new ScanRunner
+        {
+            Container = "mpegts",
+            Duration = 1,
+            Packets = Packets(Numbers(picture)),
+            Sound = Packets(Numbers(sound)),
+        };
+        var file = NewFile("a.ts");
+        var first = new MediaProbe(runner, Store());
+        await first.ProbeAsync(file);
+
+        var jump = await first.GetClockJumpAsync(file);
+
+        jump.Should().Be(from is { } f ? new ClockJump(Seconds(f), Seconds(length!.Value), Seconds(length.Value)) : null);
+    }
+
+    // T-447: a short H.264 program stream has no keyframe with a time, so the frame scan lists them; the long steps the
+    // packets told are kept all the same.
+    [Trait("serves-spec", "SPEC-004")]
+    [Fact]
+    public async Task A_jump_is_found_where_the_frame_scan_lists_the_keyframes()
+    {
+        var runner = new ScanRunner
+        {
+            Duration = 1,
+            Packets = Packets(Numbers("0 1 2 602 603")).Replace("K__", "___"),
+            Sound = Packets(Numbers("0 1 2 602 603")),
+        };
+        var file = NewFile("a.mpg");
+        var probe = new MediaProbe(runner, Store());
+        await probe.ProbeAsync(file);
+
+        (await probe.GetClockJumpAsync(file)).Should().Be(new ClockJump(Seconds(2), Seconds(600), Seconds(600)));
+        probe.LastScanPath.Should().Be(KeyframeScanPath.Frames);
+    }
+
+    // T-447: the sound is read only where the picture has a long step.
+    [Trait("serves-spec", "SPEC-004")]
+    [Fact]
+    public async Task A_running_clock_reads_no_sound()
+    {
+        var runner = new ScanRunner { Container = "mpegts", Duration = 8 };
+        var file = NewFile("a.ts");
+        var probe = new MediaProbe(runner, Store());
+        await probe.ProbeAsync(file);
+        await probe.GetKeyframesAsync(file);
+        var read = runner.PacketCalls;
+
+        (await probe.GetClockJumpAsync(file)).Should().BeNull();
+
+        runner.PacketCalls.Should().Be(read);
+    }
+
+    // T-447: a step ahead of over an hour the sound runs through is a still picture, not a clock that started again; a step
+    // back after it still is one.
+    [Trait("serves-spec", "SPEC-004")]
+    [Theory]
+    [InlineData("0 1 3700 3701", null, null)]
+    [InlineData("0 1 3700 3701 3690 3691", 3701.0, 11.0)]
+    public async Task A_still_of_over_an_hour_with_sound_is_no_break(string picture, double? breaks, double? back)
+    {
+        var runner = new ScanRunner
+        {
+            Container = "mpegts",
+            Duration = 1,
+            Packets = Packets(Numbers(picture)),
+            Sound = Packets(Numbers("0 1 900 1800 2700 3600 3700 3701")),
+        };
+        var file = NewFile("a.ts");
+        var probe = new MediaProbe(runner, Store());
+        await probe.ProbeAsync(file);
+
+        (await probe.GetClipClockAsync(file)).Should().Be(
+            new ClipClock(breaks is { } b ? Seconds(b) : null, false, back is { } s ? Seconds(s) : null));
+    }
+
+    // T-447: a jump whose sound runs on a little past the picture is no still picture for the split's clock limit either.
+    [Trait("serves-spec", "SPEC-004")]
+    [Fact]
+    public async Task A_jump_whose_sound_overhangs_is_not_the_longest_still()
+    {
+        var runner = new ScanRunner
+        {
+            Container = "mpegts",
+            Duration = 1,
+            Packets = Packets(Numbers("0 1 2 602 603")),
+            Sound = Packets(Numbers("0 1 2 3 3.5 600 602 603")),
+        };
+        var file = NewFile("a.ts");
+        var probe = new MediaProbe(runner, Store());
+        await probe.ProbeAsync(file);
+
+        (await probe.GetLongestStillAsync(file, withSound: true)).Should().Be(TimeSpan.Zero);
+    }
+
+    // T-447: where a file holds a long step that is no jump, the split keeps its longest one with sound inside, the jump among
+    // them, as before: a lower limit moves the picture and not the sound.
+    [Trait("serves-spec", "SPEC-004")]
+    [Fact]
+    public async Task A_jump_beside_a_still_is_still_the_longest_step_for_the_split()
+    {
+        var runner = new ScanRunner
+        {
+            Container = "mpegts",
+            Duration = 1,
+            Packets = Packets(Numbers("0 20 21 46 47")),
+            Sound = Packets(Numbers("0 5 10 15 20 21 22 23 24 25 46 47")),
+        };
+        var file = NewFile("a.ts");
+        var probe = new MediaProbe(runner, Store());
+        await probe.ProbeAsync(file);
+
+        (await probe.GetLongestStillAsync(file, withSound: true)).Should().Be(Seconds(25));
+    }
+
+    // T-447: the first jump is named, and the shortest of all of them told, which a split's clock limit is held against.
+    [Trait("serves-spec", "SPEC-004")]
+    [Fact]
+    public async Task Of_several_jumps_the_first_is_given_with_the_shortest_length()
+    {
+        var times = Packets(Numbers("0 1 2 602 603 633 634"));
+        var runner = new ScanRunner { Container = "mpegts", Duration = 1, Packets = times, Sound = times };
+        var file = NewFile("a.ts");
+        var probe = new MediaProbe(runner, Store());
+        await probe.ProbeAsync(file);
+
+        (await probe.GetClockJumpAsync(file)).Should().Be(new ClockJump(Seconds(2), Seconds(600), Seconds(30)));
+    }
+
+    // T-447: where the sound cannot be read, no jump is told, and a step ahead of over an hour stays a break.
+    [Trait("serves-spec", "SPEC-004")]
+    [Fact]
+    public async Task A_sound_read_that_fails_tells_of_no_jump_and_keeps_the_break()
+    {
+        var runner = new ScanRunner
+        {
+            Container = "mpegts",
+            Duration = 1,
+            Packets = Packets(Numbers("0 1 2 602 603 7000 7001")),
+            SoundFails = true,
+        };
+        var file = NewFile("a.ts");
+        var probe = new MediaProbe(runner, Store());
+        await probe.ProbeAsync(file);
+
+        (await probe.GetClockJumpAsync(file)).Should().BeNull();
+        (await probe.GetClipClockAsync(file))!.BreaksAfter.Should().Be(Seconds(603));
+    }
+
+    // T-445, T-447: where the packet query gives nothing and the frame scan lists the keyframes, no clock or jump is told.
+    [Trait("serves-spec", "SPEC-004")]
+    [Fact]
+    public async Task A_scan_that_read_no_packets_tells_of_no_clock()
+    {
+        var file = NewFile("a.ts");
+        var probe = new MediaProbe(new ScanRunner { Container = "mpegts", Duration = 1, PacketsFail = true }, Store());
+        await probe.ProbeAsync(file);
+
+        (await probe.GetClipClockAsync(file)).Should().BeNull();
+        (await probe.GetClockJumpAsync(file)).Should().BeNull();
+        probe.LastScanPath.Should().Be(KeyframeScanPath.Frames);
+    }
+
+    private static double[] Numbers(string words) =>
+        words.Split(' ', StringSplitOptions.RemoveEmptyEntries)
+            .Select(w => double.Parse(w, System.Globalization.CultureInfo.InvariantCulture))
+            .ToArray();
 
     // ---- what is not kept -------------------------------------------------------------------
 
@@ -355,6 +545,7 @@ public sealed class MediaProbeKeyframeStoreTests : IDisposable
     [InlineData("""{"v":1,"k":[20000000,0],"s":[]}""")]         // out of order
     [InlineData("""{"v":1,"k":[0,0],"s":[]}""")]                // not distinct
     [InlineData("""{"v":1,"k":[0,20000000],"s":[0]}""")]        // half a point
+    [InlineData("""{"v":1,"k":[0,20000000],"s":[],"b":[1]}""")] // half a clock break
     [InlineData("""{"v":1,"k":[0,20000000],"s":[5,0,5,0]}""")]  // points out of order
     [InlineData("""{"v":1,"k":[0,20000000]}""")]
     [InlineData("null")]
@@ -741,6 +932,11 @@ public sealed class MediaProbeKeyframeStoreTests : IDisposable
 
         public bool NoFrames { get; init; }
 
+        /// <summary>The answer to a packet query of the sound tracks.</summary>
+        public string Sound { get; init; } = NoPackets;
+
+        public bool SoundFails { get; init; }
+
         public int MetadataCalls => Volatile.Read(ref _metadata);
 
         public int PacketCalls => Volatile.Read(ref _packets);
@@ -757,6 +953,14 @@ public sealed class MediaProbeKeyframeStoreTests : IDisposable
                     ? string.Create(System.Globalization.CultureInfo.InvariantCulture, $"{Container}\",\"start_time\":\"{start:0.000000}")
                     : Container;
                 return Task.FromResult(ProbeCountingFfprobeRunner.MetadataJson(Duration).Replace("mov,mp4,m4a,3gp,3g2,mj2", format));
+            }
+
+            if (list.Contains("a"))
+            {
+                Interlocked.Increment(ref _packets);
+                return SoundFails
+                    ? Task.FromException<string>(new FfprobeException(1, new[] { "no sound" }))
+                    : Task.FromResult(Sound);
             }
 
             if (list.Contains("-show_packets"))

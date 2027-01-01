@@ -607,8 +607,8 @@ public sealed class MediaProbe : IMediaProbe, IReadLengthProbe, IVideoFrameProbe
 
         IReadOnlyList<KeyframeSeekPoint> seekPoints = Array.Empty<KeyframeSeekPoint>();
         TimeSpan? copyStart = null; // only packets tell: a sample table is read for a file of one edit, whose times only go up
-        IReadOnlyList<DecodingStep>? longSteps = null; // only packets tell: asked of a transport stream, which has no sample table
-        ClipClock? clock = null; // only packets tell: asked of a program stream, which has no sample table
+        IReadOnlyList<DecodingStep>? longSteps = null; // only packets tell: asked of transport and program streams, which have no sample table
+        ScanClock? clock = null; // only packets tell: asked of transport and program streams, which have no sample table
         var packetQueryFailed = false;
 
         // Then (T-031): read keyframe PACKETS at the demux level — no frame decoding, so the
@@ -623,14 +623,15 @@ public sealed class MediaProbe : IMediaProbe, IReadLengthProbe, IVideoFrameProbe
                 try
                 {
                     var packets = await ScanKeyframesFromPacketsAsync(path, abandoned).ConfigureAwait(false);
-                    clock = packets.Clock; // T-445: kept where no keyframe has a time and the frame scan lists them
+                    // T-445, T-447: kept where no keyframe has a time and the frame scan lists them.
+                    clock = packets.Clock;
+                    longSteps = packets.LongSteps;
                     if (packets.Keyframes.Count > 0)
                     {
                         LastScanPath = KeyframeScanPath.Packets;
                         result = packets.Keyframes;
                         seekPoints = packets.SeekPoints;
                         copyStart = packets.CopyStart;
-                        longSteps = packets.LongSteps;
                     }
                 }
                 catch (FfprobeException)
@@ -834,26 +835,18 @@ public sealed class MediaProbe : IMediaProbe, IReadLengthProbe, IVideoFrameProbe
                 return steps[0].Length;
             }
 
-            var args = FfmpegArgs.ForFfprobe()
-                .Raw("-select_streams", "a:0", "-show_entries", "packet=dts_time", "-print_format", "json")
-                .Input(path);
-            var root = JsonDeserialize<FfprobePacketsRoot>(await _ffprobe.RunJsonAsync(args, ct).ConfigureAwait(false));
-            var sound = new List<TimeSpan>();
-            foreach (var p in root?.Packets ?? Enumerable.Empty<FfprobePacket>())
+            var sound = await SoundDecodingTimesAsync(path, ct).ConfigureAwait(false);
+
+            // T-447: where every long step is a jump, a split reads the file at ffmpeg's own limit, which mends them all. A file
+            // with any other long step keeps its longest one with sound inside: a lower limit moves picture and not sound.
+            if (steps.All(step => SoundJumps(sound, step)))
             {
-                if (TryParseSeconds(p.DtsTime, out var time))
-                {
-                    sound.Add(time);
-                }
+                return TimeSpan.Zero;
             }
 
-            sound.Sort();
             foreach (var step in steps)
             {
-                // The first sound a second or more into the step, still a second or more short of its end.
-                var i = sound.BinarySearch(step.From + SoundMargin);
-                i = i < 0 ? ~i : i;
-                if (i < sound.Count && sound[i] <= step.From + step.Length - SoundMargin)
+                if (SoundInside(sound, step))
                 {
                     return step.Length;
                 }
@@ -865,6 +858,83 @@ public sealed class MediaProbe : IMediaProbe, IReadLengthProbe, IVideoFrameProbe
         {
             return null;
         }
+    }
+
+    /// <inheritdoc />
+    public async Task<ClockJump?> GetClockJumpAsync(string path, CancellationToken ct = default)
+    {
+        try
+        {
+            var steps = (await ScanAsync(path, ct).ConfigureAwait(false)).LongSteps;
+            if (steps is null || steps.Count == 0)
+            {
+                return null; // the sound is read only where the picture has a long step
+            }
+
+            var sound = await SoundDecodingTimesAsync(path, ct).ConfigureAwait(false);
+            var jumps = steps.Where(step => SoundJumps(sound, step)).ToList();
+            return jumps.Count == 0 ? null : new ClockJump(jumps[0].From, jumps[0].Length, jumps.Min(step => step.Length));
+        }
+        catch (Exception ex) when (ex is FfprobeException or JsonException or IOException)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// The decoding times of the packets of every sound track, in order (T-447): a track that ends early leaves another to run
+    /// on through a still picture.
+    /// </summary>
+    private async Task<List<TimeSpan>> SoundDecodingTimesAsync(string path, CancellationToken ct)
+    {
+        var args = FfmpegArgs.ForFfprobe()
+            .Raw("-select_streams", "a", "-show_entries", "packet=dts_time", "-print_format", "json")
+            .Input(path);
+        var root = JsonDeserialize<FfprobePacketsRoot>(await _ffprobe.RunJsonAsync(args, ct).ConfigureAwait(false));
+        var sound = new List<TimeSpan>();
+        foreach (var p in root?.Packets ?? Enumerable.Empty<FfprobePacket>())
+        {
+            if (TryParseSeconds(p.DtsTime, out var time))
+            {
+                sound.Add(time);
+            }
+        }
+
+        sound.Sort();
+        return sound;
+    }
+
+    /// <summary>A sound packet lies a second or more inside <paramref name="step"/>, still a second or more short of its end.</summary>
+    private static bool SoundInside(List<TimeSpan> sound, DecodingStep step)
+    {
+        var i = sound.BinarySearch(step.From + SoundMargin);
+        i = i < 0 ? ~i : i;
+        return i < sound.Count && sound[i] <= step.From + step.Length - SoundMargin;
+    }
+
+    /// <summary>
+    /// True where the sound has a gap, from one of its packets to the next, that ffmpeg mends with the picture's
+    /// <paramref name="step"/> (T-447): over its clock limit (<see cref="JumpedSound"/>), with no more of the step left with
+    /// sound than that limit (<see cref="SoundLeft"/>). Measured: a step mended otherwise puts picture and sound out of step.
+    /// The sound of a still picture runs on, and a track that ends before the step, or starts after it, leaves no such gap;
+    /// one that runs on a little past the picture, or ahead of it, as a recording's tracks can, still leaves one.
+    /// </summary>
+    private static bool SoundJumps(List<TimeSpan> sound, DecodingStep step)
+    {
+        var end = step.From + step.Length;
+        var i = sound.BinarySearch(step.From);
+        i = i < 0 ? ~i : i;
+        for (var next = Math.Max(i, 1); next < sound.Count && sound[next - 1] < end; next++)
+        {
+            var from = sound[next - 1] > step.From ? sound[next - 1] : step.From;
+            var to = sound[next] < end ? sound[next] : end;
+            if (to - from >= JumpedSound && step.Length - (to - from) <= SoundLeft)
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /// <inheritdoc />
@@ -914,6 +984,12 @@ public sealed class MediaProbe : IMediaProbe, IReadLengthProbe, IVideoFrameProbe
     /// <summary>How far inside a step the sound is looked for: sound is stored a little apart from the picture of its time.</summary>
     private static readonly TimeSpan SoundMargin = TimeSpan.FromSeconds(1);
 
+    /// <summary>The shortest gap in the sound that is a clock jumping (T-447): over ffmpeg's clock limit, with a little to spare.</summary>
+    private static readonly TimeSpan JumpedSound = ShortStep + TimeSpan.FromSeconds(0.5);
+
+    /// <summary>The most of a jumped step that may still hold sound (T-447): under that limit, with a little to spare.</summary>
+    private static readonly TimeSpan SoundLeft = ShortStep - TimeSpan.FromSeconds(0.5);
+
     /// <summary>
     /// The steps forward from one picture packet's decoding time to the next one's that are over <see cref="ShortStep"/> (T-376), those
     /// over <see cref="LongestStill"/> left out: a clock that goes back reads as a step of about 26 hours, the 33-bit clock wrapped round.
@@ -944,20 +1020,21 @@ public sealed class MediaProbe : IMediaProbe, IReadLengthProbe, IVideoFrameProbe
     private static readonly TimeSpan ClockBack = TimeSpan.FromMilliseconds(100);
 
     /// <summary>
-    /// T-445: where the picture's decoding time stops running on (<see cref="ClipClock.BreaksAfter"/>), and whether any picture
-    /// has no presentation time. libavformat takes a clock that goes back far below the file's start for the 33-bit one wrapped
-    /// round, so such a restart reads as a step of about 26 hours forward: one over <see cref="LongestStill"/> counts too. The
-    /// next time must go on from the new one: a single damaged time, after which the old clock runs on, is no restart.
+    /// T-445, T-447: every place the picture's decoding time stops running on, and whether any picture has no presentation time.
+    /// libavformat takes a clock that goes back far below the file's start for the 33-bit one wrapped round, so such a restart
+    /// reads as a step of about 26 hours forward: one over <see cref="LongestStill"/> counts too. The next time must go on from
+    /// the new one: a single damaged time, after which the old clock runs on, is no break.
     /// </summary>
-    private static ClipClock Clock(FfprobePacketsRoot? root)
+    private static ScanClock Clock(FfprobePacketsRoot? root)
     {
-        TimeSpan? first = null, last = null, breaks = null;
+        TimeSpan? first = null, last = null;
+        var breaks = new List<DecodingStep>();
         var untimed = false;
-        var off = false; // the time before this one did not run on from the last that did
+        TimeSpan? off = null; // the first time that did not run on from the last that did, while the one before this did not
         foreach (var p in root?.Packets ?? Enumerable.Empty<FfprobePacket>())
         {
             untimed |= !TryParseSeconds(p.PtsTime, out _);
-            if (breaks is not null || !TryParseSeconds(p.DtsTime, out var decoded))
+            if (!TryParseSeconds(p.DtsTime, out var decoded))
             {
                 continue;
             }
@@ -965,25 +1042,53 @@ public sealed class MediaProbe : IMediaProbe, IReadLengthProbe, IVideoFrameProbe
             first ??= decoded;
             if (last is { } previous && (previous - decoded > ClockBack || decoded - previous > LongestStill))
             {
-                if (off)
+                if (off is not { } moved)
                 {
-                    breaks = previous - first.Value;
+                    off = decoded;
+                    continue;
                 }
 
-                off = true;
-                continue;
+                breaks.Add(new DecodingStep(previous, moved - previous));
             }
 
-            off = false;
+            off = null;
             last = decoded;
         }
 
-        return new ClipClock(breaks, untimed);
+        return new ScanClock(first ?? TimeSpan.Zero, breaks, untimed);
     }
 
     /// <inheritdoc />
-    public async Task<ClipClock?> GetClipClockAsync(string path, CancellationToken ct = default) =>
-        (await ScanAsync(path, ct).ConfigureAwait(false)).Clock;
+    public async Task<ClipClock?> GetClipClockAsync(string path, CancellationToken ct = default)
+    {
+        if ((await ScanAsync(path, ct).ConfigureAwait(false)).Clock is not { } clock)
+        {
+            return null;
+        }
+
+        var breaks = clock.Breaks;
+        if (breaks.Any(b => b.Length > TimeSpan.Zero))
+        {
+            // T-447: a step ahead the sound runs through is a picture that stands still for over an hour, and no break.
+            var sound = new List<TimeSpan>();
+            try
+            {
+                sound = await SoundDecodingTimesAsync(path, ct).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is FfprobeException or JsonException or IOException)
+            {
+                // Nothing tells: the step stays a break.
+            }
+
+            breaks = breaks.Where(b => b.Length < TimeSpan.Zero || !SoundInside(sound, b) || SoundJumps(sound, b)).ToList();
+        }
+
+        var back = breaks.Where(b => b.Length < TimeSpan.Zero).Select(b => b.Length.Duration()).ToList();
+        return new ClipClock(
+            breaks.Count > 0 ? breaks[0].From - clock.First : null,
+            clock.UntimedPictures,
+            back.Count > 0 ? back.Min() : null);
+    }
 
     /// <summary>
     /// The first presentation time in the file from its first keyframe packet on (T-340): what ffmpeg's segment muxer counts from. A stream

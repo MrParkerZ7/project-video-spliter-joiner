@@ -267,7 +267,8 @@ public sealed class JoinEngine : IJoinEngine
                 }));
             }
 
-            // T-445: a program stream's clock and untimed pictures would be written at wrong times, with the join reported done.
+            // T-445, T-447: a stream's broken clock and a program stream's untimed pictures would be written at wrong times, with
+            // the join reported done.
             // Read from all its packets, so asked after the cheaper refusals.
             var mistimed = await MistimedAsync(req.InputPaths, clips, outFull, status, ct).ConfigureAwait(false);
             if (mistimed.Count > 0)
@@ -431,9 +432,10 @@ public sealed class JoinEngine : IJoinEngine
     }
 
     /// <summary>
-    /// T-445 (SPEC-003 I56, I57): why the join would write a program stream's pictures at wrong times; empty where it would not.
-    /// A clock that starts again partway puts what follows on top of what went before, whatever the output. A picture with no
-    /// time, which ffmpeg works out for MPEG-1 and MPEG-2 video only, loses its place where pictures are reordered, unless
+    /// T-445, T-447 (SPEC-003 I56-I58): why the join would write a program or transport stream's pictures at wrong times; empty
+    /// where it would not. A clock that starts again partway puts what follows on top of what went before, and one that jumps
+    /// ahead, the sound with it, leaves one picture on screen for the jump, whatever the output. A program stream's picture with
+    /// no time, which ffmpeg works out for MPEG-1 and MPEG-2 video only, loses its place where pictures are reordered, unless
     /// the output holds pictures with no time as the clip does (<see cref="HoldsUntimedPictures"/>). A clip whose packets cannot
     /// be read is left to ffmpeg.
     /// </summary>
@@ -451,7 +453,9 @@ public sealed class JoinEngine : IJoinEngine
 
         for (var i = 0; i < inputPaths.Count; i++)
         {
-            if (!IsProgramStream(inputPaths[i], clips[i]) || MainPicture(clips[i]) is not { } picture)
+            var programStream = IsProgramStream(inputPaths[i], clips[i]);
+            if (!(programStream || SplitArgsBuilder.IsTransportStreamContainer(clips[i].Container))
+                || MainPicture(clips[i]) is not { } picture)
             {
                 continue;
             }
@@ -460,13 +464,21 @@ public sealed class JoinEngine : IJoinEngine
             status?.Report(new OperationStatus("Checking compatibility", $"clip {i + 1} of {inputPaths.Count}"));
 
             ClipClock? clock;
+            ClockJump? jump = null;
             var canCut = false; // the Split tab cuts only at a keyframe with a time, and not at the first
+            TimeSpan? allowed = null; // the step a split of the file lets its clock take, where over ffmpeg's own limit
             try
             {
                 clock = await _clocks.GetClipClockAsync(inputPaths[i], ct).ConfigureAwait(false);
-                if (clock?.BreaksAfter is not null)
+                jump = await _clocks.GetClockJumpAsync(inputPaths[i], ct).ConfigureAwait(false);
+                var breakAt = clock?.BreaksAfter is { } into ? clips[i].StartTime + into : jump?.From;
+                if (breakAt is { } at)
                 {
-                    canCut = (await _probe.GetKeyframesAsync(inputPaths[i], ct).ConfigureAwait(false)).Count > 1;
+                    // Only a cut before the break works: after it, the split finds none of its planned times.
+                    var keyframes = await _probe.GetKeyframesAsync(inputPaths[i], ct).ConfigureAwait(false);
+                    canCut = keyframes.Count > 1 && keyframes[1] < at;
+                    allowed = await SplitEngine.ClockStepAsync(_probe as IHeadKeyframeProbe, inputPaths[i], clips[i], ct)
+                        .ConfigureAwait(false);
                 }
             }
             catch (FfprobeException)
@@ -474,12 +486,24 @@ public sealed class JoinEngine : IJoinEngine
                 continue;
             }
 
+            // Where the split allows a long step, for a still picture elsewhere, only a jump well over it is mended: its
+            // sound's gap too must be over that step, and up to a limit's worth of the jump may hold sound (measured).
+            var jumpsMended = jump is null || allowed is not { } limit || jump.Shortest > limit + MendedStep;
             if (clock?.BreaksAfter is { } after)
             {
-                found.Add(new Mismatch("clock_restart", ClockRestartRefusal(i + 1, inputPaths[i], after, canCut)));
+                // In a transport stream ffmpeg, reading it for a split, mends a step back only over its limit (measured).
+                var splitHelps = programStream
+                    || (jumpsMended && (clock.ShortestStepBack is not { } step || step > (allowed ?? MendedStep)));
+                found.Add(new Mismatch(
+                    "clock_restart", ClockRestartRefusal(i + 1, inputPaths[i], after, programStream, splitHelps, canCut)));
+            }
+            else if (jump is not null)
+            {
+                found.Add(new Mismatch(
+                    "clock_jump", ClockJumpRefusal(i + 1, inputPaths[i], jump, clips[i].StartTime, jumpsMended, canCut)));
             }
 
-            if (clock is { UntimedPictures: true } && picture is { VideoDelay: > 0 }
+            if (programStream && clock is { UntimedPictures: true } && picture is { VideoDelay: > 0 }
                 && picture.CodecName is not ("mpeg1video" or "mpeg2video")
                 && !HoldsUntimedPictures(outFull, picture.CodecName))
             {
@@ -509,20 +533,50 @@ public sealed class JoinEngine : IJoinEngine
             _ => false,
         };
 
+    /// <summary>The step of a clock ffmpeg takes for running: a larger one it mends where it reads a file itself.</summary>
+    private static readonly TimeSpan MendedStep = TimeSpan.FromSeconds(10);
+
     /// <summary>
-    /// T-445: why a clip whose clock starts again is refused, and the way that works: a split of the file writes its times
-    /// as one running clock, so its parts join. Where <paramref name="canCut"/> is false (a short file of H.264, whose
-    /// keyframes mostly have no time) the Split tab has nowhere to cut, and that is said.
+    /// T-445, T-447: why a clip whose clock starts again is refused, and the way that works: a split of the file with a cut
+    /// before that point writes its times as one running clock, so its parts join. Where <paramref name="canCut"/> is false (no
+    /// keyframe there, as in a short file of H.264, whose keyframes mostly have no time) the Split tab has nowhere to cut, and
+    /// that is said. Where <paramref name="splitHelps"/> is false (a transport stream whose clock goes back somewhere by no
+    /// more than the step a split allows, 10 s unless a still picture raises it, or that holds a jump it would keep) the
+    /// parts keep a still stretch, so no split is named.
     /// </summary>
-    private static string ClockRestartRefusal(int clip, string path, TimeSpan after, bool canCut)
+    private static string ClockRestartRefusal(
+        int clip, string path, TimeSpan after, bool programStream, bool splitHelps, bool canCut)
     {
-        var at = MediaFormat.FormatDuration(TimeSpan.FromSeconds(Math.Round(after.TotalSeconds)));
-        return $"Clip {clip} ('{Path.GetFileName(path)}') holds a clock that starts again about {at} in, as a disc can at a title "
-            + "or cell boundary: joined as it is, the pictures after that point would be written at wrong times. "
-            + (canCut
-                ? "To join: split that file in two on the Split tab, and join the two parts in its place."
-                : "It cannot be joined: the Split tab finds no place to cut it.");
+        var cause = programStream ? "as a disc can at a title or cell boundary" : "as stream segments put end to end can";
+        var way = ClockBreakWay(splitHelps, canCut);
+        return $"Clip {clip} ('{Path.GetFileName(path)}') holds a clock that starts again about {RoundedTime(after)} in, {cause}: "
+            + "joined as it is, the pictures after that point would be written at wrong times. " + way;
     }
+
+    /// <summary>The way to join a clip whose clock breaks, as the end of its refusal (T-445, T-447).</summary>
+    private static string ClockBreakWay(bool splitHelps, bool canCut) =>
+        !splitHelps
+            ? "It cannot be joined as it is, and a split would not mend its clock. Where it was put together from separate "
+                + "files, join those in its place."
+            : canCut
+                ? "To join: split that file in two on the Split tab with a cut before that point, and join the two parts in its place."
+                : "It cannot be joined: the Split tab finds no place to cut it before that point.";
+
+    /// <summary>
+    /// T-447: why a clip whose clock jumps ahead, the sound with it, is refused. The way that works is a split with a cut
+    /// before the jump: the part that holds it is read as one running clock.
+    /// </summary>
+    private static string ClockJumpRefusal(
+        int clip, string path, ClockJump jump, TimeSpan fileStart, bool splitHelps, bool canCut)
+    {
+        var into = jump.From > fileStart ? jump.From - fileStart : TimeSpan.Zero;
+        return $"Clip {clip} ('{Path.GetFileName(path)}') holds a clock that jumps {RoundedTime(jump.Length)} ahead about "
+            + $"{RoundedTime(into)} in, picture and sound together, as recordings put end to end can: joined as it is, one "
+            + "picture would stay on screen for that long. " + ClockBreakWay(splitHelps, canCut);
+    }
+
+    private static string RoundedTime(TimeSpan time) =>
+        MediaFormat.FormatDuration(TimeSpan.FromSeconds(Math.Round(time.TotalSeconds)));
 
     /// <summary>
     /// An MPEG program stream: it starts with a pack header (<see cref="ProgramStream"/>), or ffprobe reads it as one, as a

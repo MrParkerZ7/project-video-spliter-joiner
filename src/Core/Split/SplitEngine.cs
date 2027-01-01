@@ -294,7 +294,7 @@ public sealed class SplitEngine : ISplitEngine
                 warnings.Add(cutShort);
             }
 
-            var clockStep = await ClockStepAsync(req.InputPath, ok.Info, ct).ConfigureAwait(false);
+            var clockStep = await ClockStepAsync(_keyframeTimes, req.InputPath, ok.Info, ct).ConfigureAwait(false);
 
             var produced = muxer
                 ? await ExtractViaSegmentMuxer(req, plan, selected, ok.Info, copyStart, hidden, duration, clockStep, tempDir, progress, partProgress, ct).ConfigureAwait(false)
@@ -919,17 +919,19 @@ public sealed class SplitEngine : ISplitEngine
     /// <summary>
     /// T-376: the step ffmpeg is to allow on a transport stream (<see cref="SplitArgsBuilder.ClockStepToAllow"/>), so that it does not take a
     /// still picture for a broken clock: its longest still, or the longest a keyframe of it is decoded before it is shown, which no jump of a
-    /// clock makes and a part aimed past it needs. Null for every other file.
+    /// clock makes and a part aimed past it needs. Null for every other file. A join asks it too (T-447): what it allows, a
+    /// split does not mend.
     /// </summary>
-    private async Task<TimeSpan?> ClockStepAsync(string path, MediaInfo info, CancellationToken ct)
+    internal static async Task<TimeSpan?> ClockStepAsync(
+        IHeadKeyframeProbe? keyframeTimes, string path, MediaInfo info, CancellationToken ct)
     {
-        if (_keyframeTimes is null || !SplitArgsBuilder.IsTransportStreamContainer(info.Container))
+        if (keyframeTimes is null || !SplitArgsBuilder.IsTransportStreamContainer(info.Container))
         {
             return null;
         }
 
-        var longest = await _keyframeTimes.GetLongestStillAsync(path, info.AudioStreams.Count > 0, ct).ConfigureAwait(false) ?? TimeSpan.Zero;
-        var points = await _keyframeTimes.GetKeyframeSeekPointsAsync(path, ct).ConfigureAwait(false);
+        var longest = await keyframeTimes.GetLongestStillAsync(path, info.AudioStreams.Count > 0, ct).ConfigureAwait(false) ?? TimeSpan.Zero;
+        var points = await keyframeTimes.GetKeyframeSeekPointsAsync(path, ct).ConfigureAwait(false);
         foreach (var point in points ?? Array.Empty<KeyframeSeekPoint>())
         {
             var lag = point.Presentation - point.Decoding;

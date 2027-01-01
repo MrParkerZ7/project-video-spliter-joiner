@@ -11,7 +11,13 @@ namespace VideoSplitJoiner.Core.Media;
 /// </summary>
 internal sealed record KeyframeScan(
     IReadOnlyList<TimeSpan> Keyframes, IReadOnlyList<KeyframeSeekPoint> SeekPoints, TimeSpan? CopyStart,
-    IReadOnlyList<DecodingStep>? LongSteps = null, ClipClock? Clock = null);
+    IReadOnlyList<DecodingStep>? LongSteps = null, ScanClock? Clock = null);
+
+/// <summary>
+/// What the packets told of the picture's clock (T-445, T-447): the first decoding time, each place it stops running on (the
+/// time before it and how far it moves, below zero when back), and whether some picture has no presentation time.
+/// </summary>
+internal sealed record ScanClock(TimeSpan First, IReadOnlyList<DecodingStep> Breaks, bool UntimedPictures);
 
 /// <summary>A long step of the picture's decoding time (T-376): the time it starts from and how long it is.</summary>
 internal readonly record struct DecodingStep(TimeSpan From, TimeSpan Length);
@@ -130,7 +136,8 @@ public sealed class KeyframeDiskStore
                 scan.SeekPoints.SelectMany(p => new[] { p.Presentation.Ticks, p.Decoding.Ticks }).ToArray(),
                 scan.CopyStart?.Ticks,
                 scan.LongSteps?.SelectMany(d => new[] { d.From.Ticks, d.Length.Ticks }).ToArray(),
-                scan.Clock?.BreaksAfter?.Ticks,
+                scan.Clock?.First.Ticks,
+                scan.Clock?.Breaks.SelectMany(d => new[] { d.From.Ticks, d.Length.Ticks }).ToArray(),
                 scan.Clock?.UntimedPictures);
             File.WriteAllBytes(temp, JsonSerializer.SerializeToUtf8Bytes(entry));
             File.Move(temp, path, overwrite: true); // a reader never sees half an entry
@@ -153,6 +160,7 @@ public sealed class KeyframeDiskStore
         if (entry is not { Version: FormatVersion, Keyframes: { Length: > 0 } keyframes, SeekPoints: { } points }
             || points.Length % 2 != 0
             || (entry.LongSteps?.Length ?? 0) % 2 != 0
+            || (entry.ClockBreaks?.Length ?? 0) % 2 != 0
             || !Ascends(keyframes, 1)
             || !Ascends(points, 2))
         {
@@ -170,8 +178,8 @@ public sealed class KeyframeDiskStore
             Array.AsReadOnly(seekPoints),
             entry.CopyStart is { } start ? TimeSpan.FromTicks(start) : null,
             Steps(entry.LongSteps),
-            entry.UntimedPictures is { } untimed
-                ? new ClipClock(entry.ClockBreaks is { } breaks ? TimeSpan.FromTicks(breaks) : null, untimed)
+            entry.UntimedPictures is { } untimed && entry.ClockFirst is { } first
+                ? new ScanClock(TimeSpan.FromTicks(first), Steps(entry.ClockBreaks), untimed)
                 : null);
     }
 
@@ -261,6 +269,7 @@ public sealed class KeyframeDiskStore
         [property: JsonPropertyName("s")] long[]? SeekPoints,
         [property: JsonPropertyName("c")] long? CopyStart,
         [property: JsonPropertyName("d")] long[]? LongSteps,
-        [property: JsonPropertyName("b")] long? ClockBreaks = null,
+        [property: JsonPropertyName("f")] long? ClockFirst = null,
+        [property: JsonPropertyName("b")] long[]? ClockBreaks = null,
         [property: JsonPropertyName("u")] bool? UntimedPictures = null);
 }

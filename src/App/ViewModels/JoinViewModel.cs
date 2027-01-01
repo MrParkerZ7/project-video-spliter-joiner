@@ -509,7 +509,7 @@ public sealed class JoinViewModel : ObservableObject
                         "output_is_clip" => "Choose a different output name, then try again.",
                         // T-356: the detail names the ways out, which depend on the clips.
                         "pcm_hidden_start" or "no_length" or "mp4_subtitle" or "data_track" or "dvd_track"
-                            or "clock_restart" or "untimed_pictures" =>
+                            or "clock_restart" or "clock_jump" or "untimed_pictures" =>
                             "Take one of the ways to join named above, then try again.",
                         // T-413: so does a time base that differs, where nothing else does.
                         _ when r.Refusal?.Mismatches is { Count: > 0 } all && all.All(m => CompatChecker.IsTimeBase(m.Field)) =>
