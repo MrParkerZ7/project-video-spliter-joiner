@@ -48,6 +48,7 @@ public sealed class SplitEngine : ISplitEngine
     private readonly IHiddenEdgesProbe? _edges; // T-348: what an MP4 or QuickTime file hides at its end, and in its sound
     private readonly ICutKeyframeProbe? _cuts; // T-378: what a cut on a keyframe leaves behind, from its bytes
     private readonly IEditPiecesProbe? _pieces; // T-349: where a video put together from several pieces can be cut
+    private readonly IClipContentProbe? _contents; // T-425: how much of the source is there
     private readonly ErrorLogWriter _logWriter;
     private readonly IDiskSpaceProbe _diskProbe;
     private readonly IOriginalDisposer _originalDisposer;
@@ -109,6 +110,7 @@ public sealed class SplitEngine : ISplitEngine
         _edges = probe as IHiddenEdgesProbe;
         _cuts = probe as ICutKeyframeProbe;
         _pieces = probe as IEditPiecesProbe;
+        _contents = probe as IClipContentProbe; // one that cannot say leaves a short part unsaid
         _logWriter = logWriter ?? throw new ArgumentNullException(nameof(logWriter));
         _diskProbe = diskProbe ?? throw new ArgumentNullException(nameof(diskProbe));
         _originalDisposer = originalDisposer ?? throw new ArgumentNullException(nameof(originalDisposer));
@@ -261,6 +263,22 @@ public sealed class SplitEngine : ISplitEngine
                 && await LostPicturesAsync(req, ok.Info, keyframes, selected, ct).ConfigureAwait(false) is { } lost)
             {
                 warnings.Add(lost);
+            }
+
+            // T-425 (SPEC-001 I90): a source that holds less than it states gives a short part with exit 0, so the part is said to
+            // be short. Held against the range asked for, not the snapped one: such a file has no keyframe past where it stops, so a
+            // cut there snaps back to before it, and what is there past that keyframe is not in the part either. Asked before
+            // anything is cut: under a replaced original the parts then take the source's name.
+            var ranges = selected
+                .Select(s => new SourceContent.CutRange(
+                    req.NamingPatternIsLiteral ? null : s.OneBasedIndex,
+                    req.Asked?.From ?? s.Planned.RequestedStart,
+                    req.Asked is { } asked ? asked.To : s.Planned.RequestedEnd,
+                    s.Planned.SnappedEnd))
+                .ToList();
+            if (await SourceContent.ShortCutNoteAsync(_contents, req.InputPath, ok.Info, ranges, ct).ConfigureAwait(false) is { } cutShort)
+            {
+                warnings.Add(cutShort);
             }
 
             var clockStep = await ClockStepAsync(req.InputPath, ok.Info, ct).ConfigureAwait(false);

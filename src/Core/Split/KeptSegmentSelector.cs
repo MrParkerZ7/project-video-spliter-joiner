@@ -141,6 +141,9 @@ public static class KeptSegmentSelector
             OutputDir: outputDir,
             NamingPattern: TrimmedNamingPattern,
             Overwrite: overwrite,
-            SelectedSegmentIndices: new[] { keptIndex });
+            SelectedSegmentIndices: new[] { keptIndex })
+        {
+            Asked = (introEnd, outroStart),
+        };
     }
 }

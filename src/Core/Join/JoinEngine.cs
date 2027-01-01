@@ -417,32 +417,19 @@ public sealed class JoinEngine : IJoinEngine
             var followed = i < inputPaths.Count - 1;
 
             // A clip of several pieces has no one time that ends it: its packets' times run over one another (T-349).
-            if (info.Duration > TimeSpan.Zero && StatesItsLength(info.Container) && !ends.Pieced.Contains(i + 1))
+            if (info.Duration > TimeSpan.Zero && SourceContent.StatesItsLength(info.Container) && !ends.Pieced.Contains(i + 1))
             {
                 // A clip cut off part way with no index is read whole, which takes a while for a large one.
                 status?.Report(new OperationStatus("Checking compatibility", $"clip {i + 1} of {inputPaths.Count}"));
 
-                var matroska = SplitArgsBuilder.IsMatroskaContainer(info.Container);
-                var shorter = (matroska || info.Container == "avi") && _contents.IsShorterThanItsHeader(inputPaths[i]);
-                var cutByHeader = shorter && !matroska;
-                var stated = StatedEnd(info);
-                TimeSpan? lost = null, gap = null, gapAt = null;
-                if (await _contents.GetContentEndAsync(inputPaths[i], stated, ct).ConfigureAwait(false) is { } reached)
+                var held = await SourceContent.ReadAsync(_contents, inputPaths[i], info, ct).ConfigureAwait(false);
+                var (cutByHeader, stated, lost) = (held.CutByHeader, held.Stated, held.Lost);
+                TimeSpan? gap = null, gapAt = null;
+                // A gap is said whatever the header tells of the file: the join places the next clip there either way.
+                if (held.Reached is { } reached && followed && placed - reached > SourceContent.ShortSlack(info))
                 {
-                    var slack = ShortSlack(info);
-                    // Where a file's times start late, its header may count from before them (the tail of a fragmented stream
-                    // does), so it is not taken to say that anything is gone; a gap is said all the same. A Matroska header's
-                    // length also counts a subtitle that runs on: it tells where the file is shorter than it says it is, or
-                    // where it was closed at this size (a download filled out with zeros) and has no subtitle to explain it.
-                    var telling = matroska
-                        ? shorter || (info.StartTime <= LateStart && !HasSubtitle(info) && _contents.StatesItsSize(inputPaths[i]))
-                        : info.StartTime <= LateStart;
-                    lost = telling && stated - reached > slack ? stated - reached : null;
-                    if (followed && placed - reached > slack)
-                    {
-                        gap = placed - reached;
-                        gapAt = at + (reached > from ? reached - from : TimeSpan.Zero);
-                    }
+                    gap = placed - reached;
+                    gapAt = at + (reached > from ? reached - from : TimeSpan.Zero);
                 }
 
                 if (cutByHeader || lost is not null || gap is not null)
@@ -570,7 +557,7 @@ public sealed class JoinEngine : IJoinEngine
             return null;
         }
 
-        return $"The sound runs about {Amount(worst.Duration())} {(worst > TimeSpan.Zero ? "ahead of" : "behind")} the picture "
+        return $"The sound runs about {MediaFormat.FormatAmount(worst.Duration())} {(worst > TimeSpan.Zero ? "ahead of" : "behind")} the picture "
             + $"by clip {worstClip}: some clips' uncompressed (PCM) sound does not start or end where their pictures do, and this "
             + "kind of file cannot hold the difference." + MatroskaWayOut(clips);
     }
@@ -596,53 +583,6 @@ public sealed class JoinEngine : IJoinEngine
             : " To keep it in step, give the output a name ending in .mkv.";
     }
 
-    /// <summary>
-    /// The containers whose stated length places the next clip, and can be more than they hold (T-415). A transport or program
-    /// stream states none (the probe's is read from its own packets), and an MXF's next clip follows what is there.
-    /// </summary>
-    private static bool StatesItsLength(string container) =>
-        SplitArgsBuilder.IsMatroskaContainer(container) || SplitArgsBuilder.IsMovContainer(container)
-        || container is "flv" or "avi" or "asf";
-
-    /// <summary>
-    /// The source time the file itself says its picture and sound end at (T-415). Not always where the join places the next
-    /// clip, the format start plus the format duration. A Matroska or FLV header's figure is that end time where the file
-    /// starts a little after zero (T-302). An MP4's counts its subtitle, data and chapter tracks too, so there it is the
-    /// longest of the picture and sound tracks.
-    /// </summary>
-    private static TimeSpan StatedEnd(MediaInfo info)
-    {
-        var placed = info.StartTime + info.Duration;
-        if (SplitArgsBuilder.IsMovContainer(info.Container))
-        {
-            var tracks = info.VideoStreams.Where(v => !v.IsCoverPicture)
-                .Concat(info.AudioStreams)
-                .Where(s => s.Duration is not null)
-                .Select(s => (s.StartTime ?? info.StartTime) + s.Duration!.Value)
-                .ToList();
-            return tracks.Count > 0 && tracks.Max() < placed ? tracks.Max() : placed;
-        }
-
-        var statesItsEnd = SplitArgsBuilder.IsMatroskaContainer(info.Container) || info.Container == "flv";
-        return statesItsEnd && info.StartTime > TimeSpan.Zero && info.StartTime < info.Duration ? info.Duration : placed;
-    }
-
-    private static bool HasSubtitle(MediaInfo info) =>
-        info.OtherTracks?.Any(track => string.Equals(track.Type, "subtitle", StringComparison.OrdinalIgnoreCase)) == true;
-
-    /// <summary>How long after zero a file's times may start with its header still taken for what it holds (T-415).</summary>
-    private static readonly TimeSpan LateStart = TimeSpan.FromSeconds(1);
-
-    /// <summary>
-    /// How far short of a stated end a clip's packets may stop with no word (T-415): a header's rounding, and the last
-    /// picture of a file that states no length for it.
-    /// </summary>
-    private static TimeSpan ShortSlack(MediaInfo info)
-    {
-        var frames = MainPicture(info)?.FrameRate is > 0 and var fps ? TimeSpan.FromSeconds(1.5 / fps) : TimeSpan.Zero;
-        return frames > MediaProbe.ContentNear ? frames : MediaProbe.ContentNear;
-    }
-
     /// <summary>What a join has to say of how much of a clip is there (T-415).</summary>
     /// <param name="Number">Its number, from 1.</param>
     /// <param name="CutByHeader">True when its file is shorter than its own header says.</param>
@@ -653,11 +593,6 @@ public sealed class JoinEngine : IJoinEngine
     private sealed record ShortClip(
         int Number, bool CutByHeader, TimeSpan? Lost, TimeSpan Stated, TimeSpan? Gap, TimeSpan? GapAt);
 
-    /// <summary>A length of time as a note says it: seconds to a tenth, and minutes past the first one.</summary>
-    private static string Amount(TimeSpan time) => time < TimeSpan.FromMinutes(1)
-        ? string.Create(CultureInfo.InvariantCulture, $"{time.TotalSeconds:0.0} s")
-        : MediaFormat.FormatDuration(time);
-
     private static string? ShortNote(IReadOnlyList<ShortClip> clips)
     {
         return clips.Count == 0 ? null : string.Join(" ", clips.Select(Said));
@@ -665,7 +600,7 @@ public sealed class JoinEngine : IJoinEngine
         static string Said(ShortClip clip)
         {
             var where = clip.GapAt is { } at ? $"at {MediaFormat.FormatDuration(at)}" : "there";
-            var gap = clip.Gap is { } silent ? $"a gap of about {Amount(silent)} {where}" : null;
+            var gap = clip.Gap is { } silent ? $"a gap of about {MediaFormat.FormatAmount(silent)} {where}" : null;
             if (clip.CutByHeader)
             {
                 return $"Clip {clip.Number}'s file is shorter than its header says, so it is cut off: what came after the cut is "
@@ -674,12 +609,12 @@ public sealed class JoinEngine : IJoinEngine
 
             if (clip.Lost is { } lost)
             {
-                var said = $"Clip {clip.Number} holds {Amount(lost)} less than the {MediaFormat.FormatDuration(clip.Stated)} "
+                var said = $"Clip {clip.Number} holds {MediaFormat.FormatAmount(lost)} less than the {MediaFormat.FormatDuration(clip.Stated)} "
                     + "it states, so it may be cut off or damaged";
                 return gap is null ? said + ": that part is not in the joined video." : $"{said}. The joined video has {gap}.";
             }
 
-            return $"Clip {clip.Number}'s header states {Amount(clip.Gap!.Value)} more than its picture and sound last, "
+            return $"Clip {clip.Number}'s header states {MediaFormat.FormatAmount(clip.Gap!.Value)} more than its picture and sound last, "
                 + $"so the joined video has {gap}.";
         }
     }
@@ -1012,7 +947,7 @@ public sealed class JoinEngine : IJoinEngine
     }
 
     /// <summary>The main picture: the largest that is not a cover picture. A cover or a small thumbnail track can be listed first.</summary>
-    private static StreamInfo? MainPicture(MediaInfo info) =>
+    internal static StreamInfo? MainPicture(MediaInfo info) =>
         info.VideoStreams
             .Where(v => !v.IsCoverPicture)
             .MaxBy(v => (long)(v.Width ?? 0) * (v.Height ?? 0));

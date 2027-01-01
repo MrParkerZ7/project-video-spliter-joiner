@@ -102,24 +102,8 @@ public sealed class JoinCutOffClipIntegrationTests : IDisposable
 
     private static string Extension(string kind) => kind == "fmp4" ? "mp4" : kind;
 
-    /// <summary>
-    /// <paramref name="whole"/> up to where a packet 40 % of the way through it starts: what a download or a copy that stopped
-    /// there leaves. It ends between two packets, so ffmpeg reads it to the end without a demuxing error.
-    /// </summary>
-    private async Task<string> CutOffAsync(string whole)
-    {
-        var json = await new FfprobeRunner(Locator()).RunJsonAsync(
-            FfmpegArgs.ForFfprobe().Raw("-v", "error", "-show_entries", "packet=pos", "-of", "json").Input(whole));
-        using var document = System.Text.Json.JsonDocument.Parse(json);
-        var positions = document.RootElement.GetProperty("packets").EnumerateArray()
-            .Where(p => p.TryGetProperty("pos", out _))
-            .Select(p => long.Parse(p.GetProperty("pos").GetString()!, System.Globalization.CultureInfo.InvariantCulture))
-            .ToList();
-        var path = In("cut-" + Path.GetFileName(whole));
-        var bytes = await File.ReadAllBytesAsync(whole);
-        await File.WriteAllBytesAsync(path, bytes.AsSpan(0, (int)positions[(int)(positions.Count * 0.4)]).ToArray());
-        return path;
-    }
+    /// <summary><paramref name="whole"/> cut off between two packets, about 40 % of the way through it.</summary>
+    private Task<string> CutOffAsync(string whole) => CutOffFiles.BetweenPacketsAsync(whole, _dir);
 
     private async Task<JoinResult> JoinAsync(string extension, params string[] clips)
     {

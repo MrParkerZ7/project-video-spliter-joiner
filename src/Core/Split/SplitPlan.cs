@@ -145,6 +145,7 @@ public static class SplitPlanner
         // times (still a legal split, just not guaranteed clean at the copy boundary).
         var snappedCuts = new List<TimeSpan>();
         var snapDeltas = new List<TimeSpan>();
+        var asked = new List<TimeSpan>(); // the requested time of each snapped cut: a dropped cut takes its own with it
 
         var coarse = averageGop > TimeSpan.FromSeconds(2);
 
@@ -154,6 +155,7 @@ public static class SplitPlanner
             {
                 snappedCuts.Add(cut);
                 snapDeltas.Add(TimeSpan.Zero);
+                asked.Add(cut);
                 continue;
             }
 
@@ -190,6 +192,7 @@ public static class SplitPlanner
 
             snappedCuts.Add(snapped);
             snapDeltas.Add(s.Delta);
+            asked.Add(cut);
 
             if (coarse && (s.Delta.Duration() > TimeSpan.FromSeconds(0.5)))
             {
@@ -211,7 +214,7 @@ public static class SplitPlanner
 
         for (var i = 0; i < snappedCuts.Count; i++)
         {
-            var reqEnd = kept[i];      // requested boundary at this cut
+            var reqEnd = asked[i];     // requested boundary at this cut
             var snapEnd = snappedCuts[i];
             var startDelta = i == 0 ? TimeSpan.Zero : snapDeltas[i - 1];
 

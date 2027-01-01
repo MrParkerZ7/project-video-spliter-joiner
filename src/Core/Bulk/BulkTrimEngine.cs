@@ -306,6 +306,10 @@ public sealed class BulkTrimEngine : IBulkTrimEngine
                         }
 
                         producedExactly = true;
+                        if (exact.Warning is { } cutShort)
+                        {
+                            rowWarnings = new[] { cutShort }; // T-425: done, with less than the row asked for
+                        }
                     }
                     else
                     {

@@ -49,6 +49,19 @@ public class SplitPlannerTests
         plan.Segments[2].SnappedEnd.Should().Be(Duration);
     }
 
+    // serves-spec: SPEC-001#I37 - T-425: a dropped cut took its time with it to the next part, so every later part was recorded as
+    // asked for one cut early.
+    [Fact]
+    public void Plan_APartAfterADroppedCut_KeepsItsOwnRequestedTimes()
+    {
+        var cuts = new[] { TimeSpan.FromSeconds(1.0), TimeSpan.FromSeconds(1.1), TimeSpan.FromSeconds(3.2) };
+
+        var plan = PlanWith(cuts);
+
+        plan.Segments.Select(p => p.RequestedStart.TotalSeconds).Should().Equal(0, 1.0, 3.2);
+        plan.Segments.Select(p => p.RequestedEnd.TotalSeconds).Should().Equal(1.0, 3.2, 10);
+    }
+
     [Fact]
     public void Plan_SingleCut_ProducesTwoSegments()
     {

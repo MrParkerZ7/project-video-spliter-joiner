@@ -44,6 +44,13 @@ public sealed record SplitRequest(
     IReadOnlyList<int>? SelectedSegmentIndices = null,
     bool NamingPatternIsLiteral = false)
 {
+    /// <summary>
+    /// The range the one selected part was asked for, where the plan's own need not be it: a Bulk Cut row's intro and outro
+    /// (a null <c>To</c> runs to the end). The planner drops an outro that snaps onto the intro's keyframe, and the part then
+    /// runs to the end of the file. Null: each part is held against its planned range (T-425).
+    /// </summary>
+    public (TimeSpan From, TimeSpan? To)? Asked { get; init; }
+
     /// <summary>Default segment filename template: <c>&lt;name&gt;_part01.mp4</c>, etc.</summary>
     public const string DefaultNamingPattern = "{name}_part{index:00}{ext}";
 }

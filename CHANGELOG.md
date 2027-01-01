@@ -12,6 +12,11 @@ goal; `0.1.0` is the first end-to-end, shippable cut.
   carried before is out of support and gets no more security fixes. Nothing to install: the runtime still ships inside the app.
 
 ### Fixed
+- **A cut from a video that was cut off part way now says it came out short.** A partial download, or a recording that
+  stopped, can still state its whole length. A split or a Bulk Cut that reached past where the footage stops wrote less
+  than was asked and was reported done with no word. It is still written, and now carries a warning: how far the video
+  really goes and how much shorter than asked the part is. A lossless cut ends on a keyframe, so it can also lose the last
+  seconds before the footage stops. A Bulk Cut row shows the warning; the Split screen's status line counts it.
 - **A join now says when uncompressed sound gets out of step with the picture.** Some cameras record uncompressed (PCM)
   sound. Where a clip's sound does not start and end with its picture, as a trimmed clip's often does not, joining into an
   `.mp4`, `.mov` or `.avi` moved all the later sound by the difference, a little more at every joint, and the join was

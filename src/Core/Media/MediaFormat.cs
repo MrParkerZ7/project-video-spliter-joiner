@@ -98,6 +98,11 @@ public static class MediaFormat
             : string.Create(CultureInfo.InvariantCulture, $"{a.Minutes}:{a.Seconds:00}");
     }
 
+    /// <summary>A length of time as a warning says it: seconds to a tenth, and <see cref="FormatDuration"/> from a minute on.</summary>
+    public static string FormatAmount(TimeSpan time) => time < TimeSpan.FromMinutes(1)
+        ? string.Create(CultureInfo.InvariantCulture, $"{time.TotalSeconds:0.0} s")
+        : FormatDuration(time);
+
     /// <summary>
     /// Format a byte count in binary units (KB/MB/GB/TB @ 1024) with one decimal place for MB and up,
     /// no decimals for bytes/KB, e.g. <c>1503238553 → "1.4 GB"</c>, <c>2048 → "2 KB"</c>,

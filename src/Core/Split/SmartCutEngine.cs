@@ -31,7 +31,14 @@ public sealed record SmartCutResult(
     string? FallbackReason,
     TimeSpan ReencodedDuration,
     TimeSpan? EffectiveStart = null,
-    bool EndSnapped = false);
+    bool EndSnapped = false)
+{
+    /// <summary>
+    /// T-425 (SPEC-001 I90): what to say of a file that was made with less than its range, because the source holds less than
+    /// it states. Null otherwise. A fall back says nothing here: the lossless cut that takes its place says its own.
+    /// </summary>
+    public string? Warning { get; init; }
+}
 
 /// <summary>
 /// Frame-exact cutting (T-124, epic G-042): produce <c>[start, end)</c> starting at the requested time, to the frame,
@@ -119,6 +126,7 @@ public sealed class SmartCutEngine : ISmartCutEngine
     private readonly IVideoFrameProbe? _frames;
     private readonly ISeekLandingProbe? _landing;
     private readonly ISoundPacketProbe? _sound;
+    private readonly IClipContentProbe? _contents; // T-425: how much of the source is there
 
     public SmartCutEngine(IFfmpegRunner runner, IMediaProbe probe)
     {
@@ -127,6 +135,7 @@ public sealed class SmartCutEngine : ISmartCutEngine
         _frames = probe as IVideoFrameProbe; // MediaProbe is one; a probe that is not leaves the frame snap and the head check off
         _landing = probe as ISeekLandingProbe; // T-237: and the end trim's inpoint at the keyframe, unverified, as before
         _sound = probe as ISoundPacketProbe; // T-352: and a Matroska result's sound, unchecked
+        _contents = probe as IClipContentProbe; // and a short result from a short source unsaid, but for I89's
     }
 
     /// <summary>
@@ -280,6 +289,11 @@ public sealed class SmartCutEngine : ISmartCutEngine
             trimLandsOnKeyframe = landsOnKeyframe;
         }
 
+        // T-425 (SPEC-001 I90): I89 sees only what ffmpeg says it could not read, and a source that stops between two packets gives
+        // a short file with no line. Asked before anything is written, so a cancel here leaves no output behind.
+        var cutShort = await SourceContent.ShortCutNoteAsync(
+            _contents, inputPath, ok.Info, new[] { new SourceContent.CutRange(null, plan.Start, plan.End) }, ct).ConfigureAwait(false);
+
         var outDir = Path.GetDirectoryName(Path.GetFullPath(outputPath))
             ?? throw new SplitException($"Cannot resolve an output directory for '{outputPath}'.");
         Directory.CreateDirectory(outDir);
@@ -293,8 +307,9 @@ public sealed class SmartCutEngine : ISmartCutEngine
 
             if (endTrim)
             {
-                return await TrimEndAsync(
+                var trimmed = await TrimEndAsync(
                     inputPath, ok.Info, plan, keyframes, trimInpoint, trimLandsOnKeyframe, outputPath, tempDir, progress, ct).ConfigureAwait(false);
+                return trimmed.FellBack ? trimmed : trimmed with { Warning = cutShort };
             }
 
             var headPath = Path.Combine(tempDir, "head" + ext);
@@ -362,7 +377,7 @@ public sealed class SmartCutEngine : ISmartCutEngine
 
                 MoveIntoPlace(headPath, outputPath);
                 rowProgress.Complete();
-                return new SmartCutResult(outputPath, plan.Strategy, false, null, plan.ReencodedDuration, plan.Start);
+                return new SmartCutResult(outputPath, plan.Strategy, false, null, plan.ReencodedDuration, plan.Start) { Warning = cutShort };
             }
 
             // T-331: the concat matches the head's streams to the source's by position. The MP4 muxer leaves out a sound track with no
@@ -440,7 +455,7 @@ public sealed class SmartCutEngine : ISmartCutEngine
             MoveIntoPlace(finalTemp, outputPath);
             rowProgress.Complete();
 
-            return new SmartCutResult(outputPath, plan.Strategy, false, null, plan.ReencodedDuration, plan.Start);
+            return new SmartCutResult(outputPath, plan.Strategy, false, null, plan.ReencodedDuration, plan.Start) { Warning = cutShort };
         }
         finally
         {

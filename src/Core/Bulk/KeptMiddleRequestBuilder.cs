@@ -90,6 +90,9 @@ public sealed class KeptMiddleRequestBuilder : IBulkTrimRequestBuilder
             NamingPattern: namingPattern,
             Overwrite: overwrite,
             SelectedSegmentIndices: new[] { keptIndex },
-            NamingPatternIsLiteral: true);
+            NamingPatternIsLiteral: true)
+        {
+            Asked = (item.IntroEnd, item.OutroStart),
+        };
     }
 }
