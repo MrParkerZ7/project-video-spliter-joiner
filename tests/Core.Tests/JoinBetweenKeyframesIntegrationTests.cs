@@ -1,3 +1,5 @@
+using System.Globalization;
+using System.Text.RegularExpressions;
 using FluentAssertions;
 using VideoSplitJoiner.Core.Errors;
 using VideoSplitJoiner.Core.Ffmpeg;
@@ -78,14 +80,20 @@ public sealed class JoinBetweenKeyframesIntegrationTests : IDisposable
 
     /// <summary>
     /// <see cref="WholeAsync"/> copied from <paramref name="from"/> seconds with <c>-copyinkf</c>, so it opens on a picture that
-    /// is no keyframe, and its edit list then patched to hide the first <paramref name="hideMs"/>.
+    /// is no keyframe.
     /// </summary>
-    private async Task<string> BetweenKeyframesAsync(bool silent, string from = "3.333", int hideMs = 500)
+    private async Task<string> TailAsync(bool silent, string from)
     {
         var cut = In($"between-{from}.mp4");
         await MakeAsync(FfmpegArgs.ForFfmpeg().Raw("-y", "-loglevel", "error").Input(await WholeAsync(silent))
             .Raw("-ss", from, "-map", "0", "-c", "copy", "-copyinkf").Output(cut));
-        var path = EditListPatch.Write(In($"between-{from}-{hideMs}.mp4"), cut, startMs: hideMs);
+        return cut;
+    }
+
+    /// <summary><see cref="TailAsync"/> with its edit list patched to hide the first <paramref name="hideMs"/>.</summary>
+    private async Task<string> BetweenKeyframesAsync(bool silent, string from = "3.333", int hideMs = 500)
+    {
+        var path = EditListPatch.Write(In($"between-{from}-{hideMs}.mp4"), await TailAsync(silent, from), startMs: hideMs);
 
         var head = await Probe().GetClipHeadAsync(path, 0, Array.Empty<int>());
         head.Should().NotBeNull();
@@ -96,7 +104,7 @@ public sealed class JoinBetweenKeyframesIntegrationTests : IDisposable
     /// <summary>The clips ahead of the one under test.</summary>
     private async Task<string[]> BeforeAsync(string before, bool silent) => before switch
     {
-        // Two such clips in a row. Not first: of a first clip ffmpeg copies nothing ahead of its first keyframe.
+        // Two such clips in a row, behind a whole one. Such a clip as the first is the T-414 test below.
         "between" => new[] { await WholeAsync(silent), await BetweenKeyframesAsync(silent, "3.6", 200) },
         _ => new[] { await OneBeforeAsync(before, silent) },
     };
@@ -184,6 +192,122 @@ public sealed class JoinBetweenKeyframesIntegrationTests : IDisposable
                 .Should().BeGreaterThan(-0.02, "no sound lies over other sound");
         }
     }
+
+    // serves-spec: SPEC-003#I34 - T-414, the repro written first: as the first clip, such a file lost every picture ahead of its
+    // first keyframe, so the joined file showed nothing where the clip does, with no word.
+    [Trait("serves-spec", "SPEC-003")]
+    [SkippableTheory]
+    [InlineData(500, false, ".mp4", 2)]
+    [InlineData(500, false, ".mov", 2)]
+    [InlineData(500, false, ".mkv", 2)]
+    [InlineData(500, false, ".mp4", 1)]
+    [InlineData(500, true, ".mp4", 2)]
+    [InlineData(0, false, ".mp4", 2)]
+    [InlineData(0, true, ".mov", 2)]
+    public async Task Join_OfAFirstClipThatStartsBetweenKeyframes_HoldsThePicturesAheadOfItsFirstKeyframe(
+        int hideMs, bool silent, string extension, int count)
+    {
+        RequireBinaries();
+        var first = hideMs > 0 ? await BetweenKeyframesAsync(silent, hideMs: hideMs) : await TailAsync(silent, "3.333");
+        var clips = count == 1 ? new[] { first } : new[] { first, await WholeAsync(silent) };
+        var run = new JoinHiddenStartIntegrationTests.JoinRunRecorder();
+        var engine = new JoinEngine(run, Probe(), new ErrorLogWriter(In("logs")));
+
+        var result = await engine.JoinAsync(new JoinRequest(clips, In("joined" + extension)));
+
+        _output.WriteLine(result.Warning ?? "(no warning)");
+        result.Success.Should().BeTrue(result.Refusal?.Mismatches[0].Detail);
+        // The pictures' lines only: the sound of such a cut can overlap at a joint by a few samples, copied first or not.
+        run.StdErr.Split('\n').Where(l => l.Contains("[vost", StringComparison.Ordinal) && l.Contains("onoton", StringComparison.Ordinal))
+            .Should().BeEmpty();
+
+        var pictures = await PicturesAsync(result.OutputPath!);
+        var each = new List<int>();
+        foreach (var clip in clips)
+        {
+            each.Add((await PicturesAsync(clip)).Count);
+        }
+
+        pictures.Should().HaveCount(each.Sum(), "every picture of every clip is in the file");
+        var steps = pictures.Zip(pictures.Skip(1), (a, b) => b - a).ToList();
+        steps.Count(step => step < 0.0005).Should().Be(0, "no picture is squeezed onto another");
+        steps.Max().Should().BeLessThan(0.3, "no picture is held at a joint");
+
+        if (!silent)
+        {
+            // The first clip's pictures stay where they were against its sound.
+            var apart = (await PicturesAsync(first))[0] - await SoundFromAsync(first);
+            (pictures[0] - await SoundFromAsync(result.OutputPath!)).Should().BeApproximately(apart, 0.02);
+        }
+    }
+
+    // serves-spec: SPEC-003#I34 - T-414 review: a transport stream states a decoder's setup only at a keyframe, so a long run of
+    // pictures ahead of the first one left the result with no picture size a reader could find. Such an output leaves them out,
+    // and the result says so.
+    [Trait("serves-spec", "SPEC-003")]
+    [SkippableTheory]
+    [InlineData(".ts")]
+    [InlineData(".m2ts")]
+    public async Task Join_OfAFirstClipBetweenKeyframesIntoATransportStream_LeavesItsStartOut_AndSaysSo(string extension)
+    {
+        RequireBinaries();
+        var longGop = In("long.mp4");
+        await MakeAsync(FfmpegArgs.ForFfmpeg().Raw("-y", "-loglevel", "error")
+            .Raw("-f", "lavfi", "-i", "testsrc=duration=20:size=320x240:rate=30")
+            .Raw("-c:v", "libx264", "-g", "250", "-keyint_min", "250", "-sc_threshold", "0", "-pix_fmt", "yuv420p")
+            .Output(longGop));
+        var tail = In("long-tail.mp4"); // more than 7 s ahead of its first keyframe
+        await MakeAsync(FfmpegArgs.ForFfmpeg().Raw("-y", "-loglevel", "error").Input(longGop)
+            .Raw("-ss", "1.0", "-map", "0", "-c", "copy", "-copyinkf").Output(tail));
+        var engine = new JoinEngine(Runner(), Probe(), new ErrorLogWriter(In("logs")));
+
+        var result = await engine.JoinAsync(
+            new JoinRequest(new[] { tail, await WholeAsync(silent: true) }, In("joined" + extension)));
+
+        result.Success.Should().BeTrue(result.Refusal?.Mismatches[0].Detail);
+        var joined = (await Probe().ProbeAsync(result.OutputPath!)).Should().BeOfType<ProbeResult.ProbeSucceeded>().Subject;
+        joined.Info.VideoStreams[0].Width.Should().Be(320, "a reader finds the picture's size");
+        result.Warning.Should().StartWith("Clip 1 starts between keyframes.");
+    }
+
+    // serves-spec: SPEC-003#I42 - T-414: the pictures the command leaves out are counted from the first one it writes, which for
+    // such a first clip is no longer its first keyframe. One that also hides its end still has those left out.
+    [Trait("serves-spec", "SPEC-003")]
+    [SkippableTheory]
+    [InlineData(".mp4")]
+    [InlineData(".mkv")]
+    public async Task Join_OfAFirstClipBetweenKeyframesThatAlsoHidesItsEnd_LeavesOutThoseAndKeepsItsStart(string extension)
+    {
+        RequireBinaries();
+        // Its sound runs on past its last shown picture, so hidden pictures are read before the cut and left out one by one.
+        var first = EditListPatch.Write(
+            In("between-both.mp4"), await TailAsync(silent: false, "3.333"), endMs: 3000, soundEndMs: 5500, startMs: 500);
+        var whole = await WholeAsync(silent: false);
+        var run = new JoinHiddenStartIntegrationTests.JoinRunRecorder();
+        var engine = new JoinEngine(run, Probe(), new ErrorLogWriter(In("logs")));
+
+        var result = await engine.JoinAsync(new JoinRequest(new[] { first, whole }, In("joined" + extension)));
+
+        _output.WriteLine(run.List);
+        _output.WriteLine(run.Filter ?? "(no filter)");
+        result.Success.Should().BeTrue(result.Refusal?.Mismatches[0].Detail);
+        run.Filter.Should().NotBeNull("precondition: the clip has hidden pictures that are read before its cut");
+        run.StdErr.Should().NotContain("onoton");
+
+        // Every picture stored ahead of the cut is written, less the ones the command names.
+        var cut = double.Parse(
+            run.List.Split('\n').Single(l => l.StartsWith("outpoint ", StringComparison.Ordinal))[9..], CultureInfo.InvariantCulture);
+        var read = (await SmartCutJointTiming.PacketsAsync(first, "v:0")).Count(p => p.Dts < cut);
+        var named = Regex.Matches(run.Filter!, @"eq\(pos").Count;
+        var pictures = await PicturesAsync(result.OutputPath!);
+        var ofFirst = pictures.Count - (await PicturesAsync(whole)).Count;
+        _output.WriteLine($"of the first clip {read} read, {named} named, {ofFirst} written");
+        named.Should().BeGreaterThan(0, "precondition");
+        ofFirst.Should().Be(read - named, "each named picture is found and left out, and no other");
+    }
+
+    private static async Task<double> SoundFromAsync(string path) =>
+        (await SmartCutJointTiming.PacketsAsync(path, "a:0")).Min(p => p.Pts);
 
     // serves-spec: SPEC-003#I43 - T-412: whatever stops ffmpeg reading a clip, the join is not reported done. Here the second
     // clip is gone by the time ffmpeg reaches it; ffmpeg exits 0.

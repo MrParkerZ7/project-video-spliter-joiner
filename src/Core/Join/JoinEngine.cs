@@ -261,7 +261,8 @@ public sealed class JoinEngine : IJoinEngine
 
             ends = WithRoomFor(starts.Behind, clips, inpoints, ends);
 
-            var joints = await RepeatedPicturesAsync(req.InputPaths, inpoints, starts.Behind, ends, ct).ConfigureAwait(false);
+            var joints = await RepeatedPicturesAsync(req.InputPaths, inpoints, starts.Behind, ends, starts.OpensAt, ct)
+                .ConfigureAwait(false);
 
             // T-415: a clip cut off part way still states its whole length, and the clip after it is placed by that.
             var shortClips = await ShortClipsAsync(req.InputPaths, clips, inpoints, joints.Lengths, ends, status, ct)
@@ -284,7 +285,7 @@ public sealed class JoinEngine : IJoinEngine
 
             var args = JoinArgsBuilder.ConcatCopy(
                 listFile, tempOut, data.IgnoreUnknown, data.OwnTracks, starts.KeepsTimes, joints.Repeated, joints.PictureOrdinal,
-                joints.Hidden, inFile ? filterFile : null);
+                joints.Hidden, inFile ? filterFile : null, keepLeading: starts.OpensAt is not null);
 
             // Enforce the copy invariant at runtime, not just in tests.
             if (!JoinArgsBuilder.SatisfiesCopyInvariant(args.ToList()))
@@ -362,7 +363,8 @@ public sealed class JoinEngine : IJoinEngine
             status?.Report(new OperationStatus("Done", null, 1.0));
             var notes = new[]
                 {
-                    ShortNote(shortClips), drift, HiddenStartNote(hiding), PiecesNote(ends.Pieced), MidGroupNote(midGroup), DataTrackNote(data.Dropped),
+                    ShortNote(shortClips), drift, StartLeftOutNote(starts.StartLeftOut), HiddenStartNote(hiding), PiecesNote(ends.Pieced),
+                    MidGroupNote(midGroup), DataTrackNote(data.Dropped),
                     LeftOutNote(data.LeftOut), SpareTracksNote(data.SparesLeft), warning,
                 }
                 .Where(n => n is not null)
@@ -846,6 +848,12 @@ public sealed class JoinEngine : IJoinEngine
     /// name), the times are copied as they are instead, so the first clip keeps its hidden pictures and sound hidden; it is
     /// then not named, unless its picture also starts a frame or more after the file does, where part of what it hides can
     /// still be shown.</para>
+    ///
+    /// <para><b>A first clip between keyframes (T-414).</b> ffmpeg copies nothing ahead of a first input's first keyframe, so
+    /// where the first clip starts between keyframes (<see cref="ClipHead.BetweenKeyframes"/>) the command is told to copy
+    /// those pictures too, as a later clip's are. Not into a transport stream (<see cref="IsTransportName"/>): it states a
+    /// decoder's setup only at a keyframe, so after a long run without one no reader finds the picture's size. There they stay
+    /// out, and the result says so.</para>
     /// </summary>
     private async Task<HiddenStarts> HiddenStartsAsync(
         IReadOnlyList<string> inputPaths, string outFull, CancellationToken ct)
@@ -853,6 +861,8 @@ public sealed class JoinEngine : IJoinEngine
         var holdsASilentStretch = IsMatroskaName(outFull);
         var canHide = SplitArgsBuilder.HidesHiddenFootage(Path.GetExtension(outFull));
         var keepsTimes = false;
+        TimeSpan? opensAt = null;
+        var startLeftOut = false;
         var inpoints = new TimeSpan?[inputPaths.Count];
         var behind = new TimeSpan?[inputPaths.Count];
         var hiding = new List<int>();
@@ -863,7 +873,9 @@ public sealed class JoinEngine : IJoinEngine
         var matroskaRefuses = false;
         if (_heads is null)
         {
-            return new HiddenStarts(inpoints, behind, hiding, unjoined, gapped, extraTracks, soundEnded, matroskaRefuses, keepsTimes);
+            return new HiddenStarts(
+                inpoints, behind, hiding, unjoined, gapped, extraTracks, soundEnded, matroskaRefuses, keepsTimes, opensAt,
+                startLeftOut);
         }
 
         for (var i = 0; i < inputPaths.Count; i++)
@@ -898,6 +910,11 @@ public sealed class JoinEngine : IJoinEngine
             {
                 // Hidden sound alone counts too (a cut on a keyframe), but not an encoder's priming.
                 keepsTimes = canHide && (hidesPictures || head.EarliestPacket < info.StartTime - MediaProbe.HiddenPriming);
+                if (head.BetweenKeyframes)
+                {
+                    startLeftOut = IsTransportName(outFull);
+                    opensAt = startLeftOut ? null : head.OpeningPicture;
+                }
             }
 
             if (hidesPictures)
@@ -939,7 +956,9 @@ public sealed class JoinEngine : IJoinEngine
             }
         }
 
-        return new HiddenStarts(inpoints, behind, hiding, unjoined, gapped, extraTracks, soundEnded, matroskaRefuses, keepsTimes);
+        return new HiddenStarts(
+            inpoints, behind, hiding, unjoined, gapped, extraTracks, soundEnded, matroskaRefuses, keepsTimes, opensAt,
+            startLeftOut);
     }
 
     /// <summary>
@@ -1083,7 +1102,8 @@ public sealed class JoinEngine : IJoinEngine
     /// (<see cref="WithRoomFor"/>), and a joint that cannot be read, stay as they were.
     /// </summary>
     private async Task<Joints> RepeatedPicturesAsync(
-        IReadOnlyList<string> inputPaths, TimeSpan?[] inpoints, TimeSpan?[] behind, ClipEnds ends, CancellationToken ct)
+        IReadOnlyList<string> inputPaths, TimeSpan?[] inpoints, TimeSpan?[] behind, ClipEnds ends, TimeSpan? opensAt,
+        CancellationToken ct)
     {
         var written = ends.Lengths.ToArray();
         var repeated = new List<RepeatedPicture>();
@@ -1155,8 +1175,10 @@ public sealed class JoinEngine : IJoinEngine
             return new Joints(written, repeated, 0, hidden);
         }
 
-        // The command looks for each packet from the first packet of the picture it writes, so the times above are counted from it.
-        if (await _repeats.FirstKeyframeTimeAsync(inputPaths[0], main.Index, ct).ConfigureAwait(false) is not { } first0)
+        // The command looks for each packet from the first packet of the picture it writes, so the times above are counted from it:
+        // the first clip's first keyframe, or its very first picture where the command copies those ahead of that too (T-414).
+        if ((opensAt ?? await _repeats.FirstKeyframeTimeAsync(inputPaths[0], main.Index, ct).ConfigureAwait(false))
+            is not { } first0)
         {
             return new Joints(ends.Lengths, Array.Empty<RepeatedPicture>(), 0, Array.Empty<LeftOutPicture>());
         }
@@ -1234,9 +1256,14 @@ public sealed class JoinEngine : IJoinEngine
     /// <param name="SoundEnded">True when a sound track of such a clip ended before its picture starts.</param>
     /// <param name="MatroskaRefuses">True when such a clip has uncompressed sound that Matroska does not take.</param>
     /// <param name="KeepsTimes">True when the times are copied as they are, so the first clip's hidden footage stays hidden.</param>
+    /// <param name="OpensAt">
+    /// The time of the first clip's first picture when that clip starts between keyframes (T-414) and the output can hold what
+    /// is ahead of its first keyframe, so the command copies it; null otherwise.
+    /// </param>
+    /// <param name="StartLeftOut">True when the first clip starts between keyframes and the output cannot hold that start.</param>
     private sealed record HiddenStarts(
         TimeSpan?[] Inpoints, TimeSpan?[] Behind, List<int> Hiding, List<int> Unjoined, int Gapped, bool ExtraTracks,
-        bool SoundEnded, bool MatroskaRefuses, bool KeepsTimes);
+        bool SoundEnded, bool MatroskaRefuses, bool KeepsTimes, TimeSpan? OpensAt, bool StartLeftOut);
 
     /// <summary>The uncompressed formats ffmpeg writes into Matroska; it refuses others, such as pcm_f32be and pcm_s8.</summary>
     private static readonly HashSet<string> MatroskaPcm = new(StringComparer.OrdinalIgnoreCase)
@@ -1282,6 +1309,17 @@ public sealed class JoinEngine : IJoinEngine
     /// </summary>
     private static bool IsMatroskaName(string outputPath) =>
         Path.GetExtension(outputPath).ToLowerInvariant() is ".mkv" or ".mka";
+
+    /// <summary>A transport stream output name: the ones ffmpeg's mpegts muxer takes.</summary>
+    private static bool IsTransportName(string outputPath) =>
+        Path.GetExtension(outputPath).ToLowerInvariant() is ".ts" or ".m2ts" or ".mts" or ".m2t";
+
+    /// <summary>What a join says where the first clip's start could not go into its output (T-414). Null when it could.</summary>
+    private static string? StartLeftOutNote(bool leftOut) =>
+        leftOut
+            ? "Clip 1 starts between keyframes. This output cannot hold the pictures ahead of its first keyframe, so they are "
+              + "left out. Join into an .mp4 or .mkv to keep them."
+            : null;
 
     /// <summary>
     /// What a join says of the clips whose hidden pictures the joined file shows (T-347). Null when there is none.

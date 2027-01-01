@@ -26,8 +26,9 @@ public interface IRepeatedKeyframeProbe
 
     /// <summary>
     /// The source timestamp of the first keyframe of the picture at <paramref name="stream"/>: where a join of <paramref name="path"/>
-    /// first counts its picture's times from, since a copy leaves out the pictures ahead of it. Null when it cannot be said; never an
-    /// error but the caller's own cancellation.
+    /// first counts its picture's times from, since a copy leaves out the pictures ahead of it (where the join has them copied,
+    /// T-414, it counts from the first picture and does not ask). Null when it cannot be said; never an error but the caller's own
+    /// cancellation.
     /// </summary>
     Task<TimeSpan?> FirstKeyframeTimeAsync(string path, int stream, CancellationToken ct = default);
 }

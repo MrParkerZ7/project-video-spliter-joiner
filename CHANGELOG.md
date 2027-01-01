@@ -30,6 +30,11 @@ goal; `0.1.0` is the first end-to-end, shippable cut.
   were missing, and the join was reported done. Such a clip is now joined after the one before; where that one states no
   length (a recording never finished), the join is refused and says how to go on. A join that stops reading a clip for
   another reason, such as a partly downloaded `.mp4`, is now refused too, instead of leaving footage out unsaid.
+- **A join keeps the start of a first clip that begins between keyframes.** As the first clip (or the only one), an `.mp4`
+  or `.mov` that starts between keyframes lost the pictures ahead of its first keyframe, so the joined video's picture began
+  later than the clip's own, with nothing said. They are now copied, as a later clip's are. As in the clip itself, many
+  players show nothing of them, or broken pictures, until the first keyframe. A `.ts` output cannot hold them: there the
+  result line now says they are left out.
 - **A join keeps what a trimmed video hides at its end.** Some `.mp4` and `.mov` videos trimmed without re-encoding still hold
   the footage after the cut, marked as hidden. Joined, that footage showed, and ahead of another clip it was squeezed onto the
   joint as broken pictures, with nothing said. The join now ends such a clip where it ends, give or take a few pictures the

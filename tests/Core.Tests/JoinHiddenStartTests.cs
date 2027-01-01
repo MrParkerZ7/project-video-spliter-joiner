@@ -569,6 +569,60 @@ public sealed class JoinHiddenStartTests : IDisposable
         Named(lines).Should().Equal("clip1.mp4", "clip2.mp4");
     }
 
+    // serves-spec: SPEC-003#I34 - T-414: ffmpeg copies nothing ahead of a first clip's first keyframe unless told to, so the
+    // command says so for a first clip that starts between keyframes, whether it hides its start or not.
+    [Trait("serves-spec", "SPEC-003")]
+    [Theory]
+    [InlineData(1, "joined.mp4", true)]
+    [InlineData(2, "joined.mov", true)]
+    [InlineData(2, "joined.mkv", true)]
+    [InlineData(2, "joined.mp4", false)]
+    public async Task AFirstClipBetweenKeyframes_HasWhatIsAheadOfItsFirstKeyframeCopied(int count, string output, bool hides)
+    {
+        var head = hides ? Between : new ClipHead(S(0), S(0), S(0.1), BetweenKeyframes: true);
+
+        var run = await JoinRunAsync(new HeadProbe(name => name == "clip1.mp4" ? head : Plain), count, output);
+
+        run.Tokens.Should().ContainSingle(t => t == "-copyinkf:v");
+        JoinArgsBuilder.SatisfiesCopyInvariant(run.Tokens).Should().BeTrue();
+    }
+
+    // serves-spec: SPEC-003#I34 - T-414 review: a transport stream cannot hold them, so there they are left out and the result
+    // says which clip lost its start.
+    [Trait("serves-spec", "SPEC-003")]
+    [Theory]
+    [InlineData("joined.ts")]
+    [InlineData("joined.M2TS")]
+    [InlineData("joined.mts")]
+    [InlineData("joined.m2t")]
+    public async Task AFirstClipBetweenKeyframes_IntoATransportStream_IsNamed_AndNothingExtraIsCopied(string output)
+    {
+        var head = new ClipHead(S(0), S(0), S(0.1), BetweenKeyframes: true);
+
+        var run = await JoinRunAsync(new HeadProbe(name => name == "clip1.mp4" ? head : Plain), 2, output);
+
+        run.Tokens.Should().NotContain(t => t.StartsWith("-copyinkf"));
+        run.Result.Warning.Should().Be(
+            "Clip 1 starts between keyframes. This output cannot hold the pictures ahead of its first keyframe, so they are "
+            + "left out. Join into an .mp4 or .mkv to keep them.");
+    }
+
+    // serves-spec: SPEC-003#I34 - T-414: only such a first clip. A later one's pictures are copied anyway, and the head of a
+    // file that is no MP4 or QuickTime is not read.
+    [Trait("serves-spec", "SPEC-003")]
+    [Theory]
+    [InlineData("clip2.mp4", Mp4)]
+    [InlineData("none", Mp4)]
+    [InlineData("clip1.mp4", "matroska,webm")]
+    public async Task NoOtherClipBetweenKeyframes_ChangesTheCommand(string between, string container)
+    {
+        var probe = new HeadProbe(name => name == between ? Between : Plain, container);
+
+        var run = await JoinRunAsync(probe, 2, "joined.mp4");
+
+        run.Tokens.Should().NotContain(t => t.StartsWith("-copyinkf"));
+    }
+
     // serves-spec: SPEC-003#I34 - T-412 review: a clip before that states no length (a recording never finalised) was stated
     // as long as the room alone, which put the next clip over all but its start. The join is refused.
     [Trait("serves-spec", "SPEC-003")]

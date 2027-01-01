@@ -58,11 +58,13 @@ public static class JoinArgsBuilder
     /// <paramref name="hidden"/> (T-394), when it holds any, are pictures to leave out by the same filter.
     /// <paramref name="filterFile"/> (T-394), when given, is a file holding <see cref="DropFilter"/>'s text, which the command then
     /// reads in place of carrying it: one too long for a command line.
+    /// <paramref name="keepLeading"/> (T-414) adds <c>-copyinkf:v</c>: the pictures ahead of the first keyframe are copied too.
+    /// Without it ffmpeg leaves them out, and it only ever meets such pictures at the start of the first clip.
     /// </summary>
     public static FfmpegArgs ConcatCopy(
         string listFilePath, string outputPath, bool ignoreUnknown = false, IReadOnlyList<int>? tracks = null,
         bool keepTimes = false, IReadOnlyList<RepeatedPicture>? repeated = null, int pictureOrdinal = 0,
-        IReadOnlyList<LeftOutPicture>? hidden = null, string? filterFile = null)
+        IReadOnlyList<LeftOutPicture>? hidden = null, string? filterFile = null, bool keepLeading = false)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(listFilePath);
         ArgumentException.ThrowIfNullOrWhiteSpace(outputPath);
@@ -95,6 +97,11 @@ public static class JoinArgsBuilder
         }
 
         args.Raw("-c", "copy");
+        if (keepLeading)
+        {
+            args.Raw("-copyinkf:v");
+        }
+
         if (DropFilter(repeated, hidden) is { } filter)
         {
             var option = "bsf:v:" + pictureOrdinal.ToString(CultureInfo.InvariantCulture);

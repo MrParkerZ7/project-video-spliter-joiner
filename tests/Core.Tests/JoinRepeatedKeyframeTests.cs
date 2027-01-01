@@ -143,9 +143,16 @@ public sealed class JoinRepeatedKeyframeTests : IDisposable
         new(index, cover ? "mjpeg" : "h264", "video", cover ? 64 : 320, cover ? 64 : 240, "yuv420p", null, null, "1/15360",
             StartTime: S(0), IsCoverPicture: cover, VideoDelay: delay);
 
-    private sealed class JointProbe : IMediaProbe, IRepeatedKeyframeProbe
+    private sealed class JointProbe : IMediaProbe, IRepeatedKeyframeProbe, IClipHeadProbe
     {
         public string Container { get; init; } = "mov,mp4,m4a,3gp,3g2,mj2";
+
+        /// <summary>The head of clip 1; null, as of every other clip, when it cannot be said.</summary>
+        public ClipHead? Head { get; init; }
+
+        public Task<ClipHead?> GetClipHeadAsync(
+            string path, int videoStreamIndex, IReadOnlyCollection<int> soundTracks, CancellationToken ct = default) =>
+            Task.FromResult(Path.GetFileName(path) == "clip1.mp4" ? Head : null);
 
         public StreamInfo[] Video { get; init; } = { Picture(0, 2) };
 
@@ -309,6 +316,25 @@ public sealed class JoinRepeatedKeyframeTests : IDisposable
 
         Durations(runner).Should().Equal("duration 3.998");
         Filter(runner).Should().Be(@"noise=drop=key*(eq(pos\,48)*between((pts-startpts)*tb\,3.479\,4.479))");
+    }
+
+    // serves-spec: SPEC-003#I41 - T-414: a first clip between keyframes has the pictures ahead of its first keyframe copied, so
+    // the command writes that first picture first and counts from it, not from the keyframe.
+    [Trait("serves-spec", "SPEC-003")]
+    [Fact]
+    public async Task WhereTheFirstClipStartsBetweenKeyframes_TheWindowIsCountedFromItsFirstPicture()
+    {
+        var probe = new JointProbe
+        {
+            Head = new ClipHead(S(0), S(0), S(0.1), BetweenKeyframes: true),
+            FirstPacket = S(1.5), // its first keyframe, where a copy would otherwise start
+        };
+
+        var runner = await JoinAsync(probe, 2);
+
+        runner.Command.Should().ContainSingle(t => t == "-copyinkf:v");
+        // The copy lands 4 s into the list, 3.9 s behind that first picture.
+        Filter(runner).Should().Be(@"noise=drop=key*(eq(pos\,48)*between((pts-startpts)*tb\,3.4\,4.4))");
     }
 
     [Fact]
