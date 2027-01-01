@@ -650,6 +650,10 @@ public sealed class JoinEngine : IJoinEngine
     /// (<see cref="CompatChecker.HasSpareDataTrack"/>, <see cref="CompatChecker.HasSpareMp4Subtitle"/>), only clip 1's tracks
     /// are copied.
     ///
+    /// <para><b>A data track ffmpeg knows (T-405)</b> in a later clip, at the position of a track of another kind of the first
+    /// clip's, follows the same rule: refused at a subtitle; else the first clip's cover or data track there is not copied
+    /// (<see cref="CompatChecker.KnownDataTracksOutOfPlace"/>).</para>
+    ///
     /// <para><b>Chapter tracks (T-404)</b> are never mapped, in any clip set: clip 1's are taken out of its tracks, and one a
     /// later clip has past them would be taken into the output while ffmpeg reads ahead, so clip 1's alone are mapped then.</para>
     /// </summary>
@@ -702,6 +706,26 @@ public sealed class JoinEngine : IJoinEngine
             spares |= CompatChecker.HasSpareDataTrack(first, clips[i]);
         }
 
+        // T-405: a later clip's data track ffmpeg knows follows the same rule where clip 1's track at its place is of another kind.
+        for (var i = 1; i < clips.Count; i++)
+        {
+            foreach (var (at, into) in CompatChecker.KnownDataTracksOutOfPlace(first, clips[i]))
+            {
+                if (into == CompatChecker.TrackKind.Subtitle)
+                {
+                    stray.Add(i + 1);
+                    strayInto.Add("subtitle");
+                    continue;
+                }
+
+                dropped.Add(i + 1); // the later clip's track has no place left, and is named with the others not copied
+                if (first.UnreadableExtras?.Any(t => t.Index == at) != true) // -ignore_unknown leaves those out already
+                {
+                    leftOut[at] = into;
+                }
+            }
+        }
+
         // T-404: a later clip's MP4 subtitle to spare stops a Matroska join, whether or not a clip has an unknown track.
         spares |= matroska && clips.Skip(1).Any(later => CompatChecker.HasSpareMp4Subtitle(first, later));
 
@@ -725,10 +749,12 @@ public sealed class JoinEngine : IJoinEngine
                 .ToList()
             : null;
 
-        // Mapped for the chapters alone, a later clip's other track with no place is left out too, and said.
+        // Mapped with a track of clip 1's left out, a later clip's other track with no place is left out too, and said (T-404, T-405).
         var sparesLeft = spares
-            || (chapterLeftOut && clips.Skip(1).Any(later => CompatChecker.HasTrackWithNoPlace(first, later)));
-        return new DataTracks(ignore, dropped, refusal, own, leftOut.Values.ToList(), sparesLeft, ReadLengths(clips));
+            || ((chapterLeftOut || leftOut.Count > 0)
+                && clips.Skip(1).Any(later => CompatChecker.HasTrackWithNoPlace(first, later, leftOut.Keys)));
+        return new DataTracks(
+            ignore, dropped.Distinct().Order().ToList(), refusal, own, leftOut.Values.ToList(), sparesLeft, ReadLengths(clips));
     }
 
     /// <summary>
@@ -784,7 +810,7 @@ public sealed class JoinEngine : IJoinEngine
 
     /// <summary>What <see cref="DataTracksOf"/> found.</summary>
     /// <param name="IgnoreUnknown">True when the command is to leave unknown tracks out.</param>
-    /// <param name="Dropped">The numbers (from 1) of the clips whose tracks of no known codec are not copied.</param>
+    /// <param name="Dropped">The numbers (from 1) of the clips with a data track, or one of no known codec, that is not copied.</param>
     /// <param name="Refusal">Why the clips cannot be joined, or null.</param>
     /// <param name="OwnTracks">The positions of clip 1's tracks where they alone are to be copied, else null (T-388).</param>
     /// <param name="LeftOut">The kinds of clip 1's tracks that are not copied, since a later clip's would be written there.</param>

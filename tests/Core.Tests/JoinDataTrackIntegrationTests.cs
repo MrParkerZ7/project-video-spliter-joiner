@@ -315,6 +315,149 @@ public sealed class JoinDataTrackIntegrationTests : IDisposable
         }
     }
 
+    /// <summary>3 s of picture and sound with a GoPro's data track (<c>gpmd</c>), which ffmpeg knows.</summary>
+    private async Task<string> GoProAsync()
+    {
+        var path = await TimecodedAsync(2, ".mp4");
+        RenameTimecodeTrack(path, "gpmd");
+        return path;
+    }
+
+    // serves-spec: SPEC-003#I49 - T-405, the repro, written first: a later clip's gpmd was written into clip 1's subtitle
+    // track, which then did not decode (invalid UTF-8), and the join reported it done.
+    [Trait("serves-spec", "SPEC-003")]
+    [SkippableTheory]
+    [InlineData(".mp4")]
+    [InlineData(".mov")]
+    public async Task A_later_clips_known_data_track_at_the_place_of_clip_ones_subtitle_is_refused(string output)
+    {
+        RequireBinaries();
+        var clips = new[] { await WithASpareTrackAsync('s', ".mp4"), await GoProAsync() };
+
+        var result = await JoinAsync(clips, "joined" + output);
+
+        result.Success.Should().BeFalse("the GoPro's data would be written into the subtitle track");
+        var mismatch = result.Refusal!.Mismatches.Should().ContainSingle().Subject;
+        mismatch.Field.Should().Be("track_layout");
+        mismatch.Detail.Should().StartWith("Clip 2 has a data track").And.Contain("its subtitle track");
+        Directory.GetFiles(_dir, "joined*").Should().BeEmpty("nothing is written");
+    }
+
+    // serves-spec: SPEC-003#I49 - T-405: the same gpmd was written into clip 1's cover picture (a frame that did not
+    // decode) or, as the ticket found before T-404, into its chapter track. Neither takes a packet now.
+    [Trait("serves-spec", "SPEC-003")]
+    [SkippableTheory]
+    [InlineData("cover", "Clip 1's cover picture was not copied")]
+    [InlineData("chapters", "Only clip 1's tracks were kept")]
+    public async Task A_later_clips_known_data_track_is_not_written_into_clip_ones_cover_or_chapter_track(string kind, string said)
+    {
+        RequireBinaries();
+        var first = kind == "cover" ? await CoveredAsync() : await ChapteredAsync();
+        var second = await GoProAsync();
+
+        var result = await JoinAsync(new[] { first, second }, "joined.mp4");
+
+        result.Success.Should().BeTrue(string.Join("; ", result.Refusal?.Mismatches.Select(m => m.Detail) ?? Array.Empty<string>()));
+        foreach (var selector in new[] { "v:0", "a:0" })
+        {
+            var each = await PacketCountAsync(first, selector) + await PacketCountAsync(second, selector);
+            (await PacketCountAsync(result.OutputPath!, selector)).Should().Be(each, selector);
+        }
+
+        (await DataPacketCountAsync(result.OutputPath!)).Should().Be(0);
+        (await PacketCountAsync(result.OutputPath!, "v:1")).Should().Be(0);
+        HeaderSeconds(result.OutputPath!).Should().BeApproximately(6, 0.3);
+        result.Warning.Should().Contain(said);
+        if (kind == "cover")
+        {
+            result.Warning.Should().Contain("data tracks of clip 2 (");
+        }
+    }
+
+    // serves-spec: SPEC-003#I49 - two data tracks of one kind are joined as before.
+    [Trait("serves-spec", "SPEC-003")]
+    [SkippableFact]
+    public async Task Two_GoPro_data_tracks_are_joined_with_every_packet()
+    {
+        RequireBinaries();
+        var clip = await GoProAsync();
+
+        var result = await JoinAsync(new[] { clip, clip }, "joined.mp4");
+
+        result.Success.Should().BeTrue(string.Join("; ", result.Refusal?.Mismatches.Select(m => m.Detail) ?? Array.Empty<string>()));
+        (await DataPacketCountAsync(result.OutputPath!)).Should().Be(2 * await DataPacketCountAsync(clip));
+        HeaderSeconds(result.OutputPath!).Should().BeApproximately(6, 0.3);
+        result.Warning.Should().BeNull();
+    }
+
+    // serves-spec: SPEC-003#I49 - T-405, the maps and what is said (g a GoPro's data track, k a KLV one, both known).
+    [Trait("serves-spec", "SPEC-003")]
+    [Theory]
+    [InlineData("v a p", "v a g", "0:0 0:1", "Clip 1's cover picture was not copied", "data tracks of clip 2 (")]
+    [InlineData("v a k", "v a g", "0:0 0:1", "The data track that clip 1 has was not copied from any clip", "data tracks of clip 2 (")]
+    [InlineData("v a g", "v a k", "0:0 0:1", "The data track that clip 1 has was not copied from any clip", "data tracks of clip 2 (")]
+    [InlineData("v a d", "v a g", "0", "data tracks of clips 1 and 2 (", null)]
+    [InlineData("v a c", "v a g", "0:0 0:1", "Only clip 1's tracks were kept", null)]
+    [InlineData("v a g", "v a g", "0", null, null)]
+    [InlineData("v a g", "v a", "0", null, null)]
+    [InlineData("v a", "v a g", "0", null, null)]
+    // review: with clip 1's track left out, clip 1's alone are mapped, so a later clip's further track is said to be left out
+    [InlineData("v a p", "v a g a", "0:0 0:1", "Only clip 1's tracks were kept", "Clip 1's cover picture was not copied")]
+    [InlineData("v a p", "v a g t", "0:0 0:1", "Only clip 1's tracks were kept", "Clip 1's cover picture was not copied")]
+    [InlineData("v a p", "v a d a", "0:0 0:1", "Only clip 1's tracks were kept", "Clip 1's cover picture was not copied")]
+    [InlineData("v a g", "v a d a", "0:0 0:1", "Only clip 1's tracks were kept", "The data track that clip 1 has")]
+    public async Task A_later_clips_known_data_track_is_never_mapped_into_a_track_of_another_kind(
+        string first, string second, string maps, string? said, string? alsoSaid)
+    {
+        var (result, run) = await JoinLayoutsAsync("joined.mp4", first, second);
+
+        result.Success.Should().BeTrue(string.Join("; ", result.Refusal?.Mismatches.Select(m => m.Detail) ?? Array.Empty<string>()));
+        run.Args.Where((_, i) => i > 0 && run.Args[i - 1] == "-map").Should().Equal(maps.Split(' '));
+        if (said is null)
+        {
+            result.Warning.Should().BeNull();
+            return;
+        }
+
+        result.Warning.Should().Contain(said);
+        if (alsoSaid is not null)
+        {
+            result.Warning.Should().Contain(alsoSaid);
+        }
+
+        result.Warning!.Contains("Only clip 1's tracks were kept").Should()
+            .Be(said.StartsWith("Only clip 1's", StringComparison.Ordinal));
+    }
+
+    // serves-spec: SPEC-003#I49 - a later clip's subtitle at the place of clip 1's left-out data track is said too.
+    [Trait("serves-spec", "SPEC-003")]
+    [Fact]
+    public async Task A_subtitle_at_the_place_of_clip_ones_left_out_data_track_is_said_to_be_left_out()
+    {
+        var (result, run) = await JoinLayoutsAsync("joined.mp4", "v a g", "v a k", "v a t");
+
+        result.Success.Should().BeTrue(string.Join("; ", result.Refusal?.Mismatches.Select(m => m.Detail) ?? Array.Empty<string>()));
+        run.Args.Should().ContainInConsecutiveOrder("-map", "0:0", "-map", "0:1").And.NotContain("0:2");
+        result.Warning.Should().Contain("Only clip 1's tracks were kept");
+    }
+
+    // serves-spec: SPEC-003#I49 - refused where clip 1 has a subtitle at its place.
+    [Trait("serves-spec", "SPEC-003")]
+    [Theory]
+    [InlineData("v a t", "v a g")]
+    [InlineData("v a m", "v a g")]
+    [InlineData("v a g t", "v a g k")]
+    public async Task A_later_clips_known_data_track_where_clip_one_has_a_subtitle_is_not_launched(string first, string second)
+    {
+        var (result, run) = await JoinLayoutsAsync("joined.mp4", first, second);
+
+        result.Success.Should().BeFalse();
+        var mismatch = result.Refusal!.Mismatches.Should().ContainSingle().Subject;
+        mismatch.Field.Should().Be("track_layout");
+        mismatch.Detail.Should().StartWith("Clip 2 has a data track").And.Contain("its subtitle track");
+        run.Args.Should().BeEmpty("nothing is launched");
+    }
+
     // serves-spec: SPEC-003#I47 - T-404, the repro, written first: -map 0 carried the chapter track, which stopped the join into
     // .mov ("Tag text incompatible with output codec id") and into .mkv ("Only audio, video, and subtitles are supported").
     [Trait("serves-spec", "SPEC-003")]
@@ -707,7 +850,7 @@ public sealed class JoinDataTrackIntegrationTests : IDisposable
 
     /// <summary>
     /// One letter a track: v picture, a sound, p a cover picture, d data of no known codec, s such a subtitle, u such a sound;
-    /// t a subtitle, m an MP4's subtitle, g a data track and c a chapter track that ffmpeg knows.
+    /// t a subtitle, m an MP4's subtitle, g and k data tracks of two kinds and c a chapter track that ffmpeg knows.
     /// </summary>
     private static MediaInfo Layout(string tracks)
     {
@@ -737,6 +880,9 @@ public sealed class JoinDataTrackIntegrationTests : IDisposable
                     break;
                 case "m":
                     others.Add(new StreamInfo(i, "mov_text", "subtitle", null, null, null, null, null, null, CodecTag: "text"));
+                    break;
+                case "k":
+                    others.Add(new StreamInfo(i, "klv", "data", null, null, null, null, null, null, CodecTag: "KLVA"));
                     break;
                 case "g" or "c":
                     others.Add(new StreamInfo(i, "bin_data", "data", null, null, null, null, null, null, CodecTag: kinds[i] == "g" ? "gpmd" : "text"));

@@ -241,6 +241,34 @@ public static class CompatChecker
             : null;
 
     /// <summary>
+    /// T-405: where a later clip's data track that ffmpeg knows (a GoPro's <c>gpmd</c>) sits at the position of a track of another
+    /// kind of the first clip's, its packets would be written into that track. Each such position, with what the first clip holds
+    /// there: a subtitle, a cover, a data track of another codec or tag, or one of no known codec. A picture, a sound or a font
+    /// there is refused by <see cref="Compare"/>, and a chapter track is never mapped.
+    /// </summary>
+    internal static IEnumerable<(int At, TrackKind Into)> KnownDataTracksOutOfPlace(MediaInfo first, MediaInfo later)
+    {
+        var own = Tracks(first);
+        foreach (var track in later.OtherTracks ?? Array.Empty<StreamInfo>())
+        {
+            var at = track.Index;
+            if (track.Type != "data" || IsChapterTrack(track) || HasNoKnownCodec(later, at) || at >= own.Length
+                || own[at].Kind is not (TrackKind.Subtitle or TrackKind.Cover or TrackKind.Data))
+            {
+                continue;
+            }
+
+            if (first.OtherTracks?.FirstOrDefault(t => t.Index == at) is { Type: "data" } mine
+                && mine.CodecName == track.CodecName && mine.CodecTag == track.CodecTag)
+            {
+                continue; // one kind, gpmd after gpmd
+            }
+
+            yield return (at, own[at].Kind);
+        }
+    }
+
+    /// <summary>
     /// T-353: true where a later clip holds, past the first clip's last track, a data track ffmpeg knows: it stops the whole
     /// join if ffmpeg takes it into the output while it reads ahead.
     /// </summary>
@@ -279,14 +307,16 @@ public static class CompatChecker
     /// <summary>
     /// T-404: true where a later clip holds a track with no place in a join that maps the first clip's tracks but its chapter
     /// ones: past the first clip's last track, or where the first clip has a chapter track. Its own chapter tracks do not count,
-    /// nor do tracks of no known codec, which the join names apart.
+    /// nor do tracks of no known codec, which the join names apart. T-405: a picture, sound, subtitle or cover at one of
+    /// <paramref name="leftOut"/>, the positions of the first clip's tracks that are not mapped, has none either; a data track
+    /// there is named with the data tracks not copied.
     /// </summary>
-    internal static bool HasTrackWithNoPlace(MediaInfo first, MediaInfo later)
+    internal static bool HasTrackWithNoPlace(MediaInfo first, MediaInfo later, IReadOnlyCollection<int> leftOut)
     {
         var own = Tracks(first);
         var tracks = Tracks(later);
         return Enumerable.Range(0, tracks.Length).Any(at =>
-            (at >= own.Length || own[at].Kind == TrackKind.Chapters)
+            (at >= own.Length || own[at].Kind == TrackKind.Chapters || (leftOut.Contains(at) && tracks[at].Kind != TrackKind.Data))
             && tracks[at].Kind != TrackKind.Chapters
             && !HasNoKnownCodec(later, at));
     }

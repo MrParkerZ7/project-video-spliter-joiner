@@ -12,6 +12,10 @@ goal; `0.1.0` is the first end-to-end, shippable cut.
   carried before is out of support and gets no more security fixes. Nothing to install: the runtime still ships inside the app.
 
 ### Fixed
+- **A join no longer writes a GoPro's data into another video's subtitle or cover.** The data track that a GoPro records,
+  in a later video at the place where the first video keeps a subtitle, broke the subtitles; at a cover picture it broke
+  that picture. The join was reported done. A join with a subtitle there is now refused before it starts. A cover picture
+  of the first video, or a data track of another kind, is left out instead, and the result line says so.
 - **Videos with chapters, or with MP4 subtitles, no longer make a join fail with ffmpeg's error.** A join of videos with
   chapters now works into every format that takes their picture and sound, `.mov` and `.mkv` included. A join has never kept
   chapters, and the result line now says so. An `.mkv` cannot hold an MP4 subtitle without converting it: where the first
