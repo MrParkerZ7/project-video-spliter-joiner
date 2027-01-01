@@ -46,6 +46,7 @@ public sealed class JoinHiddenStartTests : IDisposable
     {
         private readonly Func<string, ClipHead?> _head;
         private readonly string _container;
+        private readonly StreamInfo[]? _others;
         private readonly StreamInfo[] _video;
 
         private readonly string _sound;
@@ -56,8 +57,9 @@ public sealed class JoinHiddenStartTests : IDisposable
 
         public HeadProbe(
             Func<string, ClipHead?> head, string container = Mp4, StreamInfo[]? video = null, string sound = "aac", int extras = 0,
-            Func<string, TimeSpan>? length = null)
+            Func<string, TimeSpan>? length = null, StreamInfo[]? others = null)
         {
+            _others = others;
             _length = length ?? (_ => S(5));
             _head = head;
             _container = container;
@@ -75,7 +77,7 @@ public sealed class JoinHiddenStartTests : IDisposable
                 _length(Path.GetFileName(path)), _container,
                 _video,
                 new[] { new StreamInfo(1, _sound, "audio", null, null, null, 48000, 2, "1/48000") },
-                ExtraStreams: _extras)));
+                ExtraStreams: _extras, OtherTracks: _others)));
 
         public List<int> SoundAsked { get; } = new();
 
@@ -414,6 +416,20 @@ public sealed class JoinHiddenStartTests : IDisposable
         detail.Contains(".mkv", StringComparison.Ordinal).Should().Be(mkv);
         detail.Contains("clip first", StringComparison.Ordinal).Should().Be(first);
         detail.Should().Contain("re-encodes");
+    }
+
+    // serves-spec: SPEC-003#I47 - T-404: a chapter track is never mapped, so it does not keep the clips out of an .mkv.
+    [Trait("serves-spec", "SPEC-003")]
+    [Fact]
+    public async Task TheRefusal_OffersMkvToClipsWithChapters()
+    {
+        var chapter = new StreamInfo(2, "bin_data", "data", null, null, null, null, null, "1/1000", CodecTag: "text");
+        var probe = new HeadProbe(
+            name => name == "clip1.mp4" ? Plain : Gapped, sound: "pcm_s16le", extras: 1, others: new[] { chapter });
+
+        var result = await RunAsync(probe, 2, "joined.mp4");
+
+        result.Refusal!.Mismatches.Single().Detail.Should().Contain(".mkv");
     }
 
     // serves-spec: SPEC-003#I34 - a track that is asked about leaves a gap when it begins more than a tenth of a second after

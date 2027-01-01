@@ -361,7 +361,8 @@ public sealed class JoinCutOffClipIntegrationTests : IDisposable
         var result = await JoinAsync("mp4", path, path);
 
         result.Warning.Should().Be(
-            "Clip 1's header states 0.7 s more than its picture and sound last, so the joined video has a gap of about 0.7 s at 0:10.");
+            "Clip 1's header states 0.7 s more than its picture and sound last, so the joined video has a gap of about 0.7 s at 0:10. "
+            + "Chapters were not copied: a join does not keep them.");
     }
 
     // serves-spec: SPEC-003#I45 - a subtitle on screen when the file stops states a time past it, and hides nothing.

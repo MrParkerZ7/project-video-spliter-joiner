@@ -159,10 +159,10 @@ public static class CompatChecker
                 return;
             }
 
-            // T-413: and it must count in that track's steps. So must a subtitle, whether clip 1 holds a subtitle, a chapter or a
-            // data track there, and a second video in MJPEG or PNG that runs as a video.
+            // T-413: and it must count in that track's steps. So must a subtitle, whether clip 1 holds a subtitle or a data track
+            // there (its chapter track is never written, T-404), and a second video in MJPEG or PNG that runs as a video.
             var timed = further
-                || (later[at].Kind == TrackKind.Subtitle && kind is TrackKind.Subtitle or TrackKind.Chapters or TrackKind.Data)
+                || (later[at].Kind == TrackKind.Subtitle && kind is TrackKind.Subtitle or TrackKind.Data)
                 || (kind == TrackKind.Cover && later[at].Kind == kind && first[at].TimeBase is not null && later[at].TimeBase is not null);
             if (timed && !SameTimeBase(first[at].TimeBase, later[at].TimeBase))
             {
@@ -241,15 +241,54 @@ public static class CompatChecker
             : null;
 
     /// <summary>
-    /// T-353: true where a later clip holds, past the first clip's last track, one that stops the whole join if ffmpeg takes it
-    /// into the output while it reads ahead: a data track ffmpeg knows, or for a Matroska output an MP4's subtitle.
+    /// T-353: true where a later clip holds, past the first clip's last track, a data track ffmpeg knows: it stops the whole
+    /// join if ffmpeg takes it into the output while it reads ahead.
     /// </summary>
-    internal static bool HasSpareTrackToLeave(MediaInfo first, MediaInfo later, bool matroska)
+    internal static bool HasSpareDataTrack(MediaInfo first, MediaInfo later)
     {
         var tracks = Tracks(later);
-        return Enumerable.Range(0, tracks.Length).Skip(Tracks(first).Length).Any(at =>
-            (tracks[at].Kind == TrackKind.Data && !HasNoKnownCodec(later, at))
-            || (matroska && tracks[at].Kind == TrackKind.Subtitle && tracks[at].Codec == "mov_text"));
+        return Enumerable.Range(0, tracks.Length).Skip(Tracks(first).Length)
+            .Any(at => tracks[at].Kind == TrackKind.Data && !HasNoKnownCodec(later, at));
+    }
+
+    /// <summary>
+    /// T-404: true where a later clip holds an MP4's subtitle past the first clip's last track: a Matroska join fails if ffmpeg
+    /// takes it into the output while it reads ahead.
+    /// </summary>
+    internal static bool HasSpareMp4Subtitle(MediaInfo first, MediaInfo later) =>
+        Tracks(later).Skip(Tracks(first).Length).Any(IsMp4Subtitle);
+
+    /// <summary>T-404: true for a clip that holds an MP4's subtitle (<c>mov_text</c>), which Matroska does not take.</summary>
+    internal static bool HasMp4Subtitle(MediaInfo info) => Tracks(info).Any(IsMp4Subtitle);
+
+    private static bool IsMp4Subtitle(Track track) => track.Kind == TrackKind.Subtitle && track.Codec == "mov_text";
+
+    /// <summary>
+    /// A chapter track of an MP4 or QuickTime file: a data track tagged <c>text</c> (T-343) or <c>tx3g</c> (T-404), the text
+    /// formats ffmpeg reads as data where the file names them as its chapters.
+    /// </summary>
+    internal static bool IsChapterTrack(StreamInfo track) => track.Type == "data" && track.CodecTag is "text" or "tx3g";
+
+    /// <summary>
+    /// T-404: the positions of a clip's chapter tracks. The concat demuxer carries no chapters, such a track sends no packet, and
+    /// ffmpeg's QuickTime and Matroska writers refuse it, so a join never maps one.
+    /// </summary>
+    internal static IReadOnlyList<int> ChapterTracks(MediaInfo info) =>
+        Tracks(info).Select((track, at) => (track.Kind, At: at)).Where(t => t.Kind == TrackKind.Chapters).Select(t => t.At).ToList();
+
+    /// <summary>
+    /// T-404: true where a later clip holds a track with no place in a join that maps the first clip's tracks but its chapter
+    /// ones: past the first clip's last track, or where the first clip has a chapter track. Its own chapter tracks do not count,
+    /// nor do tracks of no known codec, which the join names apart.
+    /// </summary>
+    internal static bool HasTrackWithNoPlace(MediaInfo first, MediaInfo later)
+    {
+        var own = Tracks(first);
+        var tracks = Tracks(later);
+        return Enumerable.Range(0, tracks.Length).Any(at =>
+            (at >= own.Length || own[at].Kind == TrackKind.Chapters)
+            && tracks[at].Kind != TrackKind.Chapters
+            && !HasNoKnownCodec(later, at));
     }
 
     /// <summary>How many tracks a clip holds: the join copies these of clip 1 where the later clips disagree beyond them.</summary>
@@ -270,6 +309,11 @@ public static class CompatChecker
             var tracks = Tracks(info);
             for (var at = 0; at < tracks.Length; at++)
             {
+                if (tracks[at].Kind == TrackKind.Chapters)
+                {
+                    continue; // never mapped (T-404), so nothing is written into one
+                }
+
                 var leftOut = at < own && HasNoKnownCodec(infos[0], at);
                 if (at < own && !leftOut)
                 {
@@ -365,8 +409,7 @@ public static class CompatChecker
         {
             "subtitle" => TrackKind.Subtitle,
             "attachment" => TrackKind.Font,
-            "data" when other.CodecTag == "text" => TrackKind.Chapters,
-            _ => TrackKind.Data,
+            _ => IsChapterTrack(other) ? TrackKind.Chapters : TrackKind.Data,
         };
 
         var picture = Picture(info)?.Index;

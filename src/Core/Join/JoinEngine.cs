@@ -223,6 +223,15 @@ public sealed class JoinEngine : IJoinEngine
 
         try
         {
+            // T-404: Matroska takes no MP4 text subtitle, and a stream copy cannot turn it into one it takes (I21).
+            if (IsMatroskaName(outFull) && CompatChecker.HasMp4Subtitle(clips[0]))
+            {
+                return JoinResult.Refused(CompatReport.Incompatible(new[]
+                {
+                    new Mismatch("mp4_subtitle", Mp4SubtitleRefusal(req.InputPaths[0], outFull)),
+                }));
+            }
+
             // T-353: a data track of no known codec is left out, and so is a track of clip 1's that a later clip's would be written
             // into; refused where that would take sound, picture or subtitles with it.
             var data = DataTracksOf(clips, IsMatroskaName(outFull));
@@ -365,7 +374,7 @@ public sealed class JoinEngine : IJoinEngine
                 {
                     ShortNote(shortClips), drift, StartLeftOutNote(starts.StartLeftOut), HiddenStartNote(hiding), PiecesNote(ends.Pieced),
                     MidGroupNote(midGroup), DataTrackNote(data.Dropped),
-                    LeftOutNote(data.LeftOut), SpareTracksNote(data.SparesLeft), warning,
+                    LeftOutNote(data.LeftOut), SpareTracksNote(data.SparesLeft), ChapterNote(clips), warning,
                 }
                 .Where(n => n is not null)
                 .ToList();
@@ -575,9 +584,10 @@ public sealed class JoinEngine : IJoinEngine
             return string.Empty;
         }
 
-        // A data track ffmpeg knows and an MP4 text subtitle are refused there; a track of no known codec is left out (I35).
+        // A data track ffmpeg knows and an MP4 text subtitle are refused there; a track of no known codec is left out (I35),
+        // and so is a chapter track (I47).
         var refused = clips.Any(c => c.OtherTracks?.Any(t =>
-            (t.Type == "data" && t.CodecName != "unknown") || t.CodecName == "mov_text") == true);
+            (t.Type == "data" && t.CodecName != "unknown" && !CompatChecker.IsChapterTrack(t)) || t.CodecName == "mov_text") == true);
         return refused
             ? " To keep it in step, save the clips again without their subtitle and data tracks, and join them into an .mkv."
             : " To keep it in step, give the output a name ending in .mkv.";
@@ -637,7 +647,11 @@ public sealed class JoinEngine : IJoinEngine
     /// <c>-ignore_unknown</c> is asked for only where the first clip has such a track and every one of them is a data track: a
     /// picture or sound of no known codec is never left out quietly. Where a later clip's track could be written into another
     /// one beyond clip 1's (T-388, <see cref="CompatChecker.SpareTracksCollide"/>), or would stop the whole join
-    /// (<see cref="CompatChecker.HasSpareTrackToLeave"/>), only clip 1's tracks are copied.
+    /// (<see cref="CompatChecker.HasSpareDataTrack"/>, <see cref="CompatChecker.HasSpareMp4Subtitle"/>), only clip 1's tracks
+    /// are copied.
+    ///
+    /// <para><b>Chapter tracks (T-404)</b> are never mapped, in any clip set: clip 1's are taken out of its tracks, and one a
+    /// later clip has past them would be taken into the output while ffmpeg reads ahead, so clip 1's alone are mapped then.</para>
     /// </summary>
     private static DataTracks DataTracksOf(IReadOnlyList<MediaInfo> clips, bool matroska)
     {
@@ -685,8 +699,16 @@ public sealed class JoinEngine : IJoinEngine
                 }
             }
 
-            spares |= CompatChecker.HasSpareTrackToLeave(first, clips[i], matroska);
+            spares |= CompatChecker.HasSpareDataTrack(first, clips[i]);
         }
+
+        // T-404: a later clip's MP4 subtitle to spare stops a Matroska join, whether or not a clip has an unknown track.
+        spares |= matroska && clips.Skip(1).Any(later => CompatChecker.HasSpareMp4Subtitle(first, later));
+
+        var chapters = CompatChecker.ChapterTracks(first);
+        var tracksOfFirst = CompatChecker.TrackCount(first);
+        var chapterLeftOut = chapters.Count > 0
+            || clips.Skip(1).Any(later => CompatChecker.ChapterTracks(later).Any(at => at >= tracksOfFirst));
 
         var ignore = first.UnreadableExtras is { Count: > 0 } extras
             && extras.All(s => string.Equals(s.Type, "data", StringComparison.OrdinalIgnoreCase))
@@ -696,12 +718,17 @@ public sealed class JoinEngine : IJoinEngine
             : null;
 
         // Null copies every track ffmpeg finds, as ever.
-        var own = spares || leftOut.Count > 0
-            ? Enumerable.Range(0, CompatChecker.TrackCount(first))
-                .Where(at => !leftOut.ContainsKey(at) && (!ignore || first.UnreadableExtras?.Any(t => t.Index == at) != true))
+        var own = spares || leftOut.Count > 0 || chapterLeftOut
+            ? Enumerable.Range(0, tracksOfFirst)
+                .Where(at => !leftOut.ContainsKey(at) && !chapters.Contains(at)
+                    && (!ignore || first.UnreadableExtras?.Any(t => t.Index == at) != true))
                 .ToList()
             : null;
-        return new DataTracks(ignore, dropped, refusal, own, leftOut.Values.ToList(), spares, ReadLengths(clips));
+
+        // Mapped for the chapters alone, a later clip's other track with no place is left out too, and said.
+        var sparesLeft = spares
+            || (chapterLeftOut && clips.Skip(1).Any(later => CompatChecker.HasTrackWithNoPlace(first, later)));
+        return new DataTracks(ignore, dropped, refusal, own, leftOut.Values.ToList(), sparesLeft, ReadLengths(clips));
     }
 
     /// <summary>
@@ -713,6 +740,23 @@ public sealed class JoinEngine : IJoinEngine
 
     private static string? SpareTracksNote(bool sparesLeft) =>
         sparesLeft ? "Only clip 1's tracks were kept: the extra tracks of later clips could not be joined." : null;
+
+    /// <summary>T-404: what a join says where a clip has chapters in a track of its own. The concat demuxer carries none.</summary>
+    private static string? ChapterNote(IReadOnlyList<MediaInfo> clips) =>
+        clips.Any(c => CompatChecker.ChapterTracks(c).Count > 0) ? "Chapters were not copied: a join does not keep them." : null;
+
+    /// <summary>
+    /// T-404: why an MP4 text subtitle of clip 1's is refused for a Matroska output, and the ways that work: an output name of
+    /// clip 1's own kind, which takes the subtitle as it is, or clip 1 without it.
+    /// </summary>
+    private static string Mp4SubtitleRefusal(string first, string outFull)
+    {
+        var own = Path.GetExtension(first).ToLowerInvariant();
+        var keeps = own is ".mp4" or ".m4v" or ".mov" or ".3gp" or ".3g2" ? own : ".mp4";
+        return $"Clip 1 has an MP4 text subtitle, which an {Path.GetExtension(outFull).ToLowerInvariant()} file cannot take without "
+            + $"converting it. To join: give the output a name ending in {keeps}, which keeps the subtitle, or save clip 1 again "
+            + "without its subtitle.";
+    }
 
     /// <summary>What a join says of clip 1's tracks it did not copy (T-353). A chapter track holds nothing a join keeps.</summary>
     private static string? LeftOutNote(IReadOnlyList<CompatChecker.TrackKind> kinds)
@@ -820,7 +864,8 @@ public sealed class JoinEngine : IJoinEngine
                 continue;
             }
 
-            extraTracks |= info.ExtraStreams > 0;
+            // A chapter track is never mapped (T-404), so it does not keep the clips out of an .mkv.
+            extraTracks |= info.ExtraStreams > CompatChecker.ChapterTracks(info).Count;
             if (!SplitArgsBuilder.IsMovContainer(info.Container))
             {
                 continue;
@@ -1187,7 +1232,7 @@ public sealed class JoinEngine : IJoinEngine
     /// <param name="Hiding">The numbers (from 1) of the clips that show what they hide.</param>
     /// <param name="Unjoined">The later clips that cannot be joined cleanly into this output (T-356).</param>
     /// <param name="Gapped">How many clips, the first one counted, would leave a silent stretch after another.</param>
-    /// <param name="ExtraTracks">True when a clip has a track that is neither a picture nor sound.</param>
+    /// <param name="ExtraTracks">True when a clip has a track that is neither a picture nor sound, a chapter track aside.</param>
     /// <param name="SoundEnded">True when a sound track of such a clip ended before its picture starts.</param>
     /// <param name="MatroskaRefuses">True when such a clip has uncompressed sound that Matroska does not take.</param>
     /// <param name="KeepsTimes">True when the times are copied as they are, so the first clip's hidden footage stays hidden.</param>

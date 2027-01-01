@@ -239,9 +239,9 @@ public sealed class JoinDataTrackIntegrationTests : IDisposable
     private static async Task<int> DataPacketCountAsync(string path) => await PacketCountAsync(path, "d");
 
     /// <summary>3 s of picture and sound with two chapters, which an MP4 keeps in a text track of its own.</summary>
-    private async Task<string> ChapteredAsync()
+    private async Task<string> ChapteredAsync(string extension = ".mp4")
     {
-        var path = In("chaptered.mp4");
+        var path = In("chaptered" + extension);
         await File.WriteAllTextAsync(In("chapters.txt"), ";FFMETADATA1\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=1500\ntitle=one\n"
             + "[CHAPTER]\nTIMEBASE=1/1000\nSTART=1500\nEND=3000\ntitle=two\n");
         await MakeAsync(FfmpegArgs.ForFfmpeg().Raw("-y", "-loglevel", "error")
@@ -312,6 +312,251 @@ public sealed class JoinDataTrackIntegrationTests : IDisposable
         else
         {
             result.Warning.Should().Contain(said);
+        }
+    }
+
+    // serves-spec: SPEC-003#I47 - T-404, the repro, written first: -map 0 carried the chapter track, which stopped the join into
+    // .mov ("Tag text incompatible with output codec id") and into .mkv ("Only audio, video, and subtitles are supported").
+    [Trait("serves-spec", "SPEC-003")]
+    [SkippableTheory]
+    [InlineData(".mp4", ".mov", 1)]
+    [InlineData(".mp4", ".mov", 2)]
+    [InlineData(".mov", ".mov", 2)]
+    [InlineData(".mp4", ".mkv", 1)]
+    [InlineData(".mov", ".mkv", 2)]
+    [InlineData(".mp4", ".mp4", 2)]
+    public async Task Clips_with_chapters_join_with_every_picture_and_sound_packet(string source, string output, int count)
+    {
+        RequireBinaries();
+        var clip = await ChapteredAsync(source);
+
+        var result = await JoinAsync(Enumerable.Repeat(clip, count).ToArray(), "joined" + output);
+
+        result.Success.Should().BeTrue(string.Join("; ", result.Refusal?.Mismatches.Select(m => m.Detail) ?? Array.Empty<string>()));
+        foreach (var selector in new[] { "v:0", "a:0" })
+        {
+            (await PacketCountAsync(result.OutputPath!, selector)).Should().Be(count * await PacketCountAsync(clip, selector), selector);
+        }
+
+        (await DataPacketCountAsync(result.OutputPath!)).Should().Be(0);
+        result.Warning.Should().Contain("Chapters were not copied");
+    }
+
+    // serves-spec: SPEC-003#I47 - a chapter track another tool wrote as tx3g is read as data all the same, and stopped the join.
+    [Trait("serves-spec", "SPEC-003")]
+    [SkippableTheory]
+    [InlineData(".mkv")]
+    [InlineData(".mov")]
+    public async Task A_chapter_track_tagged_tx3g_is_left_out_too(string output)
+    {
+        RequireBinaries();
+        var clip = await ChapteredAsync();
+        RenameSampleEntry(clip, "text", "tx3g");
+
+        var result = await JoinAsync(new[] { clip, clip }, "joined" + output);
+
+        result.Success.Should().BeTrue(string.Join("; ", result.Refusal?.Mismatches.Select(m => m.Detail) ?? Array.Empty<string>()));
+        (await PacketCountAsync(result.OutputPath!, "v:0")).Should().Be(2 * await PacketCountAsync(clip, "v:0"));
+        result.Warning.Should().Contain("Chapters were not copied");
+    }
+
+    // serves-spec: SPEC-003#I47 - T-404: a later clip's subtitle where clip 1 has its chapter track was refused over the time base
+    // of a track that is no longer written; it is left out, and said.
+    [Trait("serves-spec", "SPEC-003")]
+    [SkippableTheory]
+    [InlineData(".mp4")]
+    [InlineData(".mkv")]
+    public async Task A_later_clips_subtitle_where_clip_one_has_chapters_is_left_out(string output)
+    {
+        RequireBinaries();
+        var first = await ChapteredAsync();
+        var second = await WithASpareTrackAsync('s', ".mp4");
+
+        var result = await JoinAsync(new[] { first, second }, "joined" + output);
+
+        result.Success.Should().BeTrue(string.Join("; ", result.Refusal?.Mismatches.Select(m => m.Detail) ?? Array.Empty<string>()));
+        foreach (var selector in new[] { "v:0", "a:0" })
+        {
+            var each = await PacketCountAsync(first, selector) + await PacketCountAsync(second, selector);
+            (await PacketCountAsync(result.OutputPath!, selector)).Should().Be(each, selector);
+        }
+
+        result.Warning.Should().Contain("Only clip 1's tracks were kept").And.Contain("Chapters were not copied");
+    }
+
+    /// <summary>A track's sample entry renamed in the file's own index.</summary>
+    private static void RenameSampleEntry(string path, string from, string to)
+    {
+        var bytes = File.ReadAllBytes(path);
+        var renamed = 0;
+        for (var i = 0; i + 20 <= bytes.Length; i++)
+        {
+            if (Encoding.ASCII.GetString(bytes, i, 4) == "stsd" && Encoding.ASCII.GetString(bytes, i + 16, 4) == from)
+            {
+                Encoding.ASCII.GetBytes(to).CopyTo(bytes, i + 16);
+                renamed++;
+            }
+        }
+
+        renamed.Should().Be(1, "the chapter track's entry");
+        File.WriteAllBytes(path, bytes);
+    }
+
+    // serves-spec: SPEC-003#I47 - T-404: with clip 1's metadata track ffmpeg reads ahead, takes a later clip's chapter track into
+    // the output as one more, and the whole join failed.
+    [Trait("serves-spec", "SPEC-003")]
+    [SkippableTheory]
+    [InlineData(".mkv")]
+    [InlineData(".mov")]
+    public async Task A_later_clips_chapter_track_read_ahead_does_not_stop_the_join(string output)
+    {
+        RequireBinaries();
+        var first = await TimecodedAsync(1, ".mp4");
+        TurnIntoMetadataTrack(first);
+        var second = await ChapteredBehindMetadataAsync();
+
+        var result = await JoinAsync(new[] { first, second }, "joined" + output);
+
+        result.Success.Should().BeTrue(string.Join("; ", result.Refusal?.Mismatches.Select(m => m.Detail) ?? Array.Empty<string>()));
+        foreach (var selector in new[] { "v:0", "a:0" })
+        {
+            var each = await PacketCountAsync(first, selector) + await PacketCountAsync(second, selector);
+            (await PacketCountAsync(result.OutputPath!, selector)).Should().Be(each, selector);
+        }
+
+        result.Warning.Should().Contain("Chapters were not copied").And.NotContain("Only clip 1's");
+    }
+
+    // serves-spec: SPEC-003#I48 - T-404: Matroska takes no MP4 subtitle, so the join failed with ffmpeg's "Subtitle codec 94213 is
+    // not supported". It is refused before ffmpeg, and the output name the refusal gives keeps every cue.
+    [Trait("serves-spec", "SPEC-003")]
+    [SkippableTheory]
+    [InlineData(".mp4")]
+    [InlineData(".mov")]
+    public async Task An_mp4_subtitle_is_refused_into_matroska_and_the_named_output_keeps_it(string source)
+    {
+        RequireBinaries();
+        var clip = await WithASpareTrackAsync('s', source);
+        var clips = new[] { clip, clip };
+
+        var refused = await JoinAsync(clips, "joined.mkv");
+
+        refused.Success.Should().BeFalse();
+        var mismatch = refused.Refusal!.Mismatches.Should().ContainSingle().Subject;
+        mismatch.Field.Should().Be("mp4_subtitle");
+        mismatch.Detail.Should().Contain($"ending in {source}");
+        refused.LogFilePath.Should().BeNull("ffmpeg was not run");
+        Directory.GetFiles(_dir, "joined*").Should().BeEmpty("nothing is written");
+
+        var result = await JoinAsync(clips, "joined" + source);
+
+        result.Success.Should().BeTrue(string.Join("; ", result.Refusal?.Mismatches.Select(m => m.Detail) ?? Array.Empty<string>()));
+        foreach (var selector in new[] { "v:0", "a:0" })
+        {
+            (await PacketCountAsync(result.OutputPath!, selector)).Should().Be(2 * await PacketCountAsync(clip, selector), selector);
+        }
+
+        // Counted as cues: the writer fills the time between cues with empty packets of its own.
+        await MakeAsync(FfmpegArgs.ForFfmpeg().Raw("-y", "-loglevel", "error").Input(result.OutputPath!)
+            .Raw("-map", "0:s:0").Output(In("cues.srt")));
+        (await File.ReadAllLinesAsync(In("cues.srt"))).Count(line => line == "hello").Should().Be(2);
+    }
+
+    // serves-spec: SPEC-003#I47 - a chapter track is never mapped, clip 1's or a later clip's past clip 1's last track; another
+    // track that then has no place is said to be left out, as is a later clip's MP4 subtitle for a Matroska output (I48).
+    [Trait("serves-spec", "SPEC-003")]
+    [Theory]
+    [InlineData("v a c", "v a c", "joined.mp4", "0:0 0:1", false)]
+    [InlineData("v a c", "v a c", "joined.mkv", "0:0 0:1", false)]
+    [InlineData("v a c a", "v a c a", "joined.mov", "0:0 0:1 0:3", false)]
+    [InlineData("v a c", "v a", "joined.mkv", "0:0 0:1", false)]
+    [InlineData("v a", "v a c", "joined.mov", "0:0 0:1", false)]
+    [InlineData("v a d", "v a d c", "joined.mkv", "0:0 0:1", false)]
+    [InlineData("v a", "v a c a", "joined.mp4", "0:0 0:1", true)]
+    [InlineData("v a c", "v a m", "joined.mkv", "0:0 0:1", true)]
+    [InlineData("v a", "v a m", "joined.mkv", "0:0 0:1", true)]
+    [InlineData("v a", "v a m", "joined.mka", "0:0 0:1", true)]
+    // nothing of this touches clips with no chapter track, into an output that takes their subtitle
+    [InlineData("v a", "v a m", "joined.mp4", "0", false)]
+    [InlineData("v a m", "v a m", "joined.mp4", "0", false)]
+    [InlineData("v a t", "v a t", "joined.mkv", "0", false)]
+    public async Task A_chapter_track_is_never_mapped(string first, string second, string output, string maps, bool onlyFirst)
+    {
+        var (result, run) = await JoinLayoutsAsync(output, first, second);
+
+        result.Success.Should().BeTrue(string.Join("; ", result.Refusal?.Mismatches.Select(m => m.Detail) ?? Array.Empty<string>()));
+        run.Args.Where((_, i) => i > 0 && run.Args[i - 1] == "-map").Should().Equal(maps.Split(' '));
+        (result.Warning?.Contains("Chapters were not copied", StringComparison.Ordinal) ?? false)
+            .Should().Be((first + second).Contains('c'));
+        (result.Warning?.Contains("Only clip 1's tracks were kept", StringComparison.Ordinal) ?? false).Should().Be(onlyFirst);
+    }
+
+    // serves-spec: SPEC-003#I48 - clip 1's MP4 subtitle is refused for a Matroska output before ffmpeg, however it is spelled.
+    [Trait("serves-spec", "SPEC-003")]
+    [Theory]
+    [InlineData("v a m", "joined.mkv", "an .mkv")]
+    [InlineData("v a m", "joined.MKV", "an .mkv")]
+    [InlineData("v a c m", "joined.mka", "an .mka")]
+    public async Task An_mp4_subtitle_of_clip_ones_is_refused_for_matroska(string tracks, string output, string named)
+    {
+        var (result, run) = await JoinLayoutsAsync(output, tracks);
+
+        result.Success.Should().BeFalse();
+        var mismatch = result.Refusal!.Mismatches.Should().ContainSingle().Subject;
+        mismatch.Field.Should().Be("mp4_subtitle");
+        mismatch.Detail.Should().Contain(named).And.Contain("ending in .mp4").And.Contain("without its subtitle");
+        run.Args.Should().BeEmpty("nothing is launched");
+    }
+
+    private async Task<(JoinResult Result, ArgsRecorder Run)> JoinLayoutsAsync(string output, params string[] layouts)
+    {
+        var clips = layouts.Select((_, i) => In($"{(char)('a' + i)}.mp4")).ToArray();
+        Array.ForEach(clips, clip => File.WriteAllText(clip, "clip"));
+        var run = new ArgsRecorder();
+        var probe = new LayoutProbe(path => Layout(layouts[Path.GetFileName(path)[0] - 'a']));
+
+        var result = await new JoinEngine(run, probe, new ErrorLogWriter(In("logs")))
+            .JoinAsync(new JoinRequest(clips, In(output)));
+        return (result, run);
+    }
+
+    /// <summary>
+    /// 3 s of picture and sound, then an iPhone's kind of metadata track, then two chapters: ffmpeg writes a chapter track ahead of
+    /// the timecode track it is made from, so the two are swapped in the file's own index.
+    /// </summary>
+    private async Task<string> ChapteredBehindMetadataAsync()
+    {
+        var chaptered = await ChapteredAsync();
+        var path = In("behind-metadata.mp4");
+        await MakeAsync(FfmpegArgs.ForFfmpeg().Raw("-y", "-loglevel", "error").Input(chaptered)
+            .Raw("-map", "0:v", "-map", "0:a", "-map_chapters", "0", "-c", "copy", "-timecode", "01:00:00:00").Output(path));
+        TurnIntoMetadataTrack(path);
+        SwapThirdAndFourthTrack(path);
+        var info = ((ProbeResult.ProbeSucceeded)await new MediaProbe(new FfprobeRunner(Locator())).ProbeAsync(path)).Info;
+        info.OtherTracks!.Select(t => (t.Index, t.CodecName)).Should().Equal(new[] { (2, "unknown"), (3, "bin_data") }, "precondition");
+        return path;
+    }
+
+    private static void SwapThirdAndFourthTrack(string path)
+    {
+        var bytes = File.ReadAllBytes(path);
+        var movie = Boxes(bytes, 0, bytes.Length).Single(b => b.Type == "moov");
+        var tracks = Boxes(bytes, movie.At + 8, movie.At + movie.Size).Where(b => b.Type == "trak").ToList();
+        var (third, fourth) = (tracks[2], tracks[3]);
+        (third.At + third.Size).Should().Be(fourth.At, "the two stand side by side");
+        var swapped = bytes.AsSpan(fourth.At, fourth.Size).ToArray().Concat(bytes.AsSpan(third.At, third.Size).ToArray()).ToArray();
+        swapped.CopyTo(bytes, third.At);
+        File.WriteAllBytes(path, bytes);
+    }
+
+    private static IEnumerable<(string Type, int At, int Size)> Boxes(byte[] bytes, int from, int to)
+    {
+        for (var at = from; at + 8 <= to;)
+        {
+            var size = (int)BinaryPrimitives.ReadUInt32BigEndian(bytes.AsSpan(at));
+            yield return (Encoding.ASCII.GetString(bytes, at + 4, 4), at, size);
+            size.Should().BeGreaterThanOrEqualTo(8);
+            at += size;
         }
     }
 

@@ -313,18 +313,19 @@ public sealed class JoinSoundDriftUnitTests : IDisposable
     [InlineData("subtitle", "mov_text", " To keep it in step, save the clips again without their subtitle and data tracks, and join them into an .mkv.")]
     [InlineData("data", "bin_data", " To keep it in step, save the clips again without their subtitle and data tracks, and join them into an .mkv.")]
     [InlineData("data", "unknown", " To keep it in step, give the output a name ending in .mkv.")]
+    [InlineData("data", "bin_data", " To keep it in step, give the output a name ending in .mkv.", "text")] // a chapter track (T-404)
     [InlineData("subtitle", "subrip", " To keep it in step, give the output a name ending in .mkv.")]
-    public async Task The_way_out_follows_what_matroska_takes(string type, string codec, string way)
+    public async Task The_way_out_follows_what_matroska_takes(string type, string codec, string way, string? tag = null)
     {
         var info = Info(10, Sound(1)) with
         {
             ExtraStreams = 1,
-            OtherTracks = new[] { new StreamInfo(2, codec, type, null, null, null, null, null, "1/1000") },
+            OtherTracks = new[] { new StreamInfo(2, codec, type, null, null, null, null, null, "1/1000", CodecTag: tag) },
         };
 
         var (warning, _) = await JoinAsync("mov", new Clip(info, 9), new Clip(info, 9));
 
-        warning.Should().EndWith(Text("1.0", "ahead of", 2, way));
+        warning.Should().Contain(Text("1.0", "ahead of", 2, way)); // a chapter track's note follows it (I47)
     }
 
     // serves-spec: SPEC-003#I46 - ffmpeg writes no pcm_s8 into Matroska.

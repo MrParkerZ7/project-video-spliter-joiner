@@ -12,6 +12,10 @@ goal; `0.1.0` is the first end-to-end, shippable cut.
   carried before is out of support and gets no more security fixes. Nothing to install: the runtime still ships inside the app.
 
 ### Fixed
+- **Videos with chapters, or with MP4 subtitles, no longer make a join fail with ffmpeg's error.** A join of videos with
+  chapters now works into every format that takes their picture and sound, `.mov` and `.mkv` included. A join has never kept
+  chapters, and the result line now says so. An `.mkv` cannot hold an MP4 subtitle without converting it: where the first
+  clip has one, the join now stops before it starts and names the output that keeps the subtitle.
 - **A cut from a video that was cut off part way now says it came out short.** A partial download, or a recording that
   stopped, can still state its whole length. A split or a Bulk Cut that reached past where the footage stops wrote less
   than was asked and was reported done with no word. It is still written, and now carries a warning: how far the video

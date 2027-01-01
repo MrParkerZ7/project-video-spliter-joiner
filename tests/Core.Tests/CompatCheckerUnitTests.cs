@@ -541,11 +541,11 @@ public class CompatCheckerUnitTests
         }
     }
 
-    // serves-spec: SPEC-003#I44 - T-413: a subtitle written into a chapter or data track of other steps lands hours off. The other
+    // serves-spec: SPEC-003#I44 - T-413: a subtitle written into a data track of other steps lands hours off. The other
     // way round sends the subtitle track a stray line at most, and such parts of the app's own still join.
     [Trait("serves-spec", "SPEC-003")]
     [Theory]
-    [InlineData("vah", "vas", false)]
+    [InlineData("vah", "vas", true)] // T-404: clip 1's chapter track is never written, so nothing lands in it
     [InlineData("vad", "vas", false)]
     [InlineData("vas", "vah", true)]
     public void ASubtitleAgainstAChapterOrDataTrackOfOtherSteps(string first, string later, bool compatible)

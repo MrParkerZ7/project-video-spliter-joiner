@@ -438,6 +438,22 @@ public sealed class JoinViewModelTests
         vm.Operation.Error!.Hint.Should().Be("Take one of the ways to join named above, then try again.");
     }
 
+    // serves-spec: SPEC-012#I26 - T-404: so does a refusal over an MP4 subtitle an .mkv cannot take.
+    [Trait("serves-spec", "SPEC-012")]
+    [Fact]
+    public async Task RunJoin_Mp4SubtitleRefusal_SuggestsTheWaysNamed()
+    {
+        var (vm, engine, _) = Build();
+        engine.CompatToReturn = CompatReport.Ok();
+        await vm.AddFilesAsync(new[] { Clip1, Clip2 });
+        vm.OutputPath = Output;
+        engine.JoinHandler = _ => JoinResult.Refused(Incompatible("mp4_subtitle", "Clip 1 has an MP4 text subtitle"));
+
+        await vm.RunJoinAsync();
+
+        vm.Operation.Error!.Hint.Should().Be("Take one of the ways to join named above, then try again.");
+    }
+
     // serves-spec: SPEC-012#I26 - T-413: so does a refusal over a time base that differs.
     [Trait("serves-spec", "SPEC-012")]
     [Theory]
