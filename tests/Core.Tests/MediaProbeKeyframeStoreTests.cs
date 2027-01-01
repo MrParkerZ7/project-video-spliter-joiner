@@ -160,6 +160,52 @@ public sealed class MediaProbeKeyframeStoreTests : IDisposable
         runner.TotalCalls.Should().Be(0, "it is kept with the list");
     }
 
+    // T-445: where the picture's decoding time stops running on, and a picture with no time. One packet a word, "decode:shown";
+    // "-" leaves a time out. Only a step back of over 0.1 s, or one of over an hour ahead, that the next packet goes on from
+    // is a clock started again: one damaged time is not.
+    [Trait("serves-spec", "SPEC-004")]
+    [Theory]
+    [InlineData("0:0 1:1 2:2", null, false)]
+    [InlineData("10:10 11:11 12:12 10.5:10.5 11.5:11.5", 2.0, false)]
+    [InlineData("1:1 2:2 1.95:1.95 2.05:2.05", null, false)]
+    [InlineData("0.5:0.5 0.8:0.8 0.5:0.5 0.54:0.54", 0.3, false)]
+    [InlineData("0:0 1:1 2:2 1:1 2.08:2.08 2.12:2.12", null, false)]
+    [InlineData("1:1 9000:9000 1.08:1.08 1.12:1.12", null, false)]
+    [InlineData("0:0 1:1 2:2 1:1", null, false)]
+    [InlineData("0.5:0.5 1.5:1.5 95444:95444 95445:95445", 1.0, false)]
+    [InlineData("0:0 1:1 900:900", null, false)]
+    [InlineData("0:0 -:- 2:2 1:1 1.04:1.04", 2.0, true)]
+    [InlineData("0:0 1:- 2:2", null, true)]
+    public async Task What_the_clock_does_is_read_with_the_list_and_kept(string packets, double? breaks, bool untimed)
+    {
+        var json = "{\"packets\":[" + string.Join(",", packets.Split(' ').Select(p =>
+        {
+            var times = p.Split(':');
+            var fields = new List<string> { "\"flags\":\"K__\"" };
+            if (times[0] != "-")
+            {
+                fields.Add($"\"dts_time\":\"{times[0]}\"");
+            }
+
+            if (times[1] != "-")
+            {
+                fields.Add($"\"pts_time\":\"{times[1]}\"");
+            }
+
+            return "{" + string.Join(",", fields) + "}";
+        })) + "]}";
+        var file = NewFile("a.vob");
+        var expected = new ClipClock(breaks is { } b ? Seconds(b) : null, untimed);
+        var first = new MediaProbe(new ScanRunner { Packets = json, Duration = 1 }, Store());
+        await first.ProbeAsync(file);
+
+        (await first.GetClipClockAsync(file)).Should().Be(expected);
+
+        var runner = new ScanRunner { Packets = json };
+        var second = new MediaProbe(runner, Store());
+        (await second.GetClipClockAsync(file)).Should().Be(expected);
+    }
+
     // ---- what is not kept -------------------------------------------------------------------
 
     [Trait("serves-spec", "SPEC-004")]

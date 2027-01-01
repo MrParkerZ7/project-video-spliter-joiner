@@ -52,6 +52,7 @@ public sealed class JoinEngine : IJoinEngine
     private readonly IEditPiecesProbe? _pieces;
     private readonly IClipContentProbe? _contents;
     private readonly ISoundSpanProbe? _sounds;
+    private readonly IClipClockProbe? _clocks;
     private readonly ErrorLogWriter _logWriter;
 
     /// <summary>How the temp sweep and a refused last step wait between tries (T-295, T-304); a test replaces it.</summary>
@@ -87,6 +88,7 @@ public sealed class JoinEngine : IJoinEngine
         _pieces = probe as IEditPiecesProbe;
         _contents = probe as IClipContentProbe; // and one that cannot say how much of a clip is there names no cut-off one
         _sounds = probe as ISoundSpanProbe; // and one that cannot say where sound lies says nothing of sound out of step
+        _clocks = probe as IClipClockProbe; // and one that cannot read a clip's clock refuses none for it
         _logWriter = logWriter ?? throw new ArgumentNullException(nameof(logWriter));
     }
 
@@ -265,6 +267,14 @@ public sealed class JoinEngine : IJoinEngine
                 }));
             }
 
+            // T-445: a program stream's clock and untimed pictures would be written at wrong times, with the join reported done.
+            // Read from all its packets, so asked after the cheaper refusals.
+            var mistimed = await MistimedAsync(req.InputPaths, clips, outFull, status, ct).ConfigureAwait(false);
+            if (mistimed.Count > 0)
+            {
+                return JoinResult.Refused(CompatReport.Incompatible(mistimed));
+            }
+
             var starts = await HiddenStartsAsync(req.InputPaths, outFull, ct).ConfigureAwait(false);
             var (inpoints, hiding) = (starts.Inpoints, starts.Hiding);
 
@@ -318,7 +328,7 @@ public sealed class JoinEngine : IJoinEngine
                 listFile, tempOut, data.IgnoreUnknown, data.OwnTracks, starts.KeepsTimes, joints.Repeated, joints.PictureOrdinal,
                 joints.Hidden, inFile ? filterFile : null, keepLeading: starts.OpensAt is not null,
                 // T-444 (SPEC-003 I54): a program stream states a presentation time for some of its packets only.
-                workOutTimes: req.InputPaths.Any(ProgramStream.Is));
+                workOutTimes: req.InputPaths.Where((path, i) => IsProgramStream(path, clips[i])).Any());
 
             // Enforce the copy invariant at runtime, not just in tests.
             if (!JoinArgsBuilder.SatisfiesCopyInvariant(args.ToList()))
@@ -419,6 +429,112 @@ public sealed class JoinEngine : IJoinEngine
             await TempSweep.DeleteAsync(filterFile, SweepDelay).ConfigureAwait(false);
         }
     }
+
+    /// <summary>
+    /// T-445 (SPEC-003 I56, I57): why the join would write a program stream's pictures at wrong times; empty where it would not.
+    /// A clock that starts again partway puts what follows on top of what went before, whatever the output. A picture with no
+    /// time, which ffmpeg works out for MPEG-1 and MPEG-2 video only, loses its place where pictures are reordered, unless
+    /// the output holds pictures with no time as the clip does (<see cref="HoldsUntimedPictures"/>). A clip whose packets cannot
+    /// be read is left to ffmpeg.
+    /// </summary>
+    private async Task<List<Mismatch>> MistimedAsync(
+        IReadOnlyList<string> inputPaths, IReadOnlyList<MediaInfo> clips, string outFull, IProgress<OperationStatus>? status,
+        CancellationToken ct)
+    {
+        var found = new List<Mismatch>();
+        var untimed = new List<int>();
+        var codecs = new List<string>();
+        if (_clocks is null)
+        {
+            return found;
+        }
+
+        for (var i = 0; i < inputPaths.Count; i++)
+        {
+            if (!IsProgramStream(inputPaths[i], clips[i]) || MainPicture(clips[i]) is not { } picture)
+            {
+                continue;
+            }
+
+            // Every packet is read, which takes a while for a large file.
+            status?.Report(new OperationStatus("Checking compatibility", $"clip {i + 1} of {inputPaths.Count}"));
+
+            ClipClock? clock;
+            var canCut = false; // the Split tab cuts only at a keyframe with a time, and not at the first
+            try
+            {
+                clock = await _clocks.GetClipClockAsync(inputPaths[i], ct).ConfigureAwait(false);
+                if (clock?.BreaksAfter is not null)
+                {
+                    canCut = (await _probe.GetKeyframesAsync(inputPaths[i], ct).ConfigureAwait(false)).Count > 1;
+                }
+            }
+            catch (FfprobeException)
+            {
+                continue;
+            }
+
+            if (clock?.BreaksAfter is { } after)
+            {
+                found.Add(new Mismatch("clock_restart", ClockRestartRefusal(i + 1, inputPaths[i], after, canCut)));
+            }
+
+            if (clock is { UntimedPictures: true } && picture is { VideoDelay: > 0 }
+                && picture.CodecName is not ("mpeg1video" or "mpeg2video")
+                && !HoldsUntimedPictures(outFull, picture.CodecName))
+            {
+                untimed.Add(i + 1);
+                codecs.Add(MediaFormat.FriendlyCodec(picture.CodecName));
+            }
+        }
+
+        if (untimed.Count > 0)
+        {
+            found.Add(new Mismatch("untimed_pictures", UntimedRefusal(untimed, codecs.Distinct().ToList(), outFull)));
+        }
+
+        return found;
+    }
+
+    /// <summary>
+    /// T-445: the output names that hold a picture with no time as a program stream does (measured with the bundled build on
+    /// H.264 and HEVC with B-pictures): program and transport streams, and AVI and ASF, which keep H.264 only. An MP4 or MOV
+    /// gives such a picture another's time, and Matroska takes none.
+    /// </summary>
+    private static bool HoldsUntimedPictures(string outputPath, string codec) =>
+        IsTransportName(outputPath) || Path.GetExtension(outputPath).ToLowerInvariant() switch
+        {
+            ".mpg" or ".mpeg" or ".vob" or ".dvd" => true,
+            ".avi" or ".asf" or ".wmv" => codec == "h264",
+            _ => false,
+        };
+
+    /// <summary>
+    /// T-445: why a clip whose clock starts again is refused, and the way that works: a split of the file writes its times
+    /// as one running clock, so its parts join. Where <paramref name="canCut"/> is false (a short file of H.264, whose
+    /// keyframes mostly have no time) the Split tab has nowhere to cut, and that is said.
+    /// </summary>
+    private static string ClockRestartRefusal(int clip, string path, TimeSpan after, bool canCut)
+    {
+        var at = MediaFormat.FormatDuration(TimeSpan.FromSeconds(Math.Round(after.TotalSeconds)));
+        return $"Clip {clip} ('{Path.GetFileName(path)}') holds a clock that starts again about {at} in, as a disc can at a title "
+            + "or cell boundary: joined as it is, the pictures after that point would be written at wrong times. "
+            + (canCut
+                ? "To join: split that file in two on the Split tab, and join the two parts in its place."
+                : "It cannot be joined: the Split tab finds no place to cut it.");
+    }
+
+    /// <summary>
+    /// An MPEG program stream: it starts with a pack header (<see cref="ProgramStream"/>), or ffprobe reads it as one, as a
+    /// piece cut out of one does (T-445).
+    /// </summary>
+    private static bool IsProgramStream(string path, MediaInfo info) => info.Container == "mpeg" || ProgramStream.Is(path);
+
+    /// <summary>T-445: why clips whose pictures have no time are refused for this output, and the names that keep them.</summary>
+    private static string UntimedRefusal(IReadOnlyList<int> clips, IReadOnlyList<string> codecs, string outFull) =>
+        $"{ClipNames(clips)} {(clips.Count == 1 ? "holds" : "hold")} {string.Join(" and ", codecs)} pictures with no time in an "
+        + $"MPEG program stream, and a file ending in {Path.GetExtension(outFull).ToLowerInvariant()} cannot hold them at their "
+        + "right times. To join: give the output a name ending in .ts or .mpg.";
 
     /// <summary>
     /// T-415 (SPEC-003 I45): the clips that hold less than they state, as one cut off part way does (a partial download, a

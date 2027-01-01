@@ -69,7 +69,7 @@ public interface IMediaProbe
 public sealed record KeyframeScanCall(Task<IReadOnlyList<TimeSpan>> Keyframes, Task Ended);
 
 /// <inheritdoc cref="IMediaProbe" />
-public sealed class MediaProbe : IMediaProbe, IReadLengthProbe, IVideoFrameProbe, ISeekLandingProbe, IHeadKeyframeProbe, IClipHeadProbe, ISoundPacketProbe, IKeyframePacketProbe, IHiddenEdgesProbe, ICutKeyframeProbe, IOpeningKeyframeProbe, IEditPiecesProbe, IRepeatedKeyframeProbe, IClipEndProbe, IClipContentProbe, ISoundSpanProbe
+public sealed class MediaProbe : IMediaProbe, IReadLengthProbe, IVideoFrameProbe, ISeekLandingProbe, IHeadKeyframeProbe, IClipHeadProbe, ISoundPacketProbe, IKeyframePacketProbe, IHiddenEdgesProbe, ICutKeyframeProbe, IOpeningKeyframeProbe, IEditPiecesProbe, IRepeatedKeyframeProbe, IClipEndProbe, IClipContentProbe, ISoundSpanProbe, IClipClockProbe
 {
     /// <summary>
     /// The picture, for every read of its packets: the first video stream that is not a cover picture (ffmpeg's <c>V</c>). ffprobe's
@@ -608,6 +608,7 @@ public sealed class MediaProbe : IMediaProbe, IReadLengthProbe, IVideoFrameProbe
         IReadOnlyList<KeyframeSeekPoint> seekPoints = Array.Empty<KeyframeSeekPoint>();
         TimeSpan? copyStart = null; // only packets tell: a sample table is read for a file of one edit, whose times only go up
         IReadOnlyList<DecodingStep>? longSteps = null; // only packets tell: asked of a transport stream, which has no sample table
+        ClipClock? clock = null; // only packets tell: asked of a program stream, which has no sample table
         var packetQueryFailed = false;
 
         // Then (T-031): read keyframe PACKETS at the demux level — no frame decoding, so the
@@ -622,6 +623,7 @@ public sealed class MediaProbe : IMediaProbe, IReadLengthProbe, IVideoFrameProbe
                 try
                 {
                     var packets = await ScanKeyframesFromPacketsAsync(path, abandoned).ConfigureAwait(false);
+                    clock = packets.Clock; // T-445: kept where no keyframe has a time and the frame scan lists them
                     if (packets.Keyframes.Count > 0)
                     {
                         LastScanPath = KeyframeScanPath.Packets;
@@ -665,7 +667,7 @@ public sealed class MediaProbe : IMediaProbe, IReadLengthProbe, IVideoFrameProbe
         abandoned.ThrowIfCancellationRequested(); // T-198: an abandoned scan leaves no list, in memory or on disk
 
         // Success only: promote to the durable cache so repeat calls are cheap.
-        var scan = new KeyframeScan(result, seekPoints, copyStart, longSteps);
+        var scan = new KeyframeScan(result, seekPoints, copyStart, longSteps, clock);
         _keyframeCache.Set(cacheKey, scan);
 
         // T-200: keep it for the next run, when it is worth keeping. A list from the container's index already costs
@@ -758,7 +760,8 @@ public sealed class MediaProbe : IMediaProbe, IReadLengthProbe, IVideoFrameProbe
     {
         var json = await _ffprobe.RunJsonAsync(PacketScanArgs(path), ct).ConfigureAwait(false);
         var root = JsonDeserialize<FfprobePacketsRoot>(json);
-        return new KeyframeScan(KeyframeTimes(root).ToList().AsReadOnly(), SeekPoints(root), CopyStart(root), LongSteps(root));
+        return new KeyframeScan(
+            KeyframeTimes(root).ToList().AsReadOnly(), SeekPoints(root), CopyStart(root), LongSteps(root), Clock(root));
     }
 
     /// <inheritdoc />
@@ -936,6 +939,51 @@ public sealed class MediaProbe : IMediaProbe, IReadLengthProbe, IVideoFrameProbe
 
         return steps;
     }
+
+    /// <summary>A decoding time that goes back by more than this is a clock that started again: a running one never goes back (T-445).</summary>
+    private static readonly TimeSpan ClockBack = TimeSpan.FromMilliseconds(100);
+
+    /// <summary>
+    /// T-445: where the picture's decoding time stops running on (<see cref="ClipClock.BreaksAfter"/>), and whether any picture
+    /// has no presentation time. libavformat takes a clock that goes back far below the file's start for the 33-bit one wrapped
+    /// round, so such a restart reads as a step of about 26 hours forward: one over <see cref="LongestStill"/> counts too. The
+    /// next time must go on from the new one: a single damaged time, after which the old clock runs on, is no restart.
+    /// </summary>
+    private static ClipClock Clock(FfprobePacketsRoot? root)
+    {
+        TimeSpan? first = null, last = null, breaks = null;
+        var untimed = false;
+        var off = false; // the time before this one did not run on from the last that did
+        foreach (var p in root?.Packets ?? Enumerable.Empty<FfprobePacket>())
+        {
+            untimed |= !TryParseSeconds(p.PtsTime, out _);
+            if (breaks is not null || !TryParseSeconds(p.DtsTime, out var decoded))
+            {
+                continue;
+            }
+
+            first ??= decoded;
+            if (last is { } previous && (previous - decoded > ClockBack || decoded - previous > LongestStill))
+            {
+                if (off)
+                {
+                    breaks = previous - first.Value;
+                }
+
+                off = true;
+                continue;
+            }
+
+            off = false;
+            last = decoded;
+        }
+
+        return new ClipClock(breaks, untimed);
+    }
+
+    /// <inheritdoc />
+    public async Task<ClipClock?> GetClipClockAsync(string path, CancellationToken ct = default) =>
+        (await ScanAsync(path, ct).ConfigureAwait(false)).Clock;
 
     /// <summary>
     /// The first presentation time in the file from its first keyframe packet on (T-340): what ffmpeg's segment muxer counts from. A stream

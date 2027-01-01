@@ -11,7 +11,7 @@ namespace VideoSplitJoiner.Core.Media;
 /// </summary>
 internal sealed record KeyframeScan(
     IReadOnlyList<TimeSpan> Keyframes, IReadOnlyList<KeyframeSeekPoint> SeekPoints, TimeSpan? CopyStart,
-    IReadOnlyList<DecodingStep>? LongSteps = null);
+    IReadOnlyList<DecodingStep>? LongSteps = null, ClipClock? Clock = null);
 
 /// <summary>A long step of the picture's decoding time (T-376): the time it starts from and how long it is.</summary>
 internal readonly record struct DecodingStep(TimeSpan From, TimeSpan Length);
@@ -129,7 +129,9 @@ public sealed class KeyframeDiskStore
                 scan.Keyframes.Select(k => k.Ticks).ToArray(),
                 scan.SeekPoints.SelectMany(p => new[] { p.Presentation.Ticks, p.Decoding.Ticks }).ToArray(),
                 scan.CopyStart?.Ticks,
-                scan.LongSteps?.SelectMany(d => new[] { d.From.Ticks, d.Length.Ticks }).ToArray());
+                scan.LongSteps?.SelectMany(d => new[] { d.From.Ticks, d.Length.Ticks }).ToArray(),
+                scan.Clock?.BreaksAfter?.Ticks,
+                scan.Clock?.UntimedPictures);
             File.WriteAllBytes(temp, JsonSerializer.SerializeToUtf8Bytes(entry));
             File.Move(temp, path, overwrite: true); // a reader never sees half an entry
             Trim();
@@ -167,7 +169,10 @@ public sealed class KeyframeDiskStore
             Array.AsReadOnly(keyframes.Select(TimeSpan.FromTicks).ToArray()),
             Array.AsReadOnly(seekPoints),
             entry.CopyStart is { } start ? TimeSpan.FromTicks(start) : null,
-            Steps(entry.LongSteps));
+            Steps(entry.LongSteps),
+            entry.UntimedPictures is { } untimed
+                ? new ClipClock(entry.ClockBreaks is { } breaks ? TimeSpan.FromTicks(breaks) : null, untimed)
+                : null);
     }
 
     private static IReadOnlyList<DecodingStep> Steps(long[]? values) =>
@@ -255,5 +260,7 @@ public sealed class KeyframeDiskStore
         [property: JsonPropertyName("k")] long[]? Keyframes,
         [property: JsonPropertyName("s")] long[]? SeekPoints,
         [property: JsonPropertyName("c")] long? CopyStart,
-        [property: JsonPropertyName("d")] long[]? LongSteps);
+        [property: JsonPropertyName("d")] long[]? LongSteps,
+        [property: JsonPropertyName("b")] long? ClockBreaks = null,
+        [property: JsonPropertyName("u")] bool? UntimedPictures = null);
 }

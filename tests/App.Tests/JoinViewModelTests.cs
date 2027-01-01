@@ -444,6 +444,8 @@ public sealed class JoinViewModelTests
     [InlineData("mp4_subtitle", "Clip 1 has an MP4 text subtitle")]
     [InlineData("data_track", "Clip 1 has a data track")]
     [InlineData("dvd_track", "Clip 1 has DVD subtitles")]
+    [InlineData("clock_restart", "Clip 1 ('a.vob') holds a clock that starts again")]
+    [InlineData("untimed_pictures", "Clip 1 holds H.264 pictures with no time")]
     public async Task RunJoin_ATrackTheOutputCannotTake_SuggestsTheWaysNamed(string field, string detail)
     {
         var (vm, engine, _) = Build();

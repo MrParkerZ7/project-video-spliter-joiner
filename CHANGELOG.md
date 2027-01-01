@@ -12,6 +12,11 @@ goal; `0.1.0` is the first end-to-end, shippable cut.
   carried before is out of support and gets no more security fixes. Nothing to install: the runtime still ships inside the app.
 
 ### Fixed
+- **A join no longer writes `.mpg` or `.vob` pictures at wrong times and reports done.** Where a file's clock goes back
+  partway through (a second recording whose clock starts over, as a disc can hold), the joined video froze for a stretch.
+  Such a join is now refused before it starts: split the file in two on the Split tab and join the two parts. An `.mpg` with an H.264 or
+  HEVC picture states no time for most pictures, so a join into `.mp4` or `.mov` showed some at the wrong times, and into
+  `.mkv` failed with ffmpeg's error; such a join is now refused too, and `.ts` or `.mpg` named.
 - **A join of GoPro videos into `.mkv` is refused before it starts, and names the output that works.** An `.mkv`,
   `.mka`, `.m4v` and a few other kinds of file cannot hold the data track a GoPro records, and the join failed with
   ffmpeg's error. Give the output a name ending in `.mp4` or `.mov`, which keeps the data; a DVD's `.vob` files, which
