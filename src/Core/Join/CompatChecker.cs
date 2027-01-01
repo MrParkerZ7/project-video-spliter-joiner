@@ -313,7 +313,7 @@ public static class CompatChecker
 
     /// <summary>
     /// T-353: true where a later clip holds, past the first clip's last track, a data track ffmpeg knows: it stops the whole
-    /// join if ffmpeg takes it into the output while it reads ahead.
+    /// join if ffmpeg takes it into the output while it reads ahead. It has no place in the result, and is named (T-442).
     /// </summary>
     internal static bool HasSpareDataTrack(MediaInfo first, MediaInfo later)
     {
@@ -336,13 +336,6 @@ public static class CompatChecker
             && tracks[at].Kind is not (TrackKind.Sound or TrackKind.Data or TrackKind.Chapters)
             && !HasNoKnownCodec(later, at));
     }
-
-    /// <summary>
-    /// T-404: true where a later clip holds an MP4's subtitle past the first clip's last track: a Matroska join fails if ffmpeg
-    /// takes it into the output while it reads ahead.
-    /// </summary>
-    internal static bool HasSpareMp4Subtitle(MediaInfo first, MediaInfo later) =>
-        Tracks(later).Skip(Tracks(first).Length).Any(IsMp4Subtitle);
 
     /// <summary>T-404: true for a clip that holds an MP4's subtitle (<c>mov_text</c>), which Matroska does not take.</summary>
     internal static bool HasMp4Subtitle(MediaInfo info) => Tracks(info).Any(IsMp4Subtitle);
@@ -367,14 +360,16 @@ public static class CompatChecker
     /// ones: past the first clip's last track, or where the first clip has a chapter track. Its own chapter tracks do not count,
     /// nor do tracks of no known codec, which the join names apart. T-405: a picture, sound, subtitle or cover at one of
     /// <paramref name="leftOut"/>, the positions of the first clip's tracks that are not mapped, has none either; a data track
-    /// there is named with the data tracks not copied.
+    /// there, and one past the first clip's last track (T-442), is named with the data tracks not copied.
     /// </summary>
     internal static bool HasTrackWithNoPlace(MediaInfo first, MediaInfo later, IReadOnlyCollection<int> leftOut)
     {
         var own = Tracks(first);
         var tracks = Tracks(later);
         return Enumerable.Range(0, tracks.Length).Any(at =>
-            (at >= own.Length || own[at].Kind == TrackKind.Chapters || (leftOut.Contains(at) && tracks[at].Kind != TrackKind.Data))
+            (at >= own.Length
+                ? tracks[at].Kind != TrackKind.Data
+                : own[at].Kind == TrackKind.Chapters || (leftOut.Contains(at) && tracks[at].Kind != TrackKind.Data))
             && tracks[at].Kind != TrackKind.Chapters
             && !HasNoKnownCodec(later, at));
     }

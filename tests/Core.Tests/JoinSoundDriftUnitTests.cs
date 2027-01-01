@@ -344,6 +344,24 @@ public sealed class JoinSoundDriftUnitTests : IDisposable
         warning.Should().Contain(Text("1.0", "ahead of", 2, way)); // a chapter track's note follows it (I47)
     }
 
+    // serves-spec: SPEC-003#I46, I51 - T-442: a track past clip 1's last one is never mapped, so it keeps no clip out of an .mkv.
+    [Trait("serves-spec", "SPEC-003")]
+    [Theory]
+    [InlineData("subtitle", "mov_text")]
+    [InlineData("data", "bin_data")]
+    public async Task A_track_only_a_later_clip_has_does_not_change_the_way_out(string type, string codec)
+    {
+        var info = Info(10, Sound(1)) with
+        {
+            ExtraStreams = 1,
+            OtherTracks = new[] { new StreamInfo(2, codec, type, null, null, null, null, null, "1/1000") },
+        };
+
+        var (warning, _) = await JoinAsync("mov", Plain(9), new Clip(info, 9));
+
+        warning.Should().Contain(Text("1.0", "ahead of", 2));
+    }
+
     // serves-spec: SPEC-003#I46 - ffmpeg writes no pcm_s8 into Matroska.
     [Trait("serves-spec", "SPEC-003")]
     [Fact]

@@ -496,7 +496,8 @@ public class JoinEngineIntegrationTests
             result.Success.Should().BeTrue($"refusal={Describe(result.Refusal)}");
             if (subtitle)
             {
-                result.Warning.Should().BeNull();
+                // T-442: the subtitle has no place in the result, and is said.
+                result.Warning.Should().Be("Only clip 1's tracks were kept: the extra tracks of later clips could not be joined.");
             }
             else
             {

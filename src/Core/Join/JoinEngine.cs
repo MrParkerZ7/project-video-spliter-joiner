@@ -234,7 +234,7 @@ public sealed class JoinEngine : IJoinEngine
 
             // T-353: a data track of no known codec is left out, and so is a track of clip 1's that a later clip's would be written
             // into; refused where that would take sound, picture or subtitles with it.
-            var data = DataTracksOf(clips, IsMatroskaName(outFull));
+            var data = DataTracksOf(clips);
             if (data.Refusal is not null)
             {
                 return JoinResult.Refused(CompatReport.Incompatible(new[]
@@ -587,9 +587,12 @@ public sealed class JoinEngine : IJoinEngine
         }
 
         // A data track ffmpeg knows and an MP4 text subtitle are refused there; a track of no known codec is left out (I35),
-        // and so is a chapter track (I47).
+        // and so is a chapter track (I47). One past clip 1's last track is never mapped (T-442).
+        var mapped = CompatChecker.TrackCount(clips[0]);
         var refused = clips.Any(c => c.OtherTracks?.Any(t =>
-            (t.Type == "data" && t.CodecName != "unknown" && !CompatChecker.IsChapterTrack(t)) || t.CodecName == "mov_text") == true);
+            t.Index < mapped
+            && ((t.Type == "data" && t.CodecName != "unknown" && !CompatChecker.IsChapterTrack(t))
+                || t.CodecName == "mov_text")) == true);
         return refused
             ? " To keep it in step, save the clips again without their subtitle and data tracks, and join them into an .mkv."
             : " To keep it in step, give the output a name ending in .mkv.";
@@ -648,9 +651,12 @@ public sealed class JoinEngine : IJoinEngine
     /// </list>
     /// <c>-ignore_unknown</c> is asked for only where the first clip has such a track and every one of them is a data track: a
     /// picture or sound of no known codec is never left out quietly. Where a later clip's track could be written into another
-    /// one beyond clip 1's (T-388, <see cref="CompatChecker.SpareTracksCollide"/>), or would stop the whole join
-    /// (<see cref="CompatChecker.HasSpareDataTrack"/>, <see cref="CompatChecker.HasSpareMp4Subtitle"/>), only clip 1's tracks
-    /// are copied.
+    /// one beyond clip 1's (T-388, <see cref="CompatChecker.SpareTracksCollide"/>), only clip 1's tracks are copied.
+    ///
+    /// <para><b>Past clip 1's last track (T-442)</b> a later clip's picture, sound, subtitle, cover, font or data track has no
+    /// place in the result. Clip 1's tracks alone are mapped then, so that ffmpeg takes none of them in while it reads ahead
+    /// (a data track ffmpeg knows would stop the whole join, and an MP4's subtitle a Matroska one), and each is said: a sound
+    /// by its clip, a data track by its clip among those not copied, the others by I38's note.</para>
     ///
     /// <para><b>A data track ffmpeg knows (T-405)</b> in a later clip, at the position of a track of another kind of the first
     /// clip's, follows the same rule: refused at a subtitle; else the first clip's cover or data track there is not copied.
@@ -659,13 +665,12 @@ public sealed class JoinEngine : IJoinEngine
     ///
     /// <para><b>A sound of no known codec (T-406)</b> of clip 1's is not copied where clip 1 also has a sound ffmpeg can read
     /// (<see cref="MediaInfo.UnreadSoundsBesideReadable"/>); the readable pictures and sounds of the later clips must then sit where clip
-    /// 1's do. Where a later clip has a sound past clip 1's last track, clip 1's tracks alone are mapped. Every clip whose sound
-    /// is not copied is named.</para>
+    /// 1's do. Every clip whose sound is not copied is named.</para>
     ///
     /// <para><b>Chapter tracks (T-404)</b> are never mapped, in any clip set: clip 1's are taken out of its tracks, and one a
     /// later clip has past them would be taken into the output while ffmpeg reads ahead, so clip 1's alone are mapped then.</para>
     /// </summary>
-    private static DataTracks DataTracksOf(IReadOnlyList<MediaInfo> clips, bool matroska)
+    private static DataTracks DataTracksOf(IReadOnlyList<MediaInfo> clips)
     {
         var first = clips[0];
         var dropped = new List<int>();
@@ -714,8 +719,6 @@ public sealed class JoinEngine : IJoinEngine
                         break;
                 }
             }
-
-            spares |= CompatChecker.HasSpareDataTrack(first, clips[i]);
         }
 
         // T-405: a later clip's data track ffmpeg knows follows the same rule where clip 1's track at its place is of another kind.
@@ -753,9 +756,6 @@ public sealed class JoinEngine : IJoinEngine
             }
         }
 
-        // T-404: a later clip's MP4 subtitle to spare stops a Matroska join, whether or not a clip has an unknown track.
-        spares |= matroska && clips.Skip(1).Any(later => CompatChecker.HasSpareMp4Subtitle(first, later));
-
         var chapters = CompatChecker.ChapterTracks(first);
         var tracksOfFirst = CompatChecker.TrackCount(first);
         var chapterLeftOut = chapters.Count > 0
@@ -764,10 +764,18 @@ public sealed class JoinEngine : IJoinEngine
         var ignore = first.UnreadableExtras is { Count: > 0 } extras
             && extras.All(s => string.Equals(s.Type, "data", StringComparison.OrdinalIgnoreCase))
             && first.VideoStreams.Concat(first.AudioStreams).All(s => s.CodecName != "unknown" || unheard.Contains(s.Index));
-        // Null copies every track ffmpeg finds, as ever.
-        // T-406: a later clip's sound past clip 1's last track has no place, and must not be taken in while ffmpeg reads ahead.
+        // T-406, T-442: what a later clip holds past clip 1's last track has no place in the result, and must not be taken in
+        // while ffmpeg reads ahead. Each kind is said below: a sound, a picture, subtitle, cover or font, and a data track.
         var spareSound = clips.Skip(1).Any(later => later.AudioStreams.Any(a => a.Index >= tracksOfFirst));
-        var own = spares || leftOut.Count > 0 || chapterLeftOut || unheard.Count > 0 || spareSound
+        var spareOther = clips.Skip(1).Any(later => CompatChecker.HasOtherTrackWithNoPlace(first, later, unheard));
+        var spareData = Enumerable.Range(1, clips.Count - 1)
+            .Where(i => CompatChecker.HasSpareDataTrack(first, clips[i]))
+            .Select(i => i + 1)
+            .ToList();
+        dropped.AddRange(spareData);
+
+        // Null copies every track ffmpeg finds, as ever.
+        var own = spares || leftOut.Count > 0 || chapterLeftOut || unheard.Count > 0 || spareSound || spareOther || spareData.Count > 0
             ? Enumerable.Range(0, tracksOfFirst)
                 .Where(at => !leftOut.ContainsKey(at) && !chapters.Contains(at) && !unheard.Contains(at)
                     && (!ignore || first.UnreadableExtras?.Any(t => t.Index == at) != true))
@@ -783,10 +791,9 @@ public sealed class JoinEngine : IJoinEngine
 
         // Mapped with a track of clip 1's left out, a later clip's other track with no place is left out too, and said (T-404, T-405).
         var sparesLeft = spares
+            || spareOther
             || ((chapterLeftOut || leftOut.Count > 0)
-                && clips.Skip(1).Any(later => CompatChecker.HasTrackWithNoPlace(first, later, leftOut.Keys)))
-            || ((spareSound || unheard.Count > 0)
-                && clips.Skip(1).Any(later => CompatChecker.HasOtherTrackWithNoPlace(first, later, unheard)));
+                && clips.Skip(1).Any(later => CompatChecker.HasTrackWithNoPlace(first, later, leftOut.Keys)));
 
         // T-406: the clips whose sound is not in the result. Clip 1's unread one counts only where it is left out; a later
         // clip's never reaches a track that is copied (CompatChecker refuses it there).

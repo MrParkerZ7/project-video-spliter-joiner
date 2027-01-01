@@ -122,7 +122,7 @@ public sealed class JoinDataTrackIntegrationTests : IDisposable
 
     /// <summary>
     /// 3 s of picture and sound as <see cref="TimecodedAsync"/> makes them, with no timecode, and one track more: <c>a</c> a second
-    /// sound, <c>s</c> a subtitle, <c>t</c> a subtitle with a timecode track after it.
+    /// sound, <c>v</c> a second picture, <c>s</c> a subtitle, <c>t</c> a subtitle with a timecode track after it.
     /// </summary>
     private async Task<string> WithASpareTrackAsync(char spare, string extension)
     {
@@ -145,7 +145,7 @@ public sealed class JoinDataTrackIntegrationTests : IDisposable
         }
         else
         {
-            args.Raw("-map", "0:v", "-map", "0:a", "-map", "0:a", "-c", "copy");
+            args.Raw("-map", "0:v", "-map", "0:a", "-map", spare == 'v' ? "0:v" : "0:a", "-c", "copy");
         }
 
         await MakeAsync(args.Output(path));
@@ -474,7 +474,8 @@ public sealed class JoinDataTrackIntegrationTests : IDisposable
     [InlineData("v a c", "v a g", "0:0 0:1", "Only clip 1's tracks were kept", null)]
     [InlineData("v a g", "v a g", "0", null, null)]
     [InlineData("v a g", "v a", "0", null, null)]
-    [InlineData("v a", "v a g", "0", null, null)]
+    // T-442: past clip 1's last track it has no place, and the clip is named
+    [InlineData("v a", "v a g", "0:0 0:1", "data tracks of clip 2 (", null)]
     // review: with clip 1's track left out, clip 1's alone are mapped, so a later clip's further track is said to be left out
     [InlineData("v a p", "v a g a", "0:0 0:1", "Only clip 1's tracks were kept", "Clip 1's cover picture was not copied")]
     [InlineData("v a p", "v a g t", "0:0 0:1", "Only clip 1's tracks were kept", "Clip 1's cover picture was not copied")]
@@ -759,8 +760,9 @@ public sealed class JoinDataTrackIntegrationTests : IDisposable
     [InlineData("v a c", "v a m", "joined.mkv", "0:0 0:1", true)]
     [InlineData("v a", "v a m", "joined.mkv", "0:0 0:1", true)]
     [InlineData("v a", "v a m", "joined.mka", "0:0 0:1", true)]
-    // nothing of this touches clips with no chapter track, into an output that takes their subtitle
-    [InlineData("v a", "v a m", "joined.mp4", "0", false)]
+    // a later clip's subtitle past clip 1's last track is left out and said, whatever the output (T-442)
+    [InlineData("v a", "v a m", "joined.mp4", "0:0 0:1", true)]
+    // nothing of this touches clips whose tracks agree, into an output that takes their subtitle
     [InlineData("v a m", "v a m", "joined.mp4", "0", false)]
     [InlineData("v a t", "v a t", "joined.mkv", "0", false)]
     public async Task A_chapter_track_is_never_mapped(string first, string second, string output, string maps, bool onlyFirst)
@@ -874,10 +876,10 @@ public sealed class JoinDataTrackIntegrationTests : IDisposable
     [InlineData("v a p", "v a d", "joined.mp4", "0:0 0:1", "Clip 1's cover picture was not copied")]
     [InlineData("v a p g", "v a d d", "joined.mp4", "0:0 0:1", "Clip 1's cover picture was not copied: ")]
     [InlineData("v a p g", "v a d d", "joined.mp4", "0:0 0:1", "it. The data track that clip 1 has")]
-    [InlineData("v a d", "v a d g", "joined.mp4", "0:0 0:1", "Only clip 1's tracks were kept")]
-    // an MP4's subtitle past clip 1's last track stops a Matroska join, and is kept by an MP4 one
+    [InlineData("v a d", "v a d g", "joined.mp4", "0:0 0:1", "data tracks of clips 1 and 2 (")]
+    // a subtitle past clip 1's last track is in no output (T-442): ffmpeg took it into an MP4 only where clip 1 was short
     [InlineData("v a d", "v a d m", "joined.mkv", "0:0 0:1", "Only clip 1's tracks were kept")]
-    [InlineData("v a d", "v a d m", "joined.mp4", "0", null)]
+    [InlineData("v a d", "v a d m", "joined.mp4", "0:0 0:1", "Only clip 1's tracks were kept")]
     public async Task Only_the_tracks_of_clip_one_that_can_be_copied_cleanly_are(
         string first, string second, string output, string maps, string? said)
     {
@@ -1119,6 +1121,99 @@ public sealed class JoinDataTrackIntegrationTests : IDisposable
         result.Warning.Should().Contain(said);
     }
 
+    // serves-spec: SPEC-003#I51 - T-442, the repro, written first: what a later clip holds past clip 1's last track, other than
+    // a sound, was left out with no word.
+    [Trait("serves-spec", "SPEC-003")]
+    [SkippableTheory]
+    [InlineData("subtitle", "Only clip 1's tracks were kept")]
+    [InlineData("second picture", "Only clip 1's tracks were kept")]
+    [InlineData("cover", "Only clip 1's tracks were kept")]
+    [InlineData("gopro data", "data tracks of clip 2 (")]
+    public async Task What_a_later_clip_holds_past_clip_ones_last_track_is_named(string kind, string said)
+    {
+        RequireBinaries();
+        var second = kind switch
+        {
+            "subtitle" => await WithASpareTrackAsync('s', ".mp4"),
+            "second picture" => await WithASpareTrackAsync('v', ".mp4"),
+            "cover" => await CoveredAsync(),
+            _ => await GoProAsync(),
+        };
+        var clips = new[] { await PlainAsync("plain.mp4"), second };
+
+        var result = await JoinAsync(clips, "joined.mp4");
+
+        await EveryPictureAndSoundPacketAsync(result, clips);
+        foreach (var selector in new[] { "v:1", "s", "d" })
+        {
+            (await PacketCountAsync(result.OutputPath!, selector)).Should().Be(0, selector);
+        }
+
+        result.Warning.Should().Contain(said);
+    }
+
+    // serves-spec: SPEC-003#I51 - T-442: clip 1's tracks alone are mapped where a later clip holds more, and it is said
+    // (t, m a subtitle, v a picture, p a cover, f a font, g, k data ffmpeg knows).
+    [Trait("serves-spec", "SPEC-003")]
+    [Theory]
+    [InlineData("v a", "v a t", true, null)]
+    [InlineData("v a", "v a m", true, null)]
+    [InlineData("v a", "v a v", true, null)]
+    [InlineData("v a", "v a j", true, null)]
+    [InlineData("v a", "v a p", true, null)]
+    [InlineData("v a", "v a f", true, null)]
+    [InlineData("v a", "v a g", false, "clip 2")]
+    [InlineData("v a", "v a k", false, "clip 2")]
+    [InlineData("v a", "v a t g", true, "clip 2")]
+    // a data track is named once, also beside a track of no known codec, clip 1's chapters or a later clip's own such track
+    [InlineData("v a", "v a g d", false, "clip 2")]
+    [InlineData("v a c", "v a c g", false, "clip 2")]
+    public async Task A_track_past_clip_ones_last_one_is_left_out_of_the_maps_and_named(
+        string first, string second, bool extra, string? data)
+    {
+        var (result, run) = await JoinLayoutsAsync("joined.mp4", first, second);
+
+        result.Success.Should().BeTrue(string.Join("; ", result.Refusal?.Mismatches.Select(m => m.Detail) ?? Array.Empty<string>()));
+        run.Args.Where((_, i) => i > 0 && run.Args[i - 1] == "-map").Should().Equal("0:0", "0:1");
+        (result.Warning?.Contains("Only clip 1's tracks were kept", StringComparison.Ordinal) ?? false).Should().Be(extra);
+        if (data is null)
+        {
+            result.Warning.Should().NotContain("data track");
+        }
+        else
+        {
+            result.Warning.Should().Contain($"data tracks of {data} (");
+        }
+    }
+
+    // serves-spec: SPEC-003#I51 - T-442: the clip named is the one that holds it, wherever it stands in the list.
+    [Trait("serves-spec", "SPEC-003")]
+    [Fact]
+    public async Task A_data_track_of_the_third_clip_alone_names_that_clip()
+    {
+        var (result, run) = await JoinLayoutsAsync("joined.mp4", "v a", "v a", "v a g");
+
+        result.Success.Should().BeTrue();
+        run.Args.Should().ContainInConsecutiveOrder("-map", "0:0", "-map", "0:1");
+        result.Warning.Should().Contain("data tracks of clip 3 (").And.NotContain("Only clip 1's");
+    }
+
+    // serves-spec: SPEC-003#I51 - T-442: a later clip with no more than clip 1 holds gets the command it got, with no word.
+    [Trait("serves-spec", "SPEC-003")]
+    [Theory]
+    [InlineData("v a t", "v a t")]
+    [InlineData("v a g", "v a g")]
+    [InlineData("v a t", "v a")]
+    [InlineData("v a f", "v a f")]
+    public async Task Clips_with_nothing_past_clip_ones_last_track_are_mapped_whole(string first, string second)
+    {
+        var (result, run) = await JoinLayoutsAsync("joined.mp4", first, second);
+
+        result.Success.Should().BeTrue(string.Join("; ", result.Refusal?.Mismatches.Select(m => m.Detail) ?? Array.Empty<string>()));
+        run.Args.Where((_, i) => i > 0 && run.Args[i - 1] == "-map").Should().Equal("0");
+        result.Warning.Should().BeNull();
+    }
+
     // serves-spec: SPEC-003#I50 - T-406, the maps and what is said (u a sound of no known codec, d such data).
     [Trait("serves-spec", "SPEC-003")]
     [Theory]
@@ -1253,7 +1348,7 @@ public sealed class JoinDataTrackIntegrationTests : IDisposable
     /// <summary>
     /// One letter a track: v picture, a sound, p a cover picture, d data of no known codec, s such a subtitle, u such a sound;
     /// t a subtitle, m an MP4's subtitle, g and k data tracks of two kinds and c a chapter track that ffmpeg knows; h is g counting
-    /// its time in other steps, j a second video in MJPEG that runs as a video.
+    /// its time in other steps, j a second video in MJPEG that runs as a video, f an attached font.
     /// </summary>
     private static MediaInfo Layout(string tracks)
     {
@@ -1286,6 +1381,9 @@ public sealed class JoinDataTrackIntegrationTests : IDisposable
                     break;
                 case "j":
                     video.Add(new StreamInfo(i, "mjpeg", "video", 320, 240, "yuvj420p", null, null, "1/15360", AvgFrameRate: 30));
+                    break;
+                case "f":
+                    others.Add(new StreamInfo(i, "ttf", "attachment", null, null, null, null, null, null));
                     break;
                 case "h":
                     others.Add(new StreamInfo(i, "bin_data", "data", null, null, null, null, null, "1/1000", CodecTag: "gpmd"));
