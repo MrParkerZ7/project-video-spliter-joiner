@@ -508,7 +508,7 @@ public sealed class JoinViewModel : ObservableObject
                     {
                         "output_is_clip" => "Choose a different output name, then try again.",
                         // T-356: the detail names the ways out, which depend on the clips.
-                        "pcm_hidden_start" => "Take one of the ways to join named above, then try again.",
+                        "pcm_hidden_start" or "no_length" => "Take one of the ways to join named above, then try again.",
                         _ => "Fix or remove the offending clip, then try again.",
                     },
                     // When the refusal came from a failed ffmpeg run, carry its saved-log path + full

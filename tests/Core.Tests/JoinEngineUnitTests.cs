@@ -154,6 +154,80 @@ public class JoinEngineUnitTests
         }
     }
 
+    // serves-spec: SPEC-003#I43 - T-412: ffmpeg's demux error ends an input and leaves the exit at 0. The same words in a file's
+    // metadata, which ffmpeg prints indented, are no such error.
+    [Trait("serves-spec", "SPEC-003")]
+    [Theory]
+    [InlineData("[in#0/concat @ 000001e06c598c80] Error during demuxing: Operation not permitted", false)]
+    [InlineData("[in#0/concat @ 000001a2] Error during demuxing: Invalid data found when processing input", false)]
+    [InlineData("    title           : Error during demuxing: a film", true)]
+    [InlineData("frame=  600 fps=0.0 q=-1.0 Lsize=     833KiB", true)]
+    public async Task JoinAsync_ExitZero_IsRefusedOnlyOnFfmpegsDemuxError(string line, bool joined)
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "vsj-joindemux-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        var a = Path.Combine(dir, "a.mp4");
+        var b = Path.Combine(dir, "b.mp4");
+        await File.WriteAllTextAsync(a, "placeholder");
+        await File.WriteAllTextAsync(b, "placeholder");
+
+        try
+        {
+            var engine = new JoinEngine(
+                new WritingExitZeroRunner(line),
+                new StubProbe(_ => ProbeResult.Success(CompatibleClip())),
+                new ErrorLogWriter(Path.Combine(dir, "logs")));
+
+            var result = await engine.JoinAsync(new JoinRequest(new[] { a, b }, Path.Combine(dir, "joined.mp4")));
+
+            result.Success.Should().Be(joined);
+            Directory.GetFiles(dir, "joined*").Should().HaveCount(joined ? 1 : 0, "a refused join leaves no file");
+            if (!joined)
+            {
+                result.Refusal!.Mismatches.Should().ContainSingle()
+                    .Which.Detail.Should().Contain("stopped reading the clips partway").And.Contain(line);
+                result.FullStdErr.Should().Contain(line);
+                File.Exists(result.LogFilePath!).Should().BeTrue();
+            }
+        }
+        finally
+        {
+            try { Directory.Delete(dir, recursive: true); } catch { /* best-effort */ }
+        }
+    }
+
+    // serves-spec: SPEC-003#I43 - T-412: the refusal says how far into the result the reading stopped, by ffmpeg's status line.
+    [Trait("serves-spec", "SPEC-003")]
+    [Theory]
+    [InlineData("frame=  600 fps=0.0 q=-1.0 Lsize=     833KiB time=00:01:05.95 bitrate= 121.6kbits/s", 65.95)]
+    [InlineData("size=     296KiB time=01:02:03.00 bitrate= 121.6kbits/s", 3723.0)]
+    [InlineData("frame=    0 fps=0.0 q=-1.0 Lsize=       0KiB time=N/A bitrate=N/A", null)]
+    public void FfmpegResult_ReadsHowFarTheOutputGot(string status, double? seconds)
+    {
+        var result = new FfmpegResult(0, new[] { "frame=    1 time=00:00:00.03", status, "[out#0/mp4 @ 0001] video:1KiB" });
+
+        // A last status line with no time leaves the one before it.
+        result.ReachedTime.Should().Be(TimeSpan.FromSeconds(seconds ?? 0.03));
+    }
+
+    /// <summary>Writes the output, says <c>line</c> on stderr and exits 0.</summary>
+    private sealed class WritingExitZeroRunner : IFfmpegRunner
+    {
+        private readonly string _line;
+
+        public WritingExitZeroRunner(string line) => _line = line;
+
+        public async Task<FfmpegResult> RunAsync(
+            FfmpegArgs args,
+            TimeSpan? totalDuration = null,
+            IProgress<double>? progress = null,
+            CancellationToken ct = default)
+        {
+            await File.WriteAllTextAsync(args.ToList()[^1], "written", ct);
+            return new FfmpegResult(0, new[] { _line });
+        }
+    }
+
     // ---- todo-automate gap coverage (SPEC-003) ----
 
     /// <summary>Runner that records the built command, cancels the token, and throws — models a mid-run cancel.</summary>

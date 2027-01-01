@@ -245,7 +245,18 @@ public sealed class JoinEngine : IJoinEngine
 
             var ends = await ClipEndsAsync(req.InputPaths, clips, inpoints, data.Lengths, ct).ConfigureAwait(false);
 
-            var joints = await RepeatedPicturesAsync(req.InputPaths, inpoints, ends, ct).ConfigureAwait(false);
+            // T-412: room is made by stating the clip before longer, and a header can state no length to add to.
+            if (UnmeasuredBefore(starts.Behind, clips, ends) is { } unmeasured)
+            {
+                return JoinResult.Refused(CompatReport.Incompatible(new[]
+                {
+                    new Mismatch("no_length", NoLengthRefusal(unmeasured)),
+                }));
+            }
+
+            ends = WithRoomFor(starts.Behind, clips, inpoints, ends);
+
+            var joints = await RepeatedPicturesAsync(req.InputPaths, inpoints, starts.Behind, ends, ct).ConfigureAwait(false);
 
             var listBody = JoinArgsBuilder.RenderConcatList(req.InputPaths, inpoints, joints.Lengths, ends.Cuts);
             await File.WriteAllTextAsync(listFile, listBody, ct).ConfigureAwait(false);
@@ -278,7 +289,9 @@ public sealed class JoinEngine : IJoinEngine
                 req.InputPaths.Count == 1 ? "1 clip" : $"{req.InputPaths.Count} clips"));
 
             var result = await _runner.RunAsync(args, totalDuration, progress, ct).ConfigureAwait(false);
-            if (!result.Success)
+            // T-412: ffmpeg takes a clip it cannot go on reading as ended and exits 0, with every clip after it left out.
+            var stoppedPartway = result.Success && result.InputFailed;
+            if (!result.Success || stoppedPartway)
             {
                 var fullStdErr = result.StdErrText;
 
@@ -294,7 +307,10 @@ public sealed class JoinEngine : IJoinEngine
                     {
                         new Mismatch(
                             "ffmpeg",
-                            $"ffmpeg concat failed (exit {result.ExitCode}). Last output:{Environment.NewLine}{fullStdErr}"),
+                            (stoppedPartway
+                                ? StoppedPartway(result.ReachedTime)
+                                : $"ffmpeg concat failed (exit {result.ExitCode}).")
+                            + $" Last output:{Environment.NewLine}{fullStdErr}"),
                     }),
                     logPath,
                     fullStdErr);
@@ -353,6 +369,12 @@ public sealed class JoinEngine : IJoinEngine
             await TempSweep.DeleteAsync(filterFile, SweepDelay).ConfigureAwait(false);
         }
     }
+
+    /// <summary>What a join says where ffmpeg stopped reading (T-412): how far into the result is where to look for the clip.</summary>
+    private static string StoppedPartway(TimeSpan? reached) =>
+        "ffmpeg stopped reading the clips partway"
+        + (reached is { } at ? $", about {MediaFormat.FormatDuration(at)} into the joined video" : string.Empty)
+        + " (a clip there may be damaged or cut off), so footage would be missing from the joined file.";
 
     /// <summary>
     /// T-353: the tracks of no known codec in the clips of a join, and which of clip 1's tracks to copy. The concat demuxer takes
@@ -520,6 +542,7 @@ public sealed class JoinEngine : IJoinEngine
         var canHide = SplitArgsBuilder.HidesHiddenFootage(Path.GetExtension(outFull));
         var keepsTimes = false;
         var inpoints = new TimeSpan?[inputPaths.Count];
+        var behind = new TimeSpan?[inputPaths.Count];
         var hiding = new List<int>();
         var unjoined = new List<int>();
         var gapped = 0;
@@ -528,7 +551,7 @@ public sealed class JoinEngine : IJoinEngine
         var matroskaRefuses = false;
         if (_heads is null)
         {
-            return new HiddenStarts(inpoints, hiding, unjoined, gapped, extraTracks, soundEnded, matroskaRefuses, keepsTimes);
+            return new HiddenStarts(inpoints, behind, hiding, unjoined, gapped, extraTracks, soundEnded, matroskaRefuses, keepsTimes);
         }
 
         for (var i = 0; i < inputPaths.Count; i++)
@@ -583,6 +606,12 @@ public sealed class JoinEngine : IJoinEngine
                 {
                     unjoined.Add(i + 1);
                 }
+                else if (head.BetweenKeyframes)
+                {
+                    // T-412: an inpoint is a seek, and this file holds no keyframe for it to land on.
+                    var lead = info.StartTime - head.EarliestPacket;
+                    behind[i] = lead > TimeSpan.Zero ? lead : TimeSpan.Zero;
+                }
                 else
                 {
                     inpoints[i] = head.EarliestPacket;
@@ -598,7 +627,50 @@ public sealed class JoinEngine : IJoinEngine
             }
         }
 
-        return new HiddenStarts(inpoints, hiding, unjoined, gapped, extraTracks, soundEnded, matroskaRefuses, keepsTimes);
+        return new HiddenStarts(inpoints, behind, hiding, unjoined, gapped, extraTracks, soundEnded, matroskaRefuses, keepsTimes);
+    }
+
+    /// <summary>
+    /// The number (from 1) of a clip that states no length and is followed by one <see cref="WithRoomFor"/> has to make room
+    /// for, or null. A recording never finalised (a Matroska file written to a pipe) is one; an AVI's is read from its packets.
+    /// </summary>
+    private static int? UnmeasuredBefore(IReadOnlyList<TimeSpan?> behind, IReadOnlyList<MediaInfo> clips, ClipEnds ends)
+    {
+        for (var i = 1; i < behind.Count; i++)
+        {
+            if (behind[i] is not null && ends.Lengths[i - 1] is null && clips[i - 1].Duration <= TimeSpan.Zero)
+            {
+                return i;
+            }
+        }
+
+        return null;
+    }
+
+    private static string NoLengthRefusal(int clip) =>
+        $"Clip {clip} states no length, so clip {clip + 1}, which starts between keyframes and hides its start, cannot be "
+        + $"placed after it. To join: save clip {clip} again with a tool that writes its length, or put clip {clip + 1} first.";
+
+    /// <summary>
+    /// T-412 (SPEC-003 I34): a clip with hidden footage that no inpoint can start (<see cref="ClipHead.BetweenKeyframes"/>) is read
+    /// from its own start time, so that footage would land before the joint. The clip before is stated longer by as much
+    /// (<paramref name="behind"/>), which puts it, and everything after it, that much later: where an inpoint would have.
+    /// </summary>
+    private static ClipEnds WithRoomFor(
+        IReadOnlyList<TimeSpan?> behind, IReadOnlyList<MediaInfo> clips, IReadOnlyList<TimeSpan?> inpoints, ClipEnds ends)
+    {
+        var written = ends.Lengths.ToArray();
+        for (var i = 1; i < behind.Count; i++)
+        {
+            if (behind[i] is { } lead)
+            {
+                var before = clips[i - 1];
+                var own = before.Duration - ((inpoints[i - 1] ?? before.StartTime) - before.StartTime);
+                written[i - 1] = (written[i - 1] ?? own) + lead;
+            }
+        }
+
+        return ends with { Lengths = written };
     }
 
     /// <summary>True when the picture starts a frame or more after its file does (an empty edit delays it).</summary>
@@ -695,11 +767,11 @@ public sealed class JoinEngine : IJoinEngine
     /// open-GOP video that followed each other do. With both copies in the file an H.264 decoder reads the group after the joint
     /// wrong, and others show the picture twice. So the next clip's copy is left out, and the clip before is given the length that
     /// puts the next one at that picture's own time: every picture and sound after the joint then keeps its place. Asked of MP4,
-    /// QuickTime and Matroska clips whose picture is reordered; a clip started at an inpoint, and a joint that cannot be read, stay
-    /// as they were.
+    /// QuickTime and Matroska clips whose picture is reordered; a clip started at an inpoint or placed behind the one before
+    /// (<see cref="WithRoomFor"/>), and a joint that cannot be read, stay as they were.
     /// </summary>
     private async Task<Joints> RepeatedPicturesAsync(
-        IReadOnlyList<string> inputPaths, TimeSpan?[] inpoints, ClipEnds ends, CancellationToken ct)
+        IReadOnlyList<string> inputPaths, TimeSpan?[] inpoints, TimeSpan?[] behind, ClipEnds ends, CancellationToken ct)
     {
         var written = ends.Lengths.ToArray();
         var repeated = new List<RepeatedPicture>();
@@ -730,7 +802,7 @@ public sealed class JoinEngine : IJoinEngine
                 var length = written[i - 1] ?? before.Duration - (from - before.StartTime);
 
                 // A clip with an outpoint is not asked: the keyframe it would be found to end with may be one it does not write.
-                if (inpoints[i] is null && ends.Cuts[i - 1] is null && Reads(before) && Reads(next)
+                if (inpoints[i] is null && behind[i] is null && ends.Cuts[i - 1] is null && Reads(before) && Reads(next)
                     && MainPicture(before) is { } first && MainPicture(next) is { VideoDelay: not 0 } picture
                     && await _repeats.FindRepeatedKeyframeAsync(
                         inputPaths[i - 1], first.Index, before.StartTime + before.Duration, inputPaths[i], picture.Index, ct)
@@ -840,6 +912,9 @@ public sealed class JoinEngine : IJoinEngine
 
     /// <summary>What <see cref="HiddenStartsAsync"/> found in the clips of a join.</summary>
     /// <param name="Inpoints">One per input, null for a clip as it is.</param>
+    /// <param name="Behind">
+    /// One per input: how much of a later clip that takes no inpoint lies before its start time (T-412), null for every other.
+    /// </param>
     /// <param name="Hiding">The numbers (from 1) of the clips that show what they hide.</param>
     /// <param name="Unjoined">The later clips that cannot be joined cleanly into this output (T-356).</param>
     /// <param name="Gapped">How many clips, the first one counted, would leave a silent stretch after another.</param>
@@ -848,8 +923,8 @@ public sealed class JoinEngine : IJoinEngine
     /// <param name="MatroskaRefuses">True when such a clip has uncompressed sound that Matroska does not take.</param>
     /// <param name="KeepsTimes">True when the times are copied as they are, so the first clip's hidden footage stays hidden.</param>
     private sealed record HiddenStarts(
-        TimeSpan?[] Inpoints, List<int> Hiding, List<int> Unjoined, int Gapped, bool ExtraTracks, bool SoundEnded,
-        bool MatroskaRefuses, bool KeepsTimes);
+        TimeSpan?[] Inpoints, TimeSpan?[] Behind, List<int> Hiding, List<int> Unjoined, int Gapped, bool ExtraTracks,
+        bool SoundEnded, bool MatroskaRefuses, bool KeepsTimes);
 
     /// <summary>The uncompressed formats ffmpeg writes into Matroska; it refuses others, such as pcm_f32be and pcm_s8.</summary>
     private static readonly HashSet<string> MatroskaPcm = new(StringComparer.OrdinalIgnoreCase)

@@ -17,8 +17,13 @@ namespace VideoSplitJoiner.Core.Media;
 /// tenth of a second after it, or has ended.
 /// </param>
 /// <param name="SoundEnded">True when one of those tracks has no packet at or after the picture's start.</param>
+/// <param name="BetweenKeyframes">
+/// True when <paramref name="OpeningPicture"/>, or the first packet of another picture track, is no keyframe (T-412): the file
+/// starts between keyframes, so it may hold none that a seek to <paramref name="EarliestPacket"/> could land on.
+/// </param>
 public readonly record struct ClipHead(
-    TimeSpan EarliestPacket, TimeSpan FirstPicture, TimeSpan OpeningPicture, bool LeavesAGap = false, bool SoundEnded = false);
+    TimeSpan EarliestPacket, TimeSpan FirstPicture, TimeSpan OpeningPicture, bool LeavesAGap = false, bool SoundEnded = false,
+    bool BetweenKeyframes = false);
 
 /// <summary>
 /// The one question a Join asks of a clip's start (T-347), kept apart from <see cref="IMediaProbe"/> like the other packet questions

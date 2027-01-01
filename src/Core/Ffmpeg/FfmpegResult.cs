@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text.RegularExpressions;
 
 namespace VideoSplitJoiner.Core.Ffmpeg;
@@ -9,12 +10,43 @@ namespace VideoSplitJoiner.Core.Ffmpeg;
 /// </summary>
 public sealed record FfmpegResult(int ExitCode, IReadOnlyList<string> StdErrTail)
 {
+    // T-412: the line of ffmpeg's demuxer thread, behind its log context ("[in#0/concat @ 0x1f] "). Only a line so opened counts:
+    // the same words in a file's metadata are printed indented, with no context.
+    private static readonly Regex DemuxError = new(@"^\[[^\]]*\]\s*Error during demuxing:", RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
+    private static readonly Regex StatusTime = new(
+        @"\btime=\s*(?<h>\d+):(?<m>\d{1,2}):(?<s>\d{1,2}(?:\.\d+)?)", RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
     // The last status line ("frame=    0 fps=0.0 q=-1.0 Lsize=...") and the closing summary ("video:0KiB audio:16KiB ...").
     private static readonly Regex FrameCount = new(@"^\s*frame=\s*(?<n>\d+)\b", RegexOptions.Compiled | RegexOptions.CultureInvariant);
     private static readonly Regex VideoSize = new(@"\bvideo:\s*(?<n>\d+)\s*[kK]i?B\b", RegexOptions.Compiled | RegexOptions.CultureInvariant);
 
     /// <summary>True when ffmpeg exited 0.</summary>
     public bool Success => ExitCode == 0;
+
+    /// <summary>
+    /// T-412: true when ffmpeg says reading an input failed. It takes that input as ended, writes what it has and still exits 0.
+    /// </summary>
+    public bool InputFailed => StdErrTail.Any(line => DemuxError.IsMatch(line));
+
+    /// <summary>T-412: how far the output got, by the last <c>time=</c> of the run's status lines; null where there is none.</summary>
+    public TimeSpan? ReachedTime
+    {
+        get
+        {
+            for (var i = StdErrTail.Count - 1; i >= 0; i--)
+            {
+                var match = StatusTime.Match(StdErrTail[i]);
+                if (match.Success)
+                {
+                    return new TimeSpan(int.Parse(match.Groups["h"].Value, CultureInfo.InvariantCulture), int.Parse(match.Groups["m"].Value, CultureInfo.InvariantCulture), 0)
+                        + TimeSpan.FromSeconds(double.Parse(match.Groups["s"].Value, CultureInfo.InvariantCulture));
+                }
+            }
+
+            return null;
+        }
+    }
 
     /// <summary>The captured stderr tail joined into a single newline-delimited string.</summary>
     public string StdErrText => string.Join(Environment.NewLine, StdErrTail);

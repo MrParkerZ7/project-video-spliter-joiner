@@ -8,6 +8,11 @@ goal; `0.1.0` is the first end-to-end, shippable cut.
 ## [Unreleased]
 
 ### Fixed
+- **A join no longer stops partway and says it is done.** An `.mp4` or `.mov` file that starts between keyframes and hides
+  its start (the tail of a capture), joined after another clip, stopped the join at that clip: it and every clip after it
+  were missing, and the join was reported done. Such a clip is now joined after the one before; where that one states no
+  length (a recording never finished), the join is refused and says how to go on. A join that stops reading a clip for
+  another reason, such as a partly downloaded `.mp4`, is now refused too, instead of leaving footage out unsaid.
 - **A join keeps what a trimmed video hides at its end.** Some `.mp4` and `.mov` videos trimmed without re-encoding still hold
   the footage after the cut, marked as hidden. Joined, that footage showed, and ahead of another clip it was squeezed onto the
   joint as broken pictures, with nothing said. The join now ends such a clip where it ends, give or take a few pictures the

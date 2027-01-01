@@ -1841,7 +1841,7 @@ public sealed class MediaProbe : IMediaProbe, IReadLengthProbe, IVideoFrameProbe
             .Raw(
                 "-v", "error",
                 "-read_intervals", string.Create(CultureInfo.InvariantCulture, $"%+#{ClipHeadPackets}"),
-                "-show_entries", "packet=codec_type,stream_index,pts_time,dts_time",
+                "-show_entries", "packet=codec_type,stream_index,pts_time,dts_time,flags",
                 "-print_format", "json")
             .WithPresentationTimes(path)
             .Input(path);
@@ -1858,9 +1858,17 @@ public sealed class MediaProbe : IMediaProbe, IReadLengthProbe, IVideoFrameProbe
 
         TimeSpan? picture = null;
         TimeSpan? opening = null;
+        var betweenKeyframes = false;
+        var pictureTracks = new HashSet<int?>();
         var sound = new List<(int? Track, TimeSpan Time)>();
         foreach (var packet in root?.Packets ?? new List<FfprobePacket>())
         {
+            // Any picture track, not only the main one: the seek an inpoint makes goes by ffmpeg's default stream (T-412).
+            if (packet.CodecType == "video" && pictureTracks.Add(packet.StreamIndex))
+            {
+                betweenKeyframes |= packet.Flags is not null && !IsKeyframeFlag(packet.Flags);
+            }
+
             // The picture and the sound only: a hidden packet of a chapter, subtitle, data or second picture track (chapter
             // thumbnails) can sit minutes before them, and a Join that started the clip there held the picture still for all of it.
             var isPicture = packet.StreamIndex == videoStreamIndex;
@@ -1901,7 +1909,8 @@ public sealed class MediaProbe : IMediaProbe, IReadLengthProbe, IVideoFrameProbe
         var leavesAGap = soundTracks.Any(track =>
             !playing.Contains(track) || !sound.Any(s => s.Track == track && s.Time <= earliest + ClipHeadSoundGap));
 
-        return new ClipHead(earliest, video, keyframe, leavesAGap, soundTracks.Any(track => !playing.Contains(track)));
+        return new ClipHead(
+            earliest, video, keyframe, leavesAGap, soundTracks.Any(track => !playing.Contains(track)), betweenKeyframes);
     }
 
     /// <inheritdoc />

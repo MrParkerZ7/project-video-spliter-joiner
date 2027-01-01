@@ -52,8 +52,13 @@ public sealed class JoinHiddenStartTests : IDisposable
 
         private readonly int _extras;
 
-        public HeadProbe(Func<string, ClipHead?> head, string container = Mp4, StreamInfo[]? video = null, string sound = "aac", int extras = 0)
+        private readonly Func<string, TimeSpan> _length;
+
+        public HeadProbe(
+            Func<string, ClipHead?> head, string container = Mp4, StreamInfo[]? video = null, string sound = "aac", int extras = 0,
+            Func<string, TimeSpan>? length = null)
         {
+            _length = length ?? (_ => S(5));
             _head = head;
             _container = container;
             _video = video ?? new[] { Picture(0, 320, 240) };
@@ -67,7 +72,7 @@ public sealed class JoinHiddenStartTests : IDisposable
 
         public Task<ProbeResult> ProbeAsync(string path, CancellationToken ct = default) =>
             Task.FromResult(ProbeResult.Success(new MediaInfo(
-                S(5), _container,
+                _length(Path.GetFileName(path)), _container,
                 _video,
                 new[] { new StreamInfo(1, _sound, "audio", null, null, null, 48000, 2, "1/48000") },
                 ExtraStreams: _extras)));
@@ -516,5 +521,105 @@ public sealed class JoinHiddenStartTests : IDisposable
             exists: answer != "no-file");
 
         head.Should().BeNull();
+    }
+
+    /// <summary>A head that starts between keyframes and hides 0.5 s (T-412).</summary>
+    private static readonly ClipHead Between = new(S(-0.5), S(-0.4), S(-0.4), BetweenKeyframes: true);
+
+    /// <summary>The list, each file line by its clip's name alone.</summary>
+    private static IEnumerable<string> Named(IEnumerable<string> lines) =>
+        lines.Select(l => l.TrimEnd('\r')).Select(l => l.StartsWith("file ") ? Path.GetFileName(l[5..].Trim('\'')) : l);
+
+    // serves-spec: SPEC-003#I34 - T-412: a later clip that starts between keyframes gets no inpoint, a seek that would find
+    // nothing; the clip before it is stated longer by what it hides.
+    [Trait("serves-spec", "SPEC-003")]
+    [Fact]
+    public async Task ALaterClipBetweenKeyframes_GetsNoInpoint_AndTheClipBeforeIsStatedLonger()
+    {
+        var probe = new HeadProbe(name => name is "clip2.mp4" or "clip3.mp4" ? Between : Plain);
+
+        var (result, lines, _) = await JoinAsync(probe, 4);
+
+        Named(lines).Should().Equal(
+            "clip1.mp4", "duration 5.5", "clip2.mp4", "duration 5.5", "clip3.mp4", "clip4.mp4");
+        result.Warning.Should().StartWith("Clips 2 and 3 show footage");
+    }
+
+    // serves-spec: SPEC-003#I34 - T-412: the room is added to what the clip before already takes, its own inpoint counted.
+    [Trait("serves-spec", "SPEC-003")]
+    [Fact]
+    public async Task TheClipBeforeOneBetweenKeyframes_KeepsItsOwnInpoint()
+    {
+        var probe = new HeadProbe(name => name == "clip2.mp4" ? Hiding : name == "clip3.mp4" ? Between : Plain);
+
+        var (_, lines, _) = await JoinAsync(probe, 3);
+
+        Named(lines).Should().Equal("clip1.mp4", "clip2.mp4", "inpoint -0.868", "duration 6.368", "clip3.mp4");
+    }
+
+    // serves-spec: SPEC-003#I34 - T-412: a first clip has nothing before it to make room in.
+    [Trait("serves-spec", "SPEC-003")]
+    [Fact]
+    public async Task AFirstClipBetweenKeyframes_ChangesNothingInTheList()
+    {
+        var probe = new HeadProbe(name => name == "clip1.mp4" ? Between : Plain);
+
+        var (_, lines, _) = await JoinAsync(probe, 2);
+
+        Named(lines).Should().Equal("clip1.mp4", "clip2.mp4");
+    }
+
+    // serves-spec: SPEC-003#I34 - T-412 review: a clip before that states no length (a recording never finalised) was stated
+    // as long as the room alone, which put the next clip over all but its start. The join is refused.
+    [Trait("serves-spec", "SPEC-003")]
+    [Fact]
+    public async Task AClipBeforeThatStatesNoLength_RefusesTheJoin()
+    {
+        var probe = new HeadProbe(
+            name => name == "clip2.mp4" ? Between : Plain,
+            length: name => name == "clip1.mp4" ? TimeSpan.Zero : S(5));
+        var clips = new[] { Path.Combine(_dir, "clip1.mp4"), Path.Combine(_dir, "clip2.mp4") };
+        foreach (var clip in clips)
+        {
+            File.WriteAllText(clip, "clip");
+        }
+
+        var run = new ListRecorder();
+        var result = await new JoinEngine(run, probe, new ErrorLogWriter(Path.Combine(_dir, "logs")))
+            .JoinAsync(new JoinRequest(clips, Path.Combine(_dir, "joined.mp4")));
+
+        result.Success.Should().BeFalse();
+        var mismatch = result.Refusal!.Mismatches.Should().ContainSingle().Subject;
+        mismatch.Field.Should().Be("no_length");
+        mismatch.Detail.Should().StartWith("Clip 1 states no length, so clip 2,").And.Contain("put clip 2 first");
+        run.List.Should().BeEmpty("ffmpeg is not run");
+    }
+
+    // serves-spec: SPEC-003#I34 - T-412: the head read says a file starts between keyframes by the first packet of any picture
+    // track, since the seek an inpoint makes goes by ffmpeg's default stream, not by the main picture.
+    [Trait("serves-spec", "SPEC-003")]
+    [Theory]
+    [InlineData("___", null, true)]
+    [InlineData("K__", null, false)]
+    [InlineData("K__", "___", true)]
+    [InlineData("___", "K__", true)]
+    [InlineData("K__", "K__", false)]
+    public async Task TheHeadRead_SaysWhetherAPictureTrackStartsBetweenKeyframes(string main, string? other, bool between)
+    {
+        static string Packet(int stream, string pts, string flags) =>
+            "{\"codec_type\":\"video\",\"stream_index\":" + stream + ",\"pts_time\":\"" + pts + "\",\"flags\":\"" + flags + "\"}";
+
+        var packets = new List<string>();
+        if (other is not null)
+        {
+            packets.Add(Packet(4, "-0.900000", other));
+        }
+
+        packets.Add(Packet(0, "-0.800000", main));
+        packets.Add(Packet(0, "-0.766667", "___")); // only the first of a track says how it starts
+
+        var head = await ReadHeadAsync(() => "{\"packets\":[" + string.Join(",", packets) + "]}");
+
+        head!.Value.BetweenKeyframes.Should().Be(between);
     }
 }
