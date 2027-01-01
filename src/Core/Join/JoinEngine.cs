@@ -223,6 +223,21 @@ public sealed class JoinEngine : IJoinEngine
 
         try
         {
+            // T-353: a data track of no known codec is left out, and so is a track of clip 1's that a later clip's would be written
+            // into; refused where that would take sound, picture or subtitles with it.
+            var data = DataTracksOf(clips);
+
+            // T-443: a data track ffmpeg knows (a GoPro's gpmd) that the join would copy stops ffmpeg in a kind of file that takes
+            // none. Asked ahead of the MP4 subtitle below: the names given here keep both.
+            var held = data.Refusal is null && TakesNoDataTrack(outFull) ? KnownDataTracksCopied(clips[0], data.OwnTracks) : 0;
+            if (held > 0)
+            {
+                return JoinResult.Refused(CompatReport.Incompatible(new[]
+                {
+                    new Mismatch("data_track", DataTrackRefusal(held, clips[0], outFull)),
+                }));
+            }
+
             // T-404: Matroska takes no MP4 text subtitle, and a stream copy cannot turn it into one it takes (I21).
             if (IsMatroskaName(outFull) && CompatChecker.HasMp4Subtitle(clips[0]))
             {
@@ -232,9 +247,6 @@ public sealed class JoinEngine : IJoinEngine
                 }));
             }
 
-            // T-353: a data track of no known codec is left out, and so is a track of clip 1's that a later clip's would be written
-            // into; refused where that would take sound, picture or subtitles with it.
-            var data = DataTracksOf(clips);
             if (data.Refusal is not null)
             {
                 return JoinResult.Refused(CompatReport.Incompatible(new[]
@@ -857,6 +869,36 @@ public sealed class JoinEngine : IJoinEngine
         return $"Clip 1 has an MP4 text subtitle, which an {Path.GetExtension(outFull).ToLowerInvariant()} file cannot take without "
             + $"converting it. To join: give the output a name ending in {keeps}, which keeps the subtitle, or save clip 1 again "
             + "without its subtitle.";
+    }
+
+    /// <summary>
+    /// T-443: an output name whose kind of file takes no data track, so ffmpeg stops before it writes anything: Matroska, the
+    /// MPEG-4 kinds ffmpeg writes with its <c>ipod</c> muxer, 3GP, F4V, FLV and an <c>.m2ts</c> transport stream (measured with
+    /// the bundled build).
+    /// </summary>
+    private static bool TakesNoDataTrack(string outputPath) =>
+        Path.GetExtension(outputPath).ToLowerInvariant() is
+            ".mkv" or ".mka" or ".m4v" or ".m4a" or ".m4b" or ".3gp" or ".3g2" or ".f4v" or ".flv" or ".m2ts";
+
+    /// <summary>
+    /// T-443: how many data tracks ffmpeg knows the join would copy: those of clip 1's that <paramref name="mapped"/> holds (null
+    /// for every track), a chapter track aside, which is never mapped (I47). One of no known codec is left out (I35).
+    /// </summary>
+    private static int KnownDataTracksCopied(MediaInfo first, IReadOnlyList<int>? mapped) =>
+        first.OtherTracks?.Count(t => t.Type == "data" && t.CodecName != "unknown" && !CompatChecker.IsChapterTrack(t)
+            && (mapped is null || mapped.Contains(t.Index))) ?? 0;
+
+    /// <summary>
+    /// T-443: why clip 1's data is refused for this output, and the name that keeps it: <c>.mp4</c> or <c>.mov</c> for a camera's
+    /// MP4 or QuickTime clip, <c>.ts</c> for an MPEG stream's (a DVD's <c>.vob</c> holds navigation data an MP4 does not take).
+    /// </summary>
+    private static string DataTrackRefusal(int tracks, MediaInfo first, string outFull)
+    {
+        var (named, them) = tracks == 1 ? ("a data track", "it") : ("data tracks", "them");
+        var keeps = first.Container.Contains("mpeg", StringComparison.OrdinalIgnoreCase) ? ".ts" : ".mp4 or .mov";
+        return $"Clip 1 has {named} (such as a GoPro's telemetry), which a file ending in "
+            + $"{Path.GetExtension(outFull).ToLowerInvariant()} cannot hold. To join: give the output a name ending in {keeps}, "
+            + $"which keeps {them}.";
     }
 
     /// <summary>

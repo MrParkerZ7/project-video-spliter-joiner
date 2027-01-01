@@ -464,6 +464,143 @@ public sealed class JoinDataTrackIntegrationTests : IDisposable
         result.Warning.Should().BeNull();
     }
 
+    // serves-spec: SPEC-003#I52 - T-443, the repro, written first: two GoPro clips into .mkv stopped with ffmpeg's "Only audio,
+    // video, and subtitles are supported for Matroska", and into .m4v and the others here with its error for that muxer. The
+    // join is refused before ffmpeg, and each output name the refusal gives keeps every packet of the camera's data.
+    [Trait("serves-spec", "SPEC-003")]
+    [SkippableTheory]
+    [InlineData(".mkv")]
+    [InlineData(".mka")]
+    [InlineData(".m4v")]
+    [InlineData(".m4a")]
+    [InlineData(".m4b")]
+    [InlineData(".3gp")]
+    [InlineData(".3g2")]
+    [InlineData(".f4v")]
+    [InlineData(".flv")]
+    [InlineData(".m2ts")]
+    public async Task GoPro_clips_are_refused_into_a_file_that_takes_no_data_and_the_named_outputs_keep_it(string output)
+    {
+        RequireBinaries();
+        var clip = await GoProAsync();
+        var clips = new[] { clip, clip };
+
+        var refused = await JoinAsync(clips, "joined" + output);
+
+        refused.Success.Should().BeFalse();
+        var mismatch = refused.Refusal!.Mismatches.Should().ContainSingle().Subject;
+        mismatch.Field.Should().Be("data_track", mismatch.Detail);
+        mismatch.Detail.Should().Contain($"ending in {output} cannot").And.Contain("ending in .mp4 or .mov");
+        refused.LogFilePath.Should().BeNull("ffmpeg was not run");
+        Directory.GetFiles(_dir, "joined*").Should().BeEmpty("nothing is written");
+
+        foreach (var named in new[] { ".mp4", ".mov" })
+        {
+            var result = await JoinAsync(clips, "joined" + named);
+
+            result.Success.Should().BeTrue(
+                string.Join("; ", result.Refusal?.Mismatches.Select(m => m.Detail) ?? Array.Empty<string>()));
+            (await DataPacketCountAsync(result.OutputPath!)).Should().Be(2 * await DataPacketCountAsync(clip), named);
+        }
+    }
+
+    // serves-spec: SPEC-003#I52 - a camera writes a timecode track beside its data: that one is left out (I35), and the data
+    // still refuses .mkv and still goes whole into the .mp4 named.
+    [Trait("serves-spec", "SPEC-003")]
+    [SkippableFact]
+    public async Task A_GoPro_clip_with_its_timecode_too_is_refused_into_matroska_and_the_named_mp4_keeps_its_data()
+    {
+        RequireBinaries();
+        var clip = In("gopro-timecode.mp4");
+        await MakeAsync(FfmpegArgs.ForFfmpeg().Raw("-y", "-loglevel", "error").Input(await GoProAsync())
+            .Raw("-map", "0", "-c", "copy", "-timecode", "01:00:00:00").Output(clip));
+        var probed = ((ProbeResult.ProbeSucceeded)await new MediaProbe(new FfprobeRunner(Locator())).ProbeAsync(clip)).Info;
+        probed.OtherTracks!.Select(t => t.CodecName).Should().Equal(new[] { "bin_data", "unknown" }, "precondition");
+        var clips = new[] { clip, clip };
+
+        var refused = await JoinAsync(clips, "joined.mkv");
+
+        refused.Success.Should().BeFalse();
+        refused.Refusal!.Mismatches.Should().ContainSingle().Which.Field.Should().Be("data_track");
+
+        var result = await JoinAsync(clips, "joined.mp4");
+
+        result.Success.Should().BeTrue(string.Join("; ", result.Refusal?.Mismatches.Select(m => m.Detail) ?? Array.Empty<string>()));
+        // The MP4's own timecode track is a data track too, so the camera's is counted by its place.
+        (await PacketCountAsync(result.OutputPath!, "2")).Should().Be(2 * await PacketCountAsync(clip, "2"));
+    }
+
+    // serves-spec: SPEC-003#I52 - a DVD's .vob carries a navigation track, which an .mp4 does not take either: the name given is
+    // .ts, which takes it.
+    [Trait("serves-spec", "SPEC-003")]
+    [SkippableFact]
+    public async Task A_dvds_clips_are_refused_into_matroska_and_the_named_ts_joins_them()
+    {
+        RequireBinaries();
+        var clip = In("dvd.vob");
+        await MakeAsync(FfmpegArgs.ForFfmpeg().Raw("-y", "-loglevel", "error")
+            .Raw("-f", "lavfi", "-i", "testsrc=duration=3:size=320x240:rate=25")
+            .Raw("-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=3")
+            .Raw("-c:v", "mpeg2video", "-c:a", "ac3", "-f", "dvd").Output(clip));
+        var probed = ((ProbeResult.ProbeSucceeded)await new MediaProbe(new FfprobeRunner(Locator())).ProbeAsync(clip)).Info;
+        probed.OtherTracks!.Select(t => (t.Type, t.CodecName)).Should().Contain(("data", "dvd_nav_packet"), "precondition");
+        var clips = new[] { clip, clip };
+
+        var refused = await JoinAsync(clips, "joined.mkv");
+
+        refused.Success.Should().BeFalse();
+        var mismatch = refused.Refusal!.Mismatches.Should().ContainSingle().Subject;
+        mismatch.Field.Should().Be("data_track", mismatch.Detail);
+        mismatch.Detail.Should().Contain("ending in .ts").And.NotContain(".mp4");
+
+        var result = await JoinAsync(clips, "joined.ts");
+
+        await EveryPictureAndSoundPacketAsync(result, clips);
+    }
+
+    // serves-spec: SPEC-003#I52 - refused wherever a data track ffmpeg knows would be mapped, before I48's MP4 subtitle (.mp4
+    // keeps both); the file's extension in any case.
+    [Trait("serves-spec", "SPEC-003")]
+    [Theory]
+    [InlineData("v a g", "v a g", "joined.mkv", "a data track")]
+    [InlineData("v a g", "v a", "joined.MKV", "a data track")]
+    [InlineData("v a k", "v a k", "joined.mka", "a data track")]
+    [InlineData("v a g g", "v a g g", "joined.mkv", "data tracks")]
+    [InlineData("v a g m", "v a g m", "joined.mkv", "a data track")]
+    [InlineData("v a d g", "v a d g", "joined.mkv", "a data track")]
+    // clip 1's tracks mapped one by one, since a later clip holds a further sound
+    [InlineData("v a g", "v a g a", "joined.mkv", "a data track")]
+    public async Task A_data_track_that_would_be_mapped_into_such_a_file_is_not_launched(
+        string first, string second, string output, string named)
+    {
+        var (result, run) = await JoinLayoutsAsync(output, first, second);
+
+        result.Success.Should().BeFalse();
+        var mismatch = result.Refusal!.Mismatches.Should().ContainSingle().Subject;
+        mismatch.Field.Should().Be("data_track", mismatch.Detail);
+        mismatch.Detail.Should().StartWith($"Clip 1 has {named}").And.Contain("ending in .mp4 or .mov");
+        run.Args.Should().BeEmpty("nothing is launched");
+    }
+
+    // serves-spec: SPEC-003#I52 - not refused where none is mapped (left out under I35, I47, I49 or I51), nor into a file that
+    // takes one.
+    [Trait("serves-spec", "SPEC-003")]
+    [Theory]
+    [InlineData("v a g", "v a t", "joined.mkv", "0:0 0:1")]
+    [InlineData("v a g", "v a h", "joined.mkv", "0:0 0:1")]
+    [InlineData("v a", "v a g", "joined.mkv", "0:0 0:1")]
+    [InlineData("v a c", "v a c", "joined.mkv", "0:0 0:1")]
+    [InlineData("v a d", "v a d", "joined.mkv", "0")]
+    [InlineData("v a g", "v a g", "joined.mp4", "0")]
+    [InlineData("v a g", "v a g", "joined.ts", "0")]
+    public async Task A_join_that_maps_no_such_data_track_is_launched(string first, string second, string output, string maps)
+    {
+        var (result, run) = await JoinLayoutsAsync(output, first, second);
+
+        result.Success.Should().BeTrue(string.Join("; ", result.Refusal?.Mismatches.Select(m => m.Detail) ?? Array.Empty<string>()));
+        run.Args.Where((_, i) => i > 0 && run.Args[i - 1] == "-map").Should().Equal(maps.Split(' '));
+    }
+
     // serves-spec: SPEC-003#I49 - T-405, the maps and what is said (g a GoPro's data track, k a KLV one, both known).
     [Trait("serves-spec", "SPEC-003")]
     [Theory]

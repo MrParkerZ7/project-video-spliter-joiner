@@ -12,6 +12,10 @@ goal; `0.1.0` is the first end-to-end, shippable cut.
   carried before is out of support and gets no more security fixes. Nothing to install: the runtime still ships inside the app.
 
 ### Fixed
+- **A join of GoPro videos into `.mkv` is refused before it starts, and names the output that works.** An `.mkv`,
+  `.mka`, `.m4v` and a few other kinds of file cannot hold the data track a GoPro records, and the join failed with
+  ffmpeg's error. Give the output a name ending in `.mp4` or `.mov`, which keeps the data; a DVD's `.vob` files, which
+  carry a track of their own, join into a `.ts`.
 - **A join now says what it left out of a later video.** Where a later video has a subtitle, a second picture, a cover
   picture or a GoPro's data track that the first video has no track for, the joined file was made without it and reported
   done with no word. The result line now says so.
