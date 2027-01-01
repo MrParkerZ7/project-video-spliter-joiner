@@ -116,8 +116,15 @@ public static class CompatChecker
         var covers = HoldsACover(reference) || HoldsACover(info);
         var first = Tracks(reference);
         var later = Tracks(info);
+        var unheard = SoundsLeftOut(reference);
         for (var at = 0; at < Math.Min(first.Length, later.Length); at++)
         {
+            // T-406: clip 1's sound of no known codec is not copied, so nothing is written into its track.
+            if (unheard.Contains(at))
+            {
+                continue;
+            }
+
             // T-353: a data track of no known codec is left out of the join, and the join itself refuses what that would misplace
             // (SPEC-003 I35). A font's track takes no packet at all, whatever comes.
             if (!covers && first[at].Kind != TrackKind.Font && (HasNoKnownCodec(reference, at) || HasNoKnownCodec(info, at)))
@@ -216,7 +223,9 @@ public static class CompatChecker
 
     private static Mismatch FurtherTrackMismatch(int clip, Track first, Track later)
     {
-        static string Sound(Track t) => $"{t.Codec} {Hz(t.SampleRate)} {ChannelText(t.Channels)} sound";
+        static string Sound(Track t) => t.Codec == UnknownCodec
+            ? $"{Hz(t.SampleRate)} {ChannelText(t.Channels)} sound of no known codec"
+            : $"{t.Codec} {Hz(t.SampleRate)} {ChannelText(t.Channels)} sound";
         static string Video(Track t) => string.Create(CultureInfo.InvariantCulture, $"{t.Codec} {t.Width}x{t.Height} video");
 
         var sound = later.Kind == TrackKind.Sound;
@@ -230,13 +239,29 @@ public static class CompatChecker
 
     private static bool HasNoKnownCodec(MediaInfo info, int at) => info.UnreadableExtras?.Any(t => t.Index == at) == true;
 
+    /// <summary>What the probe calls the codec of a track it knows none for.</summary>
+    private const string UnknownCodec = "unknown";
+
+    /// <summary>T-406: a sound ffmpeg knows no codec for (an iPhone's Spatial Audio, <c>apac</c>): it cannot be copied.</summary>
+    internal static bool IsUnreadSound(StreamInfo sound) => sound.CodecName == UnknownCodec;
+
+    /// <summary>
+    /// T-406: the positions of the first clip's sounds that a join leaves out: those of no known codec, where it also has a sound
+    /// ffmpeg can read. A clip with no other sound keeps them, and is not joined without its sound.
+    /// </summary>
+    internal static IReadOnlyList<int> SoundsLeftOut(MediaInfo first) =>
+        first.AudioStreams.All(IsUnreadSound)
+            ? Array.Empty<int>()
+            : first.AudioStreams.Where(IsUnreadSound).Select(a => a.Index).ToList();
+
     /// <summary>
     /// T-353: the kind of the first clip's track that a later clip's track of no known codec at position <paramref name="at"/>
     /// would be written into, or null for none: past its last track, a track of its own that the join leaves out, or a font,
     /// which <see cref="Spoils"/> refuses.
     /// </summary>
     internal static TrackKind? TargetOfAStrayTrack(MediaInfo first, int at) =>
-        !HasNoKnownCodec(first, at) && Tracks(first) is var tracks && at < tracks.Length && tracks[at].Kind != TrackKind.Font
+        !HasNoKnownCodec(first, at) && !SoundsLeftOut(first).Contains(at) && Tracks(first) is var tracks && at < tracks.Length
+            && tracks[at].Kind != TrackKind.Font
             ? tracks[at].Kind
             : null;
 
@@ -277,6 +302,21 @@ public static class CompatChecker
         var tracks = Tracks(later);
         return Enumerable.Range(0, tracks.Length).Skip(Tracks(first).Length)
             .Any(at => tracks[at].Kind == TrackKind.Data && !HasNoKnownCodec(later, at));
+    }
+
+    /// <summary>
+    /// T-406: true where a later clip holds a picture, a subtitle, a cover or a font with no place in a join that maps the first
+    /// clip's tracks: past the first clip's last track, or at one of <paramref name="unheard"/>, the positions of its sounds
+    /// that are not copied. Sounds and data tracks are named apart.
+    /// </summary>
+    internal static bool HasOtherTrackWithNoPlace(MediaInfo first, MediaInfo later, IReadOnlyCollection<int> unheard)
+    {
+        var end = Tracks(first).Length;
+        var tracks = Tracks(later);
+        return Enumerable.Range(0, tracks.Length).Any(at =>
+            (at >= end || unheard.Contains(at))
+            && tracks[at].Kind is not (TrackKind.Sound or TrackKind.Data or TrackKind.Chapters)
+            && !HasNoKnownCodec(later, at));
     }
 
     /// <summary>

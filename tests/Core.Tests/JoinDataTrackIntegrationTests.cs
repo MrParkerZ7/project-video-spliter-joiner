@@ -782,8 +782,10 @@ public sealed class JoinDataTrackIntegrationTests : IDisposable
     [InlineData("v a", "v a d", false, null, "clip 2")]
     // T-388: a second sound where the first clip has its data track is to spare, and is not refused
     [InlineData("v a d", "v a a", true, null, "clip 1")]
-    // a sound track of no known codec, or a subtitle, is never left out quietly
-    [InlineData("v a d u", "v a d u", false, null, null)]
+    // a subtitle of no known codec, or a sound of none with no other sound, is never left out quietly; with a readable sound
+    // beside it, T-406 leaves such a sound out and names it
+    [InlineData("v u d", "v u d", false, null, null)]
+    [InlineData("v a d u", "v a d u", true, null, "clips 1 and 2")]
     [InlineData("v a d s", "v a d s", false, null, null)]
     // sound in another position is refused, in either order
     [InlineData("v d a", "v a", null, "Clip 2", null)]
@@ -846,6 +848,263 @@ public sealed class JoinDataTrackIntegrationTests : IDisposable
         run.Args.Should().NotContain("0:2");
         string.Join(" ", run.Args).Should().NotContain("-map 0 ");
         result.Warning.Should().Contain("Only clip 1's tracks were kept");
+    }
+
+    /// <summary>3 s of picture and one sound, and nothing else.</summary>
+    private async Task<string> PlainAsync(string name = "plain.mov")
+    {
+        var path = In(name);
+        await MakeAsync(FfmpegArgs.ForFfmpeg().Raw("-y", "-loglevel", "error")
+            .Raw("-f", "lavfi", "-i", "testsrc=duration=3:size=320x240:rate=30")
+            .Raw("-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=3")
+            .Raw("-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac")
+            .Output(path));
+        return path;
+    }
+
+    /// <summary>
+    /// T-406: an iPhone's layout with Spatial Audio, as near as ffmpeg can make it: picture, sound, a second sound renamed to
+    /// <c>apac</c>, which this ffmpeg knows no codec for, and a timecode track renamed to <c>mebx</c>.
+    /// </summary>
+    private async Task<string> SpatialAsync(int hour)
+    {
+        var plain = await PlainAsync($"plain-spatial{hour}.mov");
+        var path = In($"spatial{hour}.mov");
+        await MakeAsync(FfmpegArgs.ForFfmpeg().Raw("-y", "-loglevel", "error").Input(plain)
+            .Raw("-map", "0:v", "-map", "0:a", "-map", "0:a", "-c", "copy", "-timecode", $"0{hour}:00:00:00")
+            .Output(path));
+        TurnIntoMetadataTrack(path);
+        TurnSecondSoundIntoSpatial(path);
+
+        var info = (await new MediaProbe(new FfprobeRunner(Locator())).ProbeAsync(path))
+            .Should().BeOfType<ProbeResult.ProbeSucceeded>().Subject.Info;
+        info.AudioStreams.Select(a => a.CodecName).Should().Equal(new[] { "aac", "unknown" }, "precondition");
+        return path;
+    }
+
+    /// <summary>The second sound's sample entry renamed, and its decoder setup with it: ffmpeg reads AAC from the setup whatever the name.</summary>
+    private static void TurnSecondSoundIntoSpatial(string path)
+    {
+        var bytes = File.ReadAllBytes(path);
+        var entries = Enumerable.Range(0, bytes.Length - 20)
+            .Where(i => Encoding.ASCII.GetString(bytes, i, 4) == "stsd" && Encoding.ASCII.GetString(bytes, i + 16, 4) == "mp4a")
+            .ToList();
+        entries.Should().HaveCount(2, "the two sounds");
+        var at = entries[1];
+        Encoding.ASCII.GetBytes("apac").CopyTo(bytes, at + 16);
+        var setup = bytes.AsSpan(at).IndexOf("esds"u8);
+        setup.Should().BeInRange(0, 120, "the entry's own decoder setup");
+        "dapa"u8.CopyTo(bytes.AsSpan(at + setup));
+        File.WriteAllBytes(path, bytes);
+    }
+
+    private async Task EveryPictureAndSoundPacketAsync(JoinResult result, IEnumerable<string> clips)
+    {
+        result.Success.Should().BeTrue(string.Join("; ", result.Refusal?.Mismatches.Select(m => m.Detail) ?? Array.Empty<string>()));
+        foreach (var selector in new[] { "v:0", "a:0" })
+        {
+            var each = 0;
+            foreach (var clip in clips)
+            {
+                each += await PacketCountAsync(clip, selector);
+            }
+
+            (await PacketCountAsync(result.OutputPath!, selector)).Should().Be(each, selector);
+        }
+
+        (await PacketCountAsync(result.OutputPath!, "a:1")).Should().Be(0, "no second sound is written");
+    }
+
+    // serves-spec: SPEC-003#I50 - T-406, the repro, written first: a second sound of no known codec stopped the join with
+    // "Cannot map stream #0:2 - unsupported type".
+    [Trait("serves-spec", "SPEC-003")]
+    [SkippableTheory]
+    [InlineData(".mov")]
+    [InlineData(".mp4")]
+    [InlineData(".mkv")]
+    public async Task Clips_with_a_sound_track_of_no_known_codec_join(string output)
+    {
+        RequireBinaries();
+        var clips = new[] { await SpatialAsync(1), await SpatialAsync(2) };
+
+        var result = await JoinAsync(clips, "joined" + output);
+
+        await EveryPictureAndSoundPacketAsync(result, clips);
+        result.Warning.Should().Contain("cannot be read (such as an iPhone's Spatial Audio) was not copied from clips 1 and 2.")
+            .And.Contain("data tracks of clips 1 and 2");
+    }
+
+    // serves-spec: SPEC-003#I50 - such a clip with one that has no such sound was refused as out of place, its sound in place.
+    [Trait("serves-spec", "SPEC-003")]
+    [SkippableTheory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task A_clip_with_such_a_sound_joins_a_clip_without_one(bool otherFirst, bool otherHasMetadata)
+    {
+        RequireBinaries();
+        var other = otherHasMetadata ? await TimecodedAsync(2, ".mov") : await PlainAsync();
+        if (otherHasMetadata)
+        {
+            TurnIntoMetadataTrack(other);
+        }
+
+        var spatial = await SpatialAsync(1);
+        var clips = otherFirst ? new[] { other, spatial } : new[] { spatial, other };
+
+        var result = await JoinAsync(clips, "joined.mov");
+
+        await EveryPictureAndSoundPacketAsync(result, clips);
+        result.Warning.Should().Contain($"was not copied from clip {(otherFirst ? 2 : 1)}.");
+    }
+
+    // serves-spec: SPEC-003#I50 - a later clip's sound past clip 1's last track was left out with no word.
+    [Trait("serves-spec", "SPEC-003")]
+    [SkippableTheory]
+    [InlineData(false, "A further sound track of clip 2 was not copied")]
+    [InlineData(true, "cannot be read (such as an iPhone's Spatial Audio) was not copied from clip 2.")]
+    public async Task A_later_clips_sound_that_is_not_copied_is_named(bool spatial, string said)
+    {
+        RequireBinaries();
+        var second = spatial ? await SpatialAsync(2) : await WithASpareTrackAsync('a', ".mov");
+        var clips = new[] { await PlainAsync(), second };
+
+        var result = await JoinAsync(clips, "joined.mov");
+
+        await EveryPictureAndSoundPacketAsync(result, clips);
+        result.Warning.Should().Contain(said);
+    }
+
+    // serves-spec: SPEC-003#I50 - T-406, the maps and what is said (u a sound of no known codec, d such data).
+    [Trait("serves-spec", "SPEC-003")]
+    [Theory]
+    [InlineData("v a u d d", "v a u d d", "0:0 0:1", "clips 1 and 2", null)]
+    [InlineData("v a u d d", "v a", "0:0 0:1", "clip 1", null)]
+    [InlineData("v a", "v a u d d", "0:0 0:1", "clip 2", null)]
+    [InlineData("v a u", "v a", "0:0 0:1", "clip 1", null)]
+    [InlineData("v a u d", "v a d", "0:0 0:1", "clip 1", null)]
+    [InlineData("v a d", "v a u d", "0:0 0:1", "clip 2", null)]
+    [InlineData("v u a", "v u a", "0:0 0:2", "clips 1 and 2", null)]
+    [InlineData("v a u t", "v a u t", "0:0 0:1 0:3", "clips 1 and 2", null)]
+    [InlineData("v a", "v a a", "0:0 0:1", null, "A further sound track of clip 2 was not copied")]
+    [InlineData("v a u", "v a a", "0:0 0:1", "clip 1", "A further sound track of clip 2 was not copied")]
+    [InlineData("v a d", "v a a", "0:0 0:1", null, "A further sound track of clip 2 was not copied")]
+    public async Task A_sound_that_is_not_copied_is_left_out_of_the_maps_and_named(
+        string first, string second, string maps, string? unread, string? further)
+    {
+        var (result, run) = await JoinLayoutsAsync("joined.mp4", first, second);
+
+        result.Success.Should().BeTrue(string.Join("; ", result.Refusal?.Mismatches.Select(m => m.Detail) ?? Array.Empty<string>()));
+        run.Args.Where((_, i) => i > 0 && run.Args[i - 1] == "-map").Should().Equal(maps.Split(' '));
+        if (unread is null)
+        {
+            result.Warning.Should().NotContain("cannot be read");
+        }
+        else
+        {
+            result.Warning.Should().Contain($"cannot be read (such as an iPhone's Spatial Audio) was not copied from {unread}.");
+        }
+
+        if (further is null)
+        {
+            result.Warning.Should().NotContain("further sound");
+        }
+        else
+        {
+            result.Warning.Should().Contain(further);
+        }
+    }
+
+    // serves-spec: SPEC-003#I50 - a later clip's other track with no place is said, also where it sits at the place of clip 1's
+    // left-out sound; two clips with that sound alike are not said to have tracks to spare.
+    [Trait("serves-spec", "SPEC-003")]
+    [Theory]
+    [InlineData("v a u", "v a t", true)]
+    [InlineData("v a u", "v a p", true)]
+    [InlineData("v a u", "v a v", true)]
+    [InlineData("v a u d d", "v a t", true)]
+    [InlineData("v a u", "v a a t", true)]
+    [InlineData("v a u d d", "v a u d d", false)]
+    [InlineData("v a u", "v a u", false)]
+    [InlineData("v a u", "v a u a", false)]
+    [InlineData("v a u", "v a a", false)]
+    public async Task A_track_at_the_place_of_a_left_out_sound_is_said_to_be_left_out(string first, string second, bool said)
+    {
+        var (result, run) = await JoinLayoutsAsync("joined.mp4", first, second);
+
+        result.Success.Should().BeTrue(string.Join("; ", result.Refusal?.Mismatches.Select(m => m.Detail) ?? Array.Empty<string>()));
+        run.Args.Should().ContainInConsecutiveOrder("-map", "0:0", "-map", "0:1").And.NotContain("0:2");
+        result.Warning!.Contains("Only clip 1's tracks were kept").Should().Be(said);
+    }
+
+    // serves-spec: SPEC-003#I50 - a refusal over sound in other places names the track that is there, data or sound.
+    [Trait("serves-spec", "SPEC-003")]
+    [Theory]
+    [InlineData("v a u a", "v a a", "there is a sound track that cannot be read among these clips")]
+    [InlineData("v d a", "v a", "there is a data track among these clips")]
+    [InlineData("v a u a d", "v a a", "there is a data track and a sound track that cannot be read among these clips")]
+    public async Task A_layout_refusal_names_what_is_among_the_clips(string first, string second, string said)
+    {
+        var (result, run) = await JoinLayoutsAsync("joined.mp4", first, second);
+
+        result.Success.Should().BeFalse();
+        var mismatch = result.Refusal!.Mismatches.Should().ContainSingle().Subject;
+        mismatch.Field.Should().Be("track_layout");
+        mismatch.Detail.Should().Contain(said);
+        run.Args.Should().BeEmpty("nothing is launched");
+    }
+
+    // serves-spec: SPEC-003#I50 - two further sounds of one clip are not said as one.
+    [Trait("serves-spec", "SPEC-003")]
+    [Fact]
+    public async Task Two_further_sounds_of_one_clip_are_said_as_two()
+    {
+        var (result, _) = await JoinLayoutsAsync("joined.mp4", "v a", "v a a a");
+
+        result.Warning.Should().Contain("Further sound tracks of clip 2 were not copied");
+    }
+
+    // serves-spec: SPEC-003#I50 - several later clips' further sounds are named together, and their other tracks still are.
+    [Trait("serves-spec", "SPEC-003")]
+    [Fact]
+    public async Task Further_sounds_of_several_clips_are_named_together()
+    {
+        var (result, run) = await JoinLayoutsAsync("joined.mp4", "v a", "v a a t", "v a a t");
+
+        result.Success.Should().BeTrue();
+        run.Args.Should().ContainInConsecutiveOrder("-map", "0:0", "-map", "0:1").And.NotContain("0:2");
+        result.Warning.Should().Contain("Further sound tracks of clips 2 and 3 were not copied")
+            .And.Contain("Only clip 1's tracks were kept");
+    }
+
+    // serves-spec: SPEC-003#I50 - the ordinary sound must still sit where clip 1's does, and a sound of no known codec is never
+    // written into a track that is copied.
+    [Trait("serves-spec", "SPEC-003")]
+    [Theory]
+    [InlineData("v a a", "v a u", "audio_track")]
+    [InlineData("v a u", "v u a", "audio_codec")]
+    [InlineData("v u a", "v a", "audio_codec")]
+    [InlineData("v a t", "v a u", "track_positions")]
+    public async Task A_sound_in_another_place_is_still_refused(string first, string second, string field)
+    {
+        var (result, run) = await JoinLayoutsAsync("joined.mp4", first, second);
+
+        result.Success.Should().BeFalse();
+        result.Refusal!.Mismatches.Select(m => m.Field).Should().Contain(field);
+        run.Args.Should().BeEmpty("nothing is launched");
+    }
+
+    // serves-spec: SPEC-003#I50 - a later clip's data track at the place of clip 1's left-out sound is not copied, and is said.
+    [Trait("serves-spec", "SPEC-003")]
+    [Fact]
+    public async Task A_data_track_at_the_place_of_a_left_out_sound_is_named()
+    {
+        var (result, run) = await JoinLayoutsAsync("joined.mp4", "v a u", "v a g");
+
+        result.Success.Should().BeTrue();
+        run.Args.Should().ContainInConsecutiveOrder("-map", "0:0", "-map", "0:1").And.NotContain("0:2");
+        result.Warning.Should().Contain("data tracks of clip 2 (").And.Contain("was not copied from clip 1.");
     }
 
     /// <summary>

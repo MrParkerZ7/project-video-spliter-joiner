@@ -108,6 +108,22 @@ public sealed class JoinSoundDriftUnitTests : IDisposable
     private static Clip Plain(double soundEnds, string codec = "pcm_s16le", double soundStarts = 0) =>
         new(Info(10, Sound(1, codec, soundStarts)), soundEnds);
 
+    // serves-spec: SPEC-003#I46 - T-406: a sound is matched by its track's position, not by its place among the clip's sounds. A
+    // clip with a data track where the others keep a sound of no known codec was said to run ahead.
+    [Fact]
+    public async Task Sounds_are_matched_by_their_track_positions()
+    {
+        var spatial = new Clip(Info(10, Sound(1), Sound(2, "unknown"), Sound(3)), 10, 10, 10);
+        var data = new StreamInfo(2, "unknown", "data", null, null, null, null, null, null);
+        var other = new Clip(
+            Info(10, Sound(1), Sound(3)) with { ExtraStreams = 1, UnreadableExtras = new[] { data }, OtherTracks = new[] { data } },
+            10, 10);
+
+        var (warning, _) = await JoinAsync(".mov", spatial, other, spatial);
+
+        warning.Should().NotContain("uncompressed");
+    }
+
     private async Task<(string? Warning, List<int> Asked)> JoinAsync(string extension, params Clip[] clips)
     {
         var paths = Enumerable.Range(0, clips.Length).Select(i => Path.Combine(_dir, $"{i}.mov")).ToArray();

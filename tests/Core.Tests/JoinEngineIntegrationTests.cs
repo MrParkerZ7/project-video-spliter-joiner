@@ -494,7 +494,16 @@ public class JoinEngineIntegrationTests
             var result = await MakeEngine().JoinAsync(new JoinRequest(new[] { _fixtures.ClipAWithAudioPath, spare }, outPath));
 
             result.Success.Should().BeTrue($"refusal={Describe(result.Refusal)}");
-            result.Warning.Should().BeNull();
+            if (subtitle)
+            {
+                result.Warning.Should().BeNull();
+            }
+            else
+            {
+                // T-406: the second sound has no place in the result, and is named.
+                result.Warning.Should().Be("A further sound track of clip 2 was not copied: the result has no track for it.");
+            }
+
             foreach (var selector in new[] { "V:0", "a:0" })
             {
                 var each = await PacketCountAsync(_fixtures.ClipAWithAudioPath, selector) + await PacketCountAsync(spare, selector);

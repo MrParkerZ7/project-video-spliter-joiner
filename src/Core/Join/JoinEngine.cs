@@ -373,8 +373,8 @@ public sealed class JoinEngine : IJoinEngine
             var notes = new[]
                 {
                     ShortNote(shortClips), drift, StartLeftOutNote(starts.StartLeftOut), HiddenStartNote(hiding), PiecesNote(ends.Pieced),
-                    MidGroupNote(midGroup), DataTrackNote(data.Dropped),
-                    LeftOutNote(data.LeftOut), SpareTracksNote(data.SparesLeft), ChapterNote(clips), warning,
+                    MidGroupNote(midGroup), DataTrackNote(data.Dropped), UnreadSoundNote(data.UnreadSounds),
+                    FurtherSoundNote(data.FurtherSounds), LeftOutNote(data.LeftOut), SpareTracksNote(data.SparesLeft), ChapterNote(clips), warning,
                 }
                 .Where(n => n is not null)
                 .ToList();
@@ -495,7 +495,11 @@ public sealed class JoinEngine : IJoinEngine
         {
             var info = clips[i];
             var from = inpoints[i] ?? info.StartTime;
-            var present = uncompressed.Where(n => n < info.AudioStreams.Count).ToList();
+
+            // T-406: this clip's sound at the position of clip 1's n-th, or null. Counting its sounds would pair another one
+            // where clip 1 or this clip has a sound of no known codec that the other has not.
+            StreamInfo? At(int n) => info.AudioStreams.FirstOrDefault(a => a.Index == clips[0].AudioStreams[n].Index);
+            var present = uncompressed.Where(n => At(n) is not null).ToList();
             status?.Report(new OperationStatus("Checking compatibility", $"clip {i + 1} of {clips.Count}"));
 
             if (await _sounds.GetSoundStartsAsync(inputPaths[i], inpoints[i], ct).ConfigureAwait(false) is not { } starts)
@@ -505,9 +509,7 @@ public sealed class JoinEngine : IJoinEngine
 
             // Where the first sound the join reads of this clip lies, as a source time of the clip. A track not among the
             // file's first packets starts far into it, where its own start time says.
-            TimeSpan Begins(int n) => starts.TryGetValue(info.AudioStreams[n].Index, out var at)
-                ? at
-                : info.AudioStreams[n].StartTime ?? info.StartTime;
+            TimeSpan Begins(int n) => starts.TryGetValue(At(n)!.Index, out var at) ? at : At(n)!.StartTime ?? info.StartTime;
 
             foreach (var n in present)
             {
@@ -540,7 +542,7 @@ public sealed class JoinEngine : IJoinEngine
             if (present.Count > 0)
             {
                 reached = await _sounds.GetSoundEndsAsync(
-                        inputPaths[i], present.Select(n => info.AudioStreams[n].Index).ToList(),
+                        inputPaths[i], present.Select(n => At(n)!.Index).ToList(),
                         info.StartTime + info.Duration, ends.Cuts[i], ct)
                     .ConfigureAwait(false);
                 if (reached is null)
@@ -552,7 +554,7 @@ public sealed class JoinEngine : IJoinEngine
             foreach (var n in uncompressed)
             {
                 var lasts = TimeSpan.Zero; // a clip without the track, or a track without a packet, adds no sound to it
-                if (n < info.AudioStreams.Count && reached!.TryGetValue(info.AudioStreams[n].Index, out var to))
+                if (At(n) is { } sound && reached!.TryGetValue(sound.Index, out var to))
                 {
                     lasts = to > Begins(n) ? to - Begins(n) : TimeSpan.Zero;
                 }
@@ -654,6 +656,11 @@ public sealed class JoinEngine : IJoinEngine
     /// clip's, follows the same rule: refused at a subtitle; else the first clip's cover or data track there is not copied
     /// (<see cref="CompatChecker.KnownDataTracksOutOfPlace"/>).</para>
     ///
+    /// <para><b>A sound of no known codec (T-406)</b> of clip 1's is not copied where clip 1 also has a sound ffmpeg can read
+    /// (<see cref="CompatChecker.SoundsLeftOut"/>); the readable pictures and sounds of the later clips must then sit where clip
+    /// 1's do. Where a later clip has a sound past clip 1's last track, clip 1's tracks alone are mapped. Every clip whose sound
+    /// is not copied is named.</para>
+    ///
     /// <para><b>Chapter tracks (T-404)</b> are never mapped, in any clip set: clip 1's are taken out of its tracks, and one a
     /// later clip has past them would be taken into the output while ffmpeg reads ahead, so clip 1's alone are mapped then.</para>
     /// </summary>
@@ -669,14 +676,16 @@ public sealed class JoinEngine : IJoinEngine
             }
         }
 
+        var unheard = CompatChecker.SoundsLeftOut(first);
         var spares = CompatChecker.SpareTracksCollide(clips);
         var misplaced = new List<int>();
         var stray = new List<int>();
         var strayInto = new SortedSet<string>(StringComparer.Ordinal);
         var leftOut = new SortedDictionary<int, CompatChecker.TrackKind>();
-        for (var i = 1; dropped.Count > 0 && i < clips.Count; i++)
+        for (var i = 1; (dropped.Count > 0 || unheard.Count > 0) && i < clips.Count; i++)
         {
-            if (!PicturesAndSound(first).Zip(PicturesAndSound(clips[i])).All(pair => pair.First == pair.Second))
+            var readable = unheard.Count > 0; // T-406: a sound that is not copied has no say in where the others sit
+            if (!PicturesAndSound(first, readable).Zip(PicturesAndSound(clips[i], readable)).All(pair => pair.First == pair.Second))
             {
                 misplaced.Add(i + 1);
             }
@@ -726,6 +735,15 @@ public sealed class JoinEngine : IJoinEngine
             }
         }
 
+        // T-406: nor has a later clip's data track a place where clip 1's sound is not copied.
+        for (var i = 1; i < clips.Count; i++)
+        {
+            if (clips[i].OtherTracks?.Any(t => t.Type == "data" && !CompatChecker.IsChapterTrack(t) && unheard.Contains(t.Index)) == true)
+            {
+                dropped.Add(i + 1);
+            }
+        }
+
         // T-404: a later clip's MP4 subtitle to spare stops a Matroska join, whether or not a clip has an unknown track.
         spares |= matroska && clips.Skip(1).Any(later => CompatChecker.HasSpareMp4Subtitle(first, later));
 
@@ -736,15 +754,18 @@ public sealed class JoinEngine : IJoinEngine
 
         var ignore = first.UnreadableExtras is { Count: > 0 } extras
             && extras.All(s => string.Equals(s.Type, "data", StringComparison.OrdinalIgnoreCase))
-            && first.VideoStreams.Concat(first.AudioStreams).All(s => s.CodecName != "unknown");
-        var refusal = misplaced.Count > 0 ? TrackLayoutRefusal(misplaced)
+            && first.VideoStreams.Concat(first.AudioStreams).All(s => s.CodecName != "unknown" || unheard.Contains(s.Index));
+        var refusal = misplaced.Count > 0
+                ? TrackLayoutRefusal(misplaced, clips.Any(c => c.UnreadableExtras is { Count: > 0 }), unheard.Count > 0)
             : stray.Count > 0 ? StrayTrackRefusal(stray.Distinct().ToList(), strayInto)
             : null;
 
         // Null copies every track ffmpeg finds, as ever.
-        var own = spares || leftOut.Count > 0 || chapterLeftOut
+        // T-406: a later clip's sound past clip 1's last track has no place, and must not be taken in while ffmpeg reads ahead.
+        var spareSound = clips.Skip(1).Any(later => later.AudioStreams.Any(a => a.Index >= tracksOfFirst));
+        var own = spares || leftOut.Count > 0 || chapterLeftOut || unheard.Count > 0 || spareSound
             ? Enumerable.Range(0, tracksOfFirst)
-                .Where(at => !leftOut.ContainsKey(at) && !chapters.Contains(at)
+                .Where(at => !leftOut.ContainsKey(at) && !chapters.Contains(at) && !unheard.Contains(at)
                     && (!ignore || first.UnreadableExtras?.Any(t => t.Index == at) != true))
                 .ToList()
             : null;
@@ -752,10 +773,44 @@ public sealed class JoinEngine : IJoinEngine
         // Mapped with a track of clip 1's left out, a later clip's other track with no place is left out too, and said (T-404, T-405).
         var sparesLeft = spares
             || ((chapterLeftOut || leftOut.Count > 0)
-                && clips.Skip(1).Any(later => CompatChecker.HasTrackWithNoPlace(first, later, leftOut.Keys)));
+                && clips.Skip(1).Any(later => CompatChecker.HasTrackWithNoPlace(first, later, leftOut.Keys)))
+            || ((spareSound || unheard.Count > 0)
+                && clips.Skip(1).Any(later => CompatChecker.HasOtherTrackWithNoPlace(first, later, unheard)));
+
+        // T-406: the clips whose sound is not in the result. Clip 1's unread one counts only where it is left out; a later
+        // clip's never reaches a track that is copied (CompatChecker refuses it there).
+        var unread = Enumerable.Range(0, clips.Count)
+            .Where(i => i == 0 ? unheard.Count > 0 : clips[i].AudioStreams.Any(CompatChecker.IsUnreadSound))
+            .Select(i => i + 1)
+            .ToList();
+        var further = Enumerable.Range(1, clips.Count - 1) // one entry a sound, by its clip
+            .SelectMany(i => clips[i].AudioStreams
+                .Where(a => own is not null && !CompatChecker.IsUnreadSound(a) && !own.Contains(a.Index))
+                .Select(_ => i + 1))
+            .ToList();
         return new DataTracks(
-            ignore, dropped.Distinct().Order().ToList(), refusal, own, leftOut.Values.ToList(), sparesLeft, ReadLengths(clips));
+            ignore, dropped.Distinct().Order().ToList(), refusal, own, leftOut.Values.ToList(), sparesLeft, unread, further,
+            ReadLengths(clips));
     }
+
+    /// <summary>T-406: what a join says of the sounds it could not read, by the clips that hold them.</summary>
+    private static string? UnreadSoundNote(IReadOnlyList<int> clips) =>
+        clips.Count == 0
+            ? null
+            : "A sound track that cannot be read (such as an iPhone's Spatial Audio) was not copied from "
+                + $"{ClipNames(clips).ToLowerInvariant()}.";
+
+    /// <summary>
+    /// T-406: what a join says of later clips' readable sounds it has no track for; <paramref name="sounds"/> holds the clip of
+    /// each such sound.
+    /// </summary>
+    private static string? FurtherSoundNote(IReadOnlyList<int> sounds) => sounds.Count switch
+    {
+        0 => null,
+        1 => $"A further sound track of clip {sounds[0]} was not copied: the result has no track for it.",
+        _ => $"Further sound tracks of {ClipNames(sounds.Distinct().ToList()).ToLowerInvariant()} were not copied: the result "
+            + "has no tracks for them.",
+    };
 
     /// <summary>
     /// T-380 (SPEC-003 I40): the length of each clip whose header cannot state it (a never-finished AVI), read from its packets; null
@@ -802,10 +857,14 @@ public sealed class JoinEngine : IJoinEngine
         return said.Count == 0 ? null : string.Join(" ", said);
     }
 
-    /// <summary>The pictures and sounds of a clip by their position in the file, the cover pictures not among them.</summary>
-    private static IEnumerable<(int Index, bool Picture)> PicturesAndSound(MediaInfo info) =>
+    /// <summary>
+    /// The pictures and sounds of a clip by their position in the file, the cover pictures not among them; with
+    /// <paramref name="readableOnly"/>, not the sounds of no known codec either (T-406).
+    /// </summary>
+    private static IEnumerable<(int Index, bool Picture)> PicturesAndSound(MediaInfo info, bool readableOnly) =>
         info.VideoStreams.Where(v => !v.IsCoverPicture).Select(v => (v.Index, Picture: true))
-            .Concat(info.AudioStreams.Select(a => (a.Index, Picture: false)))
+            .Concat(info.AudioStreams.Where(a => !readableOnly || !CompatChecker.IsUnreadSound(a))
+                .Select(a => (a.Index, Picture: false)))
             .OrderBy(track => track.Index);
 
     /// <summary>What <see cref="DataTracksOf"/> found.</summary>
@@ -815,15 +874,26 @@ public sealed class JoinEngine : IJoinEngine
     /// <param name="OwnTracks">The positions of clip 1's tracks where they alone are to be copied, else null (T-388).</param>
     /// <param name="LeftOut">The kinds of clip 1's tracks that are not copied, since a later clip's would be written there.</param>
     /// <param name="SparesLeft">True when the extra tracks of later clips are to be left out (T-388).</param>
+    /// <param name="UnreadSounds">The numbers of the clips with a sound of no known codec that is not copied (T-406).</param>
+    /// <param name="FurtherSounds">The later clips' readable sounds that are not copied, each by its clip's number (T-406).</param>
     /// <param name="Lengths">One per input: the length read from its packets, null for the header's (T-380).</param>
     private sealed record DataTracks(
         bool IgnoreUnknown, List<int> Dropped, string? Refusal, IReadOnlyList<int>? OwnTracks,
-        IReadOnlyList<CompatChecker.TrackKind> LeftOut, bool SparesLeft, IReadOnlyList<TimeSpan?> Lengths);
+        IReadOnlyList<CompatChecker.TrackKind> LeftOut, bool SparesLeft, IReadOnlyList<int> UnreadSounds,
+        IReadOnlyList<int> FurtherSounds, IReadOnlyList<TimeSpan?> Lengths);
 
-    private static string TrackLayoutRefusal(IReadOnlyList<int> clips) =>
-        $"{ClipNames(clips)} {(clips.Count == 1 ? "has its" : "have their")} picture or sound in other track positions than clip 1, "
-        + "and there is a data track among these clips, so joining without re-encoding would lose or misplace picture or sound. "
-        + "Save the clips again with the same tracks in the same order, without the data tracks.";
+    private static string TrackLayoutRefusal(IReadOnlyList<int> clips, bool dataTracks, bool unreadSound)
+    {
+        var (among, without) = (dataTracks, unreadSound) switch
+        {
+            (true, true) => ("a data track and a sound track that cannot be read", "data tracks and sound tracks that cannot be read"),
+            (false, _) => ("a sound track that cannot be read", "sound tracks that cannot be read"),
+            _ => ("a data track", "data tracks"),
+        };
+        return $"{ClipNames(clips)} {(clips.Count == 1 ? "has its" : "have their")} picture or sound in other track positions "
+            + $"than clip 1, and there is {among} among these clips, so joining without re-encoding would lose or misplace "
+            + $"picture or sound. Save the clips again with the same tracks in the same order, without the {without}.";
+    }
 
     private static string StrayTrackRefusal(IReadOnlyList<int> clips, IEnumerable<string> into) =>
         $"{ClipNames(clips)} {(clips.Count == 1 ? "has" : "have")} a data track (a timecode or a camera's metadata) where clip 1 has "

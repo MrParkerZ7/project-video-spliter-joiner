@@ -12,6 +12,10 @@ goal; `0.1.0` is the first end-to-end, shippable cut.
   carried before is out of support and gets no more security fixes. Nothing to install: the runtime still ships inside the app.
 
 ### Fixed
+- **Videos with a second sound the app cannot read, such as an iPhone's Spatial Audio, can be joined.** Two such videos
+  made the join fail with ffmpeg's error, and one beside a video without that sound could be refused. The picture and the
+  ordinary sound are now joined, and the result line says which videos' extra sound was left out. A later video's extra
+  sound track with no place in the result was left out with no word; the result line now names that video.
 - **A join no longer writes a GoPro's data into another video's subtitle or cover.** The data track that a GoPro records,
   in a later video at the place where the first video keeps a subtitle, broke the subtitles; at a cover picture it broke
   that picture. The join was reported done. A join with a subtitle there is now refused before it starts. A cover picture
