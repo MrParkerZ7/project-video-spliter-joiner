@@ -102,6 +102,10 @@ goal; `0.1.0` is the first end-to-end, shippable cut.
   video cannot be checked, the result says so. A split into all parts can still hide up to a quarter of a second of sound at a cut.
 
 ### Added
+- **The app notes why an MP4 or MOV had to be read from end to end.** When a video's keyframes cannot be taken from its own
+  index, the whole file is read before it is ready to cut. One line about it now goes to
+  `%LOCALAPPDATA%\VideoSplitJoiner\logs\keyframe-scan.log`: the time, the file's type and size, the reason and how long the
+  read took. It never holds a file or folder name.
 - **Bulk Cut: version history for a saved cut profile.** The **✎ Edit…** window has a **History** button that lists what the
   profile's intro and outro were before, newest first, each with **Restore**. One version is kept per edit, the newest 20,
   across restarts; *Save current as…* over a name and a restore from a file keep the old cut too. The name and the picture

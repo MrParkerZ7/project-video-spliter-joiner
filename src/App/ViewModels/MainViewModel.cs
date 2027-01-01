@@ -69,8 +69,9 @@ public sealed class MainViewModel : ObservableObject
         var ffprobeRunner = new FfprobeRunner(locator);
         var ffmpegRunner = new FfmpegRunner(locator);
 
-        // T-200: the app's probe is the only one that keeps its keyframe scans on disk between runs.
-        var probe = new MediaProbe(ffprobeRunner, KeyframeDiskStore.Default());
+        // T-200: the app's probe is the only one that keeps its keyframe scans on disk between runs, and (T-367) the only
+        // one that notes why an MP4/MOV had to be scanned from end to end.
+        var probe = new MediaProbe(ffprobeRunner, KeyframeDiskStore.Default(), KeyframeScanLog.Default());
         // T-122: a replaced original goes to the Recycle Bin, so OutputMode.ReplaceOriginal stays undoable.
         var splitEngine = new SplitEngine(ffmpegRunner, probe, new RecycleBinOriginalDisposer());
         var joinEngine = new JoinEngine(ffmpegRunner, probe);

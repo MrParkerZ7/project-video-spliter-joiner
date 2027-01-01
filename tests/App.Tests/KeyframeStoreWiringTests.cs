@@ -44,7 +44,16 @@ public sealed class KeyframeStoreWiringTests : IDisposable
     {
         var text = File.ReadAllText(RepoPaths.Source("src", "App", "ViewModels", "MainViewModel.cs"));
 
-        text.Should().MatchRegex(@"var\s+probe\s*=\s*new\s+MediaProbe\(\s*ffprobeRunner\s*,\s*KeyframeDiskStore\.Default\(\)\s*\)");
+        text.Should().MatchRegex(
+            @"var\s+probe\s*=\s*new\s+MediaProbe\(\s*ffprobeRunner\s*,\s*KeyframeDiskStore\.Default\(\)\s*,\s*KeyframeScanLog\.Default\(\)\s*\)");
+    }
+
+    // T-367: the suite's default log is in its temp folder, never in the user's log folder (T-140).
+    [Trait("serves-spec", "SPEC-004")]
+    [Fact]
+    public void The_default_scan_log_of_this_suite_is_in_the_redirected_folder()
+    {
+        KeyframeScanLog.Default().LogPath.Should().Be(Path.Combine(TestSettingsIsolation.Root, "logs", "keyframe-scan.log"));
     }
 
     private sealed class CannedFfprobe : IFfprobeRunner

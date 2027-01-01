@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Globalization;
 using System.Text.Json;
 using VideoSplitJoiner.Core.Ffmpeg;
@@ -95,6 +96,7 @@ public sealed class MediaProbe : IMediaProbe, IReadLengthProbe, IVideoFrameProbe
 
     private readonly IFfprobeRunner _ffprobe;
     private readonly KeyframeDiskStore? _store;
+    private readonly KeyframeScanLog? _scanLog;
 
     // One entry per file version holds the keyframes and (T-311) their two times, which only the packet scan has, so the
     // bound (T-200) can never drop one and keep the other.
@@ -183,19 +185,25 @@ public sealed class MediaProbe : IMediaProbe, IReadLengthProbe, IVideoFrameProbe
     internal Func<string, Stream> OpenKeyframeSource { get; set; } = OpenForKeyframeIndex;
 
     /// <summary>
-    /// Test seam (T-194): the sample-table reader. The default is <see cref="IsoBmffKeyframeIndex.TryRead(Func{Stream}, CancellationToken)"/>.
+    /// Test seam (T-194): the sample-table reader. The default is <see cref="IsoBmffKeyframeIndex.TryRead(Func{Stream}, out string?, CancellationToken)"/>.
     /// A test substitutes one that returns a list the file does not hold, to see the anchor refuse it.
     /// </summary>
-    internal Func<Func<Stream>, CancellationToken, SampleTableKeyframes?> KeyframeIndexReader { get; set; } =
-        (open, ct) => IsoBmffKeyframeIndex.TryRead(open, ct);
+    internal Func<Func<Stream>, CancellationToken, SampleTableAnswer> KeyframeIndexReader { get; set; } =
+        (open, ct) =>
+        {
+            var read = IsoBmffKeyframeIndex.TryRead(open, out var declined, ct);
+            return new SampleTableAnswer(read, declined);
+        };
 
     /// <summary>
     /// Create a probe over an existing ffprobe runner. With a <paramref name="store"/> the keyframe scans are also kept
-    /// between runs (T-200); without one, nothing is written to disk.
+    /// between runs (T-200), and with a <paramref name="scanLog"/> each MP4/MOV scan that did not end on the sample table
+    /// leaves a line saying why (T-367); without either, nothing is written to disk.
     /// </summary>
-    public MediaProbe(IFfprobeRunner ffprobe, KeyframeDiskStore? store = null)
+    public MediaProbe(IFfprobeRunner ffprobe, KeyframeDiskStore? store = null, KeyframeScanLog? scanLog = null)
         : this(ffprobe, store, ScanCacheCapacity, ProbeCacheCapacity)
     {
+        _scanLog = scanLog;
     }
 
     internal MediaProbe(IFfprobeRunner ffprobe, KeyframeDiskStore? store, int scanCapacity, int probeCapacity)
@@ -561,7 +569,8 @@ public sealed class MediaProbe : IMediaProbe, IReadLengthProbe, IVideoFrameProbe
         // milliseconds without touching the media data; two short ffprobe packet windows at the ends of the file then
         // check the list against the demuxer. Anything the reader cannot prove, and any disagreement, leaves this null
         // and the whole-file scan below runs exactly as it always did.
-        IReadOnlyList<TimeSpan>? result = await TryKeyframesFromSampleTableAsync(path, abandoned).ConfigureAwait(false);
+        var started = Stopwatch.GetTimestamp();
+        var (result, whyNot) = await TryKeyframesFromSampleTableAsync(path, abandoned).ConfigureAwait(false);
         var fromSampleTable = result is not null;
         if (fromSampleTable)
         {
@@ -577,34 +586,55 @@ public sealed class MediaProbe : IMediaProbe, IReadLengthProbe, IVideoFrameProbe
         // scan is fast even on 4K clips. Fall back to the frame-decode scan if the packet query
         // fails or yields zero keyframes, so correctness never regresses. The shared scan is not
         // bound to a caller CT, only to its own — see the dedup note on _inFlightScans.
-        if (result is null)
+        var answeredBy = "packets"; // what the scan log calls the path that answered, when the table did not
+        try
         {
-            try
+            if (result is null)
             {
-                var packets = await ScanKeyframesFromPacketsAsync(path, abandoned).ConfigureAwait(false);
-                if (packets.Keyframes.Count > 0)
+                try
                 {
-                    LastScanPath = KeyframeScanPath.Packets;
-                    result = packets.Keyframes;
-                    seekPoints = packets.SeekPoints;
-                    copyStart = packets.CopyStart;
-                    longSteps = packets.LongSteps;
+                    var packets = await ScanKeyframesFromPacketsAsync(path, abandoned).ConfigureAwait(false);
+                    if (packets.Keyframes.Count > 0)
+                    {
+                        LastScanPath = KeyframeScanPath.Packets;
+                        result = packets.Keyframes;
+                        seekPoints = packets.SeekPoints;
+                        copyStart = packets.CopyStart;
+                        longSteps = packets.LongSteps;
+                    }
+                }
+                catch (FfprobeException)
+                {
+                    // Packet query failed outright — fall through to the frame scan below.
+                    packetQueryFailed = true;
                 }
             }
-            catch (FfprobeException)
+
+            if (result is null)
             {
-                // Packet query failed outright — fall through to the frame scan below.
-                packetQueryFailed = true;
+                result = await ScanKeyframesFromFramesAsync(path, abandoned).ConfigureAwait(false);
+                LastScanPath = KeyframeScanPath.Frames;
+                answeredBy = "frames";
             }
         }
-
-        if (result is null)
+        catch (Exception) when (whyNot is not null)
         {
-            result = await ScanKeyframesFromFramesAsync(path, abandoned).ConfigureAwait(false);
-            LastScanPath = KeyframeScanPath.Frames;
+            var ended = abandoned.IsCancellationRequested ? "stopped" : "failed";
+            await RecordScanAsync(path, ended, whyNot, started).ConfigureAwait(false);
+            throw;
         }
 
-        abandoned.ThrowIfCancellationRequested(); // T-198: an abandoned scan leaves nothing behind, in memory or on disk
+        // Started here and awaited last: nothing may wait between the scan's end and the keeping of its list, or a file that
+        // leaves the screen meanwhile would lose a finished read.
+        var written = whyNot is null
+            ? Task.CompletedTask
+            : RecordScanAsync(path, abandoned.IsCancellationRequested ? "stopped" : answeredBy, whyNot, started);
+        if (abandoned.IsCancellationRequested)
+        {
+            await written.ConfigureAwait(false); // nobody waits for this scan any more, so its line delays no one
+        }
+
+        abandoned.ThrowIfCancellationRequested(); // T-198: an abandoned scan leaves no list, in memory or on disk
 
         // Success only: promote to the durable cache so repeat calls are cheap.
         var scan = new KeyframeScan(result, seekPoints, copyStart, longSteps);
@@ -622,7 +652,20 @@ public sealed class MediaProbe : IMediaProbe, IReadLengthProbe, IVideoFrameProbe
             await Task.Run(() => _store.Save(cacheKey, scan)).ConfigureAwait(false);
         }
 
+        await written.ConfigureAwait(false);
         return scan;
+    }
+
+    /// <summary>Writes the scan's line (T-367), off the caller's context: it is file I/O, and Split and Bulk Cut scan from the UI thread.</summary>
+    private Task RecordScanAsync(string path, string used, string reason, long started)
+    {
+        if (_scanLog is not { } log || !KeyframeScanLog.Covers(path))
+        {
+            return Task.CompletedTask;
+        }
+
+        var took = Stopwatch.GetElapsedTime(started);
+        return Task.Run(() => log.Record(path, used, reason, took));
     }
 
     /// <summary>
@@ -952,22 +995,22 @@ public sealed class MediaProbe : IMediaProbe, IReadLengthProbe, IVideoFrameProbe
         new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 4096, FileOptions.RandomAccess);
 
     /// <summary>
-    /// The keyframes of an MP4/MOV file from its sample table, or null when the reader declines the file or ffprobe disagrees with
-    /// the table at either end. Inside the one shared scan of the file, so there is still one scan per file per key (T-093): the
+    /// The keyframes of an MP4/MOV file from its sample table, or why not (T-367) when the reader declines the file or ffprobe
+    /// disagrees with the table at either end. Inside the one shared scan of the file, so there is still one scan per file per key (T-093): the
     /// reader runs here, then two short ffprobe packet windows — one from the start of the file to just past the second keyframe,
     /// one from just past the last keyframe to the end — and the table is used only when both windows list exactly the keyframes
     /// the table puts there (<see cref="AnchorAgrees"/>). They cost about a GOP each, bounded by the GOP, not by the file.
     /// A failing window (a non-zero exit, output that is not JSON) is a disagreement; a cancellation or a missing ffprobe is
     /// not, and escapes as it does from the packet scan.
     /// </summary>
-    private async Task<IReadOnlyList<TimeSpan>?> TryKeyframesFromSampleTableAsync(string path, CancellationToken ct)
+    private async Task<(IReadOnlyList<TimeSpan>? Keyframes, string? WhyNot)> TryKeyframesFromSampleTableAsync(string path, CancellationToken ct)
     {
         // On the thread pool: the shared scan's continuation after `Task.Yield` returns to the caller's context, which is the
         // UI thread for Split and Bulk Cut, and the reader is blocking file I/O (a network share, a cold disk).
-        var read = await Task.Run(() => KeyframeIndexReader(() => OpenKeyframeSource(path), ct), ct).ConfigureAwait(false);
+        var (read, declined) = await Task.Run(() => KeyframeIndexReader(() => OpenKeyframeSource(path), ct), ct).ConfigureAwait(false);
         if (read is null || read.Keyframes.Count < 2)
         {
-            return null;
+            return (null, declined ?? "fewer than two keyframes");
         }
 
         var index = read.Keyframes;
@@ -975,7 +1018,7 @@ public sealed class MediaProbe : IMediaProbe, IReadLengthProbe, IVideoFrameProbe
         var tailStart = index[^1] + AnchorMargin;
         if (tailStart <= TimeSpan.Zero)
         {
-            return null; // -read_intervals cannot start before zero
+            return (null, "the last keyframe is not after zero"); // -read_intervals cannot start before zero
         }
 
         // Both windows run at once: each is mostly the start of an ffprobe process.
@@ -993,8 +1036,8 @@ public sealed class MediaProbe : IMediaProbe, IReadLengthProbe, IVideoFrameProbe
         var headWindow = await SettleAsync(head).ConfigureAwait(false);
         var tailWindow = await SettleAsync(tail).ConfigureAwait(false);
         return headWindow is not null && tailWindow is not null && AnchorAgrees(index, headWindow, tailWindow)
-            ? index
-            : null;
+            ? (index, null)
+            : (null, "the end windows disagree");
     }
 
     private static string FormatInterval(TimeSpan time) =>

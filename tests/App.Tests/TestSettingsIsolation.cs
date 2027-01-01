@@ -35,5 +35,8 @@ internal static class TestSettingsIsolation
 
         // T-200: the app's probe keeps keyframe scans under local app data; in a test it keeps them here instead.
         KeyframeDiskStore.DefaultFolderOverride = Path.Combine(Root, "keyframes");
+
+        // T-367: and it notes the slow scans in the app's log folder; in a test, here.
+        KeyframeScanLog.DefaultDirectoryOverride = Path.Combine(Root, "logs");
     }
 }

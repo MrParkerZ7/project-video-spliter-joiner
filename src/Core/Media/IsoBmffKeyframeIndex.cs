@@ -10,6 +10,12 @@ namespace VideoSplitJoiner.Core.Media;
 /// </summary>
 internal sealed record SampleTableKeyframes(IReadOnlyList<TimeSpan> Keyframes, long BytesRead);
 
+/// <summary>What the sample-table reader answered: the list it read, or why it declined (T-367).</summary>
+internal readonly record struct SampleTableAnswer(SampleTableKeyframes? Read, string? Declined)
+{
+    public static implicit operator SampleTableAnswer(SampleTableKeyframes? read) => new(read, null);
+}
+
 /// <summary>
 /// A reader of the video keyframes of an ISO base media file (MP4, MOV, M4V, 3GP) from its sample table alone, so a 4K file
 /// is ready to cut without reading its media data (T-194). It reads the top-level box headers, seeks over <c>mdat</c> and reads
@@ -89,7 +95,8 @@ internal static class IsoBmffKeyframeIndex
 
     /// <inheritdoc cref="TryRead(Func{Stream}, CancellationToken)" />
     /// <param name="open">Opens the file read-only (<c>MediaProbe</c> shares it with writers and deleters).</param>
-    /// <param name="declineReason">Why the reader declined, or null when it returned a list. For tests and the bench.</param>
+    /// <param name="declineReason">Why the reader declined, or null when it returned a list. It never names the file: the app writes it
+    /// to its scan log (T-367); the tests and the bench read it too.</param>
     /// <param name="ct">Cancellation, checked between boxes.</param>
     internal static SampleTableKeyframes? TryRead(Func<Stream> open, out string? declineReason, CancellationToken ct = default)
     {
@@ -113,8 +120,9 @@ internal static class IsoBmffKeyframeIndex
                                        or ArgumentException or InvalidDataException or IndexOutOfRangeException)
         {
             // An unreadable, locked or vanishing file, an unseekable stream, a box so large it cannot be held, arithmetic that
-            // does not fit: none is a scan failure, each hands the file to the packet scan.
-            declineReason = $"{ex.GetType().Name}: {ex.Message}";
+            // does not fit: none is a scan failure, each hands the file to the packet scan. The kind of the error only: .NET puts
+            // the file's path into its messages, and the reason is written to the scan log (T-367).
+            declineReason = ex.GetType().Name;
             return null;
         }
     }
