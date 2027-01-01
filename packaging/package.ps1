@@ -7,7 +7,8 @@
 
 .DESCRIPTION
     Steps:
-      1. `dotnet publish` the WPF app single-file / self-contained into dist/publish/.
+      1. `dotnet publish` the WPF app single-file / self-contained into dist/publish/, and print the .NET runtime
+         it carries (T-419): the patch of the SDK that built it. Behind the newest 10.0 patch, update the SDK.
       2. Copy the ffmpeg SHARED build into dist/publish/ffmpeg/ (from -FfmpegSource):
          all shared *.dll (avcodec-61, avformat-61, avutil-59, avfilter-10, avdevice-61,
          swscale-8, swresample-5, postproc-58) AND ffmpeg.exe + ffprobe.exe. This single
@@ -133,6 +134,13 @@ $AppExe = Join-Path $PublishDir 'VideoSplitJoiner.App.exe'
 if (-not (Test-Path $AppExe)) { throw "Published exe not found at '$AppExe'." }
 $AppExeMb = [math]::Round((Get-Item $AppExe).Length / 1048576, 1)
 Write-Step "Published exe: $AppExe ($AppExeMb MB)"
+
+# --- Say which .NET runtime the package carries (T-419) ----------------------
+# The publish's runtimeconfig.json, which the single-file exe embeds, names it; ask MSBuild where that file is.
+$RuntimeConfig = (& $Dotnet msbuild $AppProj -getProperty:ProjectRuntimeConfigFilePath -p:Configuration=Release -p:RuntimeIdentifier=win-x64 -p:PublishSingleFile=true | Out-String).Trim()
+if ($LASTEXITCODE -ne 0) { throw "dotnet msbuild could not name the runtimeconfig.json (exit $LASTEXITCODE)." }
+$BundledRuntime = & (Join-Path $PSScriptRoot 'bundled-runtime.ps1') -RuntimeConfig $RuntimeConfig
+Write-Step "Bundled .NET runtime: $BundledRuntime"
 
 # --- 2. Bundle the ffmpeg SHARED build next to the exe ----------------------
 # Copy all shared *.dll (for FFME's Library.FFmpegDirectory) AND ffmpeg.exe /
