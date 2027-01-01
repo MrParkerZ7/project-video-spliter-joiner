@@ -390,6 +390,80 @@ public sealed class JoinDataTrackIntegrationTests : IDisposable
         result.Warning.Should().BeNull();
     }
 
+    /// <summary>
+    /// The GoPro clip again with its data track counting in <paramref name="steps"/> a second, still 3 s long: the track's scale,
+    /// length and one sample's length are restated.
+    /// </summary>
+    private async Task<string> GoProCountingInAsync(uint steps)
+    {
+        var bytes = File.ReadAllBytes(await GoProAsync());
+        var header = bytes.AsSpan().LastIndexOf("mdhd"u8); // the data track is the last
+        var samples = bytes.AsSpan().LastIndexOf("stts"u8);
+        bytes[header + 4].Should().Be(0, "32-bit times");
+        BinaryPrimitives.ReadUInt32BigEndian(bytes.AsSpan(samples + 8)).Should().Be(1, "one run of samples");
+        BinaryPrimitives.ReadUInt32BigEndian(bytes.AsSpan(samples + 12)).Should().Be(1, "of one sample");
+        BinaryPrimitives.WriteUInt32BigEndian(bytes.AsSpan(header + 16), steps);
+        BinaryPrimitives.WriteUInt32BigEndian(bytes.AsSpan(header + 20), 3 * steps);
+        BinaryPrimitives.WriteUInt32BigEndian(bytes.AsSpan(samples + 16), 3 * steps);
+        var path = In($"gopro-{steps}.mp4");
+        File.WriteAllBytes(path, bytes);
+        return path;
+    }
+
+    // serves-spec: SPEC-003#I49 - T-440, the repro, written first: a later clip's subtitle or cover picture was written into clip
+    // 1's GoPro data track, or its own gpmd at the times of other steps, and the file's header could state many times its length.
+    [Trait("serves-spec", "SPEC-003")]
+    [SkippableTheory]
+    [InlineData("subtitle", "a later clip's subtitle would have been written into it", "Only clip 1's tracks were kept")]
+    [InlineData("subtitle in the same steps", "a later clip's subtitle would have been written into it", "Only clip 1's tracks were kept")]
+    [InlineData("cover", "a later clip's cover picture would have been written into it", "Only clip 1's tracks were kept")]
+    [InlineData("later counts in 1000", "a later clip's data track counts its time in other steps", "data tracks of clip 2 (")]
+    [InlineData("first counts in 1000", "a later clip's data track counts its time in other steps", "data tracks of clip 2 (")]
+    public async Task Nothing_but_its_own_is_written_into_clip_ones_GoPro_data_track(string kind, string said, string alsoSaid)
+    {
+        RequireBinaries();
+        var (first, second) = kind switch
+        {
+            "subtitle" => (await GoProAsync(), await WithASpareTrackAsync('s', ".mp4")),
+            "subtitle in the same steps" => (await GoProCountingInAsync(1_000_000), await WithASpareTrackAsync('s', ".mp4")),
+            "cover" => (await GoProAsync(), await CoveredAsync()),
+            "later counts in 1000" => (await GoProAsync(), await GoProCountingInAsync(1000)),
+            _ => (await GoProCountingInAsync(1000), await GoProAsync()),
+        };
+
+        var result = await JoinAsync(new[] { first, second }, "joined.mp4");
+
+        result.Success.Should().BeTrue(string.Join("; ", result.Refusal?.Mismatches.Select(m => m.Detail) ?? Array.Empty<string>()));
+        HeaderSeconds(result.OutputPath!).Should().BeApproximately(6, 0.3);
+        foreach (var selector in new[] { "v:0", "a:0" })
+        {
+            var each = await PacketCountAsync(first, selector) + await PacketCountAsync(second, selector);
+            (await PacketCountAsync(result.OutputPath!, selector)).Should().Be(each, selector);
+        }
+
+        (await DataPacketCountAsync(result.OutputPath!)).Should().Be(0);
+        (await PacketCountAsync(result.OutputPath!, "v:1")).Should().Be(0);
+        (await PacketCountAsync(result.OutputPath!, "s")).Should().Be(0);
+        result.Warning.Should().Contain("The data track that clip 1 has was not copied from any clip: " + said + ".")
+            .And.Contain(alsoSaid);
+    }
+
+    // serves-spec: SPEC-003#I49 - T-440: two gpmd tracks that count in the same steps join, whatever those steps are.
+    [Trait("serves-spec", "SPEC-003")]
+    [SkippableFact]
+    public async Task Two_GoPro_data_tracks_that_count_in_1000_are_joined_with_every_packet()
+    {
+        RequireBinaries();
+        var clip = await GoProCountingInAsync(1000);
+
+        var result = await JoinAsync(new[] { clip, clip }, "joined.mp4");
+
+        result.Success.Should().BeTrue(string.Join("; ", result.Refusal?.Mismatches.Select(m => m.Detail) ?? Array.Empty<string>()));
+        (await DataPacketCountAsync(result.OutputPath!)).Should().Be(2 * await DataPacketCountAsync(clip));
+        HeaderSeconds(result.OutputPath!).Should().BeApproximately(6, 0.3);
+        result.Warning.Should().BeNull();
+    }
+
     // serves-spec: SPEC-003#I49 - T-405, the maps and what is said (g a GoPro's data track, k a KLV one, both known).
     [Trait("serves-spec", "SPEC-003")]
     [Theory]
@@ -406,6 +480,13 @@ public sealed class JoinDataTrackIntegrationTests : IDisposable
     [InlineData("v a p", "v a g t", "0:0 0:1", "Only clip 1's tracks were kept", "Clip 1's cover picture was not copied")]
     [InlineData("v a p", "v a d a", "0:0 0:1", "Only clip 1's tracks were kept", "Clip 1's cover picture was not copied")]
     [InlineData("v a g", "v a d a", "0:0 0:1", "Only clip 1's tracks were kept", "The data track that clip 1 has")]
+    // T-440: a subtitle or cover at clip 1's data track, and a data track of the same kind in other steps (h)
+    [InlineData("v a g", "v a t", "0:0 0:1", "Only clip 1's tracks were kept", "a later clip's subtitle would have been")]
+    [InlineData("v a g", "v a m", "0:0 0:1", "Only clip 1's tracks were kept", "a later clip's subtitle would have been")]
+    [InlineData("v a g", "v a p", "0:0 0:1", "Only clip 1's tracks were kept", "a later clip's cover picture would have been")]
+    [InlineData("v a k", "v a t", "0:0 0:1", "Only clip 1's tracks were kept", "a later clip's subtitle would have been")]
+    [InlineData("v a g", "v a h", "0:0 0:1", "a later clip's data track counts its time in other steps.", "data tracks of clip 2 (")]
+    [InlineData("v a h", "v a h", "0", null, null)]
     public async Task A_later_clips_known_data_track_is_never_mapped_into_a_track_of_another_kind(
         string first, string second, string maps, string? said, string? alsoSaid)
     {
@@ -427,6 +508,65 @@ public sealed class JoinDataTrackIntegrationTests : IDisposable
 
         result.Warning!.Contains("Only clip 1's tracks were kept").Should()
             .Be(said.StartsWith("Only clip 1's", StringComparison.Ordinal));
+    }
+
+    // serves-spec: SPEC-003#I49 - T-440 review: where clip 1 keeps another data track, the note does not say it had one only.
+    [Trait("serves-spec", "SPEC-003")]
+    [Theory]
+    [InlineData("v a g g", "v a m g", "0:0 0:1 0:3", "A data track of clip 1 was not copied from any clip: ")]
+    [InlineData("v a g g", "v a g h", "0:0 0:1 0:2", "A data track of clip 1 was not copied from any clip: ")]
+    [InlineData("v a g d", "v a m d", "0:0 0:1", "A data track of clip 1 was not copied from any clip: ")]
+    [InlineData("v a g g", "v a m m", "0:0 0:1", "Data tracks of clip 1 were not copied from any clip: ")]
+    public async Task One_of_several_data_tracks_of_clip_ones_is_said_as_one(string first, string second, string maps, string said)
+    {
+        var (result, run) = await JoinLayoutsAsync("joined.mp4", first, second);
+
+        result.Success.Should().BeTrue(string.Join("; ", result.Refusal?.Mismatches.Select(m => m.Detail) ?? Array.Empty<string>()));
+        run.Args.Where((_, i) => i > 0 && run.Args[i - 1] == "-map").Should().Equal(maps.Split(' '));
+        result.Warning.Should().Contain(said).And.NotContain("The data track that clip 1 has");
+    }
+
+    // serves-spec: SPEC-003#I49 - T-440 review: a second video in MJPEG that runs as a video is not called a cover picture.
+    [Trait("serves-spec", "SPEC-003")]
+    [Fact]
+    public async Task A_later_clips_running_second_video_at_clip_ones_data_track_is_not_called_a_cover()
+    {
+        var (result, run) = await JoinLayoutsAsync("joined.mp4", "v a g", "v a j");
+
+        result.Success.Should().BeTrue(string.Join("; ", result.Refusal?.Mismatches.Select(m => m.Detail) ?? Array.Empty<string>()));
+        run.Args.Where((_, i) => i > 0 && run.Args[i - 1] == "-map").Should().Equal("0:0", "0:1");
+        result.Warning.Should().Contain("a later clip's further video would have been written into it")
+            .And.NotContain("cover picture");
+    }
+
+    // serves-spec: SPEC-003#I49 - T-440 review: with every track of clip 1's left out, ffmpeg had nothing to write and failed.
+    [Trait("serves-spec", "SPEC-003")]
+    [Theory]
+    [InlineData("g", "h")]
+    [InlineData("g", "k")]
+    public async Task Clips_with_nothing_left_to_copy_are_refused_before_ffmpeg(string first, string second)
+    {
+        var (result, run) = await JoinLayoutsAsync("joined.mp4", first, second);
+
+        result.Success.Should().BeFalse();
+        var mismatch = result.Refusal!.Mismatches.Should().ContainSingle().Subject;
+        mismatch.Field.Should().Be("track_layout");
+        mismatch.Detail.Should().StartWith("There is nothing to join");
+        run.Args.Should().BeEmpty("nothing is launched");
+    }
+
+    // serves-spec: SPEC-003#I49 - T-440: every later clip's reason is said once, in one sentence.
+    [Trait("serves-spec", "SPEC-003")]
+    [Fact]
+    public async Task What_would_have_been_written_into_clip_ones_data_track_is_said_once()
+    {
+        var (result, run) = await JoinLayoutsAsync("joined.mp4", "v a g", "v a t", "v a k", "v a p", "v a h");
+
+        result.Success.Should().BeTrue(string.Join("; ", result.Refusal?.Mismatches.Select(m => m.Detail) ?? Array.Empty<string>()));
+        run.Args.Where((_, i) => i > 0 && run.Args[i - 1] == "-map").Should().Equal("0:0", "0:1");
+        result.Warning.Should().Contain("The data track that clip 1 has was not copied from any clip: a later clip's data track, "
+            + "subtitle and cover picture would have been written into it.");
+        result.Warning!.Split("The data track that clip 1 has").Should().HaveCount(2);
     }
 
     // serves-spec: SPEC-003#I49 - a later clip's subtitle at the place of clip 1's left-out data track is said too.
@@ -1112,7 +1252,8 @@ public sealed class JoinDataTrackIntegrationTests : IDisposable
 
     /// <summary>
     /// One letter a track: v picture, a sound, p a cover picture, d data of no known codec, s such a subtitle, u such a sound;
-    /// t a subtitle, m an MP4's subtitle, g and k data tracks of two kinds and c a chapter track that ffmpeg knows.
+    /// t a subtitle, m an MP4's subtitle, g and k data tracks of two kinds and c a chapter track that ffmpeg knows; h is g counting
+    /// its time in other steps, j a second video in MJPEG that runs as a video.
     /// </summary>
     private static MediaInfo Layout(string tracks)
     {
@@ -1142,6 +1283,12 @@ public sealed class JoinDataTrackIntegrationTests : IDisposable
                     break;
                 case "m":
                     others.Add(new StreamInfo(i, "mov_text", "subtitle", null, null, null, null, null, null, CodecTag: "text"));
+                    break;
+                case "j":
+                    video.Add(new StreamInfo(i, "mjpeg", "video", 320, 240, "yuvj420p", null, null, "1/15360", AvgFrameRate: 30));
+                    break;
+                case "h":
+                    others.Add(new StreamInfo(i, "bin_data", "data", null, null, null, null, null, "1/1000", CodecTag: "gpmd"));
                     break;
                 case "k":
                     others.Add(new StreamInfo(i, "klv", "data", null, null, null, null, null, null, CodecTag: "KLVA"));

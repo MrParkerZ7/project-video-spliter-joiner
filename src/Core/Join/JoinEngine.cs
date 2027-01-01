@@ -374,7 +374,7 @@ public sealed class JoinEngine : IJoinEngine
                 {
                     ShortNote(shortClips), drift, StartLeftOutNote(starts.StartLeftOut), HiddenStartNote(hiding), PiecesNote(ends.Pieced),
                     MidGroupNote(midGroup), DataTrackNote(data.Dropped), UnreadSoundNote(data.UnreadSounds),
-                    FurtherSoundNote(data.FurtherSounds), LeftOutNote(data.LeftOut), SpareTracksNote(data.SparesLeft), ChapterNote(clips), warning,
+                    FurtherSoundNote(data.FurtherSounds), data.LeftOut, SpareTracksNote(data.SparesLeft), ChapterNote(clips), warning,
                 }
                 .Where(n => n is not null)
                 .ToList();
@@ -653,8 +653,9 @@ public sealed class JoinEngine : IJoinEngine
     /// are copied.
     ///
     /// <para><b>A data track ffmpeg knows (T-405)</b> in a later clip, at the position of a track of another kind of the first
-    /// clip's, follows the same rule: refused at a subtitle; else the first clip's cover or data track there is not copied
-    /// (<see cref="CompatChecker.KnownDataTracksOutOfPlace"/>).</para>
+    /// clip's, follows the same rule: refused at a subtitle; else the first clip's cover or data track there is not copied.
+    /// So is the first clip's known data track where a later clip has a subtitle or a cover at its position, or a data track of
+    /// its kind that counts its time in other steps (T-440, <see cref="CompatChecker.TracksOutOfPlace"/>).</para>
     ///
     /// <para><b>A sound of no known codec (T-406)</b> of clip 1's is not copied where clip 1 also has a sound ffmpeg can read
     /// (<see cref="MediaInfo.UnreadSoundsBesideReadable"/>); the readable pictures and sounds of the later clips must then sit where clip
@@ -682,6 +683,7 @@ public sealed class JoinEngine : IJoinEngine
         var stray = new List<int>();
         var strayInto = new SortedSet<string>(StringComparer.Ordinal);
         var leftOut = new SortedDictionary<int, CompatChecker.TrackKind>();
+        var intruders = new HashSet<(CompatChecker.TrackKind Into, CompatChecker.Intruder By)>();
         for (var i = 1; (dropped.Count > 0 || unheard.Count > 0) && i < clips.Count; i++)
         {
             var readable = unheard.Count > 0; // T-406: a sound that is not copied has no say in where the others sit
@@ -708,6 +710,7 @@ public sealed class JoinEngine : IJoinEngine
                         break;
                     case { } other:
                         leftOut[track.Index] = other;
+                        intruders.Add((other, CompatChecker.Intruder.DataTrack));
                         break;
                 }
             }
@@ -716,9 +719,10 @@ public sealed class JoinEngine : IJoinEngine
         }
 
         // T-405: a later clip's data track ffmpeg knows follows the same rule where clip 1's track at its place is of another kind.
+        // T-440: so does its subtitle or cover at clip 1's data track, and a data track of that kind in other steps.
         for (var i = 1; i < clips.Count; i++)
         {
-            foreach (var (at, into) in CompatChecker.KnownDataTracksOutOfPlace(first, clips[i]))
+            foreach (var (at, into, by) in CompatChecker.TracksOutOfPlace(first, clips[i]))
             {
                 if (into == CompatChecker.TrackKind.Subtitle)
                 {
@@ -727,10 +731,15 @@ public sealed class JoinEngine : IJoinEngine
                     continue;
                 }
 
-                dropped.Add(i + 1); // the later clip's track has no place left, and is named with the others not copied
+                if (by is CompatChecker.Intruder.DataTrack or CompatChecker.Intruder.OtherSteps)
+                {
+                    dropped.Add(i + 1); // the later clip's track has no place left, and is named with the others not copied
+                }
+
                 if (first.UnreadableExtras?.Any(t => t.Index == at) != true) // -ignore_unknown leaves those out already
                 {
                     leftOut[at] = into;
+                    intruders.Add((into, by));
                 }
             }
         }
@@ -755,11 +764,6 @@ public sealed class JoinEngine : IJoinEngine
         var ignore = first.UnreadableExtras is { Count: > 0 } extras
             && extras.All(s => string.Equals(s.Type, "data", StringComparison.OrdinalIgnoreCase))
             && first.VideoStreams.Concat(first.AudioStreams).All(s => s.CodecName != "unknown" || unheard.Contains(s.Index));
-        var refusal = misplaced.Count > 0
-                ? TrackLayoutRefusal(misplaced, clips.Any(c => c.UnreadableExtras is { Count: > 0 }), unheard.Count > 0)
-            : stray.Count > 0 ? StrayTrackRefusal(stray.Distinct().ToList(), strayInto)
-            : null;
-
         // Null copies every track ffmpeg finds, as ever.
         // T-406: a later clip's sound past clip 1's last track has no place, and must not be taken in while ffmpeg reads ahead.
         var spareSound = clips.Skip(1).Any(later => later.AudioStreams.Any(a => a.Index >= tracksOfFirst));
@@ -768,6 +772,13 @@ public sealed class JoinEngine : IJoinEngine
                 .Where(at => !leftOut.ContainsKey(at) && !chapters.Contains(at) && !unheard.Contains(at)
                     && (!ignore || first.UnreadableExtras?.Any(t => t.Index == at) != true))
                 .ToList()
+            : null;
+
+        // T-440: where every track of clip 1's is left out, ffmpeg would have nothing to write.
+        var refusal = misplaced.Count > 0
+                ? TrackLayoutRefusal(misplaced, clips.Any(c => c.UnreadableExtras is { Count: > 0 }), unheard.Count > 0)
+            : stray.Count > 0 ? StrayTrackRefusal(stray.Distinct().ToList(), strayInto)
+            : own is { Count: 0 } ? "There is nothing to join: clip 1 has no picture or sound, and none of its tracks can be copied."
             : null;
 
         // Mapped with a track of clip 1's left out, a later clip's other track with no place is left out too, and said (T-404, T-405).
@@ -788,8 +799,10 @@ public sealed class JoinEngine : IJoinEngine
                 .Where(a => own is not null && !MediaInfo.IsUnreadSound(a) && !own.Contains(a.Index))
                 .Select(_ => i + 1))
             .ToList();
+        var dataOfFirst = first.OtherTracks?.Count(t => t.Type == "data" && !CompatChecker.IsChapterTrack(t)) ?? 0;
+        var named = LeftOutNote(intruders.ToList(), leftOut.Values.Count(kind => kind == CompatChecker.TrackKind.Data), dataOfFirst);
         return new DataTracks(
-            ignore, dropped.Distinct().Order().ToList(), refusal, own, leftOut.Values.ToList(), sparesLeft, unread, further,
+            ignore, dropped.Distinct().Order().ToList(), refusal, own, named, sparesLeft, unread, further,
             ReadLengths(clips));
     }
 
@@ -839,22 +852,52 @@ public sealed class JoinEngine : IJoinEngine
             + "without its subtitle.";
     }
 
-    /// <summary>What a join says of clip 1's tracks it did not copy (T-353). A chapter track holds nothing a join keeps.</summary>
-    private static string? LeftOutNote(IReadOnlyList<CompatChecker.TrackKind> kinds)
+    /// <summary>
+    /// What a join says of clip 1's tracks it did not copy (T-353), and why: what of the later clips' would have been written into
+    /// each, or else that a later clip's data track counts its time in other steps (T-440). A chapter track holds nothing a join
+    /// keeps. <paramref name="dataLeftOut"/> of clip 1's <paramref name="dataTracks"/> data tracks are left out here.
+    /// </summary>
+    private static string? LeftOutNote(
+        IReadOnlyList<(CompatChecker.TrackKind Into, CompatChecker.Intruder By)> intruders, int dataLeftOut, int dataTracks)
     {
-        const string Why = ": a later clip's data track would have been written into it.";
+        var data = dataTracks == 1 ? "The data track that clip 1 has was"
+            : dataLeftOut == 1 ? "A data track of clip 1 was"
+            : "Data tracks of clip 1 were";
         var said = new List<string>();
-        if (kinds.Contains(CompatChecker.TrackKind.Cover))
+        foreach (var (kind, named) in new[]
+                 {
+                     (CompatChecker.TrackKind.Cover, "Clip 1's cover picture was not copied"),
+                     (CompatChecker.TrackKind.Data, $"{data} not copied from any clip"),
+                 })
         {
-            said.Add("Clip 1's cover picture was not copied" + Why);
-        }
-
-        if (kinds.Contains(CompatChecker.TrackKind.Data))
-        {
-            said.Add("The data track that clip 1 has was not copied from any clip" + Why);
+            var by = intruders.Where(t => t.Into == kind).Select(t => t.By).Order().ToList();
+            if (by.Count > 0)
+            {
+                said.Add($"{named}: {WhyLeftOut(by)}.");
+            }
         }
 
         return said.Count == 0 ? null : string.Join(" ", said);
+    }
+
+    private static string WhyLeftOut(IReadOnlyList<CompatChecker.Intruder> by)
+    {
+        var written = by.Where(b => b != CompatChecker.Intruder.OtherSteps)
+            .Select(b => b switch
+            {
+                CompatChecker.Intruder.Subtitle => "subtitle",
+                CompatChecker.Intruder.Cover => "cover picture",
+                CompatChecker.Intruder.Video => "further video",
+                _ => "data track",
+            })
+            .ToList();
+        return written.Count switch
+        {
+            0 => "a later clip's data track counts its time in other steps",
+            1 => $"a later clip's {written[0]} would have been written into it",
+            _ => $"a later clip's {string.Join(", ", written.Take(written.Count - 1))} and {written[^1]} would have been written "
+                + "into it",
+        };
     }
 
     /// <summary>
@@ -872,15 +915,15 @@ public sealed class JoinEngine : IJoinEngine
     /// <param name="Dropped">The numbers (from 1) of the clips with a data track, or one of no known codec, that is not copied.</param>
     /// <param name="Refusal">Why the clips cannot be joined, or null.</param>
     /// <param name="OwnTracks">The positions of clip 1's tracks where they alone are to be copied, else null (T-388).</param>
-    /// <param name="LeftOut">The kinds of clip 1's tracks that are not copied, since a later clip's would be written there.</param>
+    /// <param name="LeftOut">What the join says of clip 1's tracks that are not copied for a later clip's sake, or null.</param>
     /// <param name="SparesLeft">True when the extra tracks of later clips are to be left out (T-388).</param>
     /// <param name="UnreadSounds">The numbers of the clips with a sound of no known codec that is not copied (T-406).</param>
     /// <param name="FurtherSounds">The later clips' readable sounds that are not copied, each by its clip's number (T-406).</param>
     /// <param name="Lengths">One per input: the length read from its packets, null for the header's (T-380).</param>
     private sealed record DataTracks(
         bool IgnoreUnknown, List<int> Dropped, string? Refusal, IReadOnlyList<int>? OwnTracks,
-        IReadOnlyList<CompatChecker.TrackKind> LeftOut, bool SparesLeft, IReadOnlyList<int> UnreadSounds,
-        IReadOnlyList<int> FurtherSounds, IReadOnlyList<TimeSpan?> Lengths);
+        string? LeftOut, bool SparesLeft, IReadOnlyList<int> UnreadSounds, IReadOnlyList<int> FurtherSounds,
+        IReadOnlyList<TimeSpan?> Lengths);
 
     private static string TrackLayoutRefusal(IReadOnlyList<int> clips, bool dataTracks, bool unreadSound)
     {

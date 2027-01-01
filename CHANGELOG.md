@@ -12,6 +12,12 @@ goal; `0.1.0` is the first end-to-end, shippable cut.
   carried before is out of support and gets no more security fixes. Nothing to install: the runtime still ships inside the app.
 
 ### Fixed
+- **A join no longer writes into a GoPro's data what is not its data.** Where a later video has a subtitle or a cover
+  picture at the place of the first video's GoPro data track, or counts the time of its own data in other steps, it was
+  written into that track: the data was spoiled, or the joined file stated a length many times too long, and the join was
+  reported done. (A subtitle in
+  other steps was refused instead, naming a way out that does not work for such a video.) The join is now made without the
+  first video's data track, and the result line says so.
 - **Videos with a second sound the app cannot read, such as an iPhone's Spatial Audio, can be split.** A split or a Bulk
   Cut of such an `.mp4` or `.mkv` failed with ffmpeg's error, and of a `.mov` wrote a sound track that nothing can play.
   The picture and the ordinary sound are now cut, and the result says that a sound track was not copied.

@@ -166,10 +166,11 @@ public static class CompatChecker
                 return;
             }
 
-            // T-413: and it must count in that track's steps. So must a subtitle, whether clip 1 holds a subtitle or a data track
-            // there (its chapter track is never written, T-404), and a second video in MJPEG or PNG that runs as a video.
+            // T-413: and it must count in that track's steps. So must a subtitle where clip 1 holds a subtitle there (a subtitle at
+            // its data track is not written into it: that track is not copied, T-440), and a second video in MJPEG or PNG that runs
+            // as a video.
             var timed = further
-                || (later[at].Kind == TrackKind.Subtitle && kind is TrackKind.Subtitle or TrackKind.Data)
+                || (later[at].Kind == TrackKind.Subtitle && kind == TrackKind.Subtitle)
                 || (kind == TrackKind.Cover && later[at].Kind == kind && first[at].TimeBase is not null && later[at].TimeBase is not null);
             if (timed && !SameTimeBase(first[at].TimeBase, later[at].TimeBase))
             {
@@ -254,31 +255,60 @@ public static class CompatChecker
             : null;
 
     /// <summary>
-    /// T-405: where a later clip's data track that ffmpeg knows (a GoPro's <c>gpmd</c>) sits at the position of a track of another
-    /// kind of the first clip's, its packets would be written into that track. Each such position, with what the first clip holds
-    /// there: a subtitle, a cover, a data track of another codec or tag, or one of no known codec. A picture, a sound or a font
-    /// there is refused by <see cref="Compare"/>, and a chapter track is never mapped.
+    /// T-405, T-440: where something of a later clip's would be written into a track of the first clip's that it does not belong
+    /// in, and <see cref="Compare"/> lets it through. Each such position, with what the first clip holds there and what of the
+    /// later clip's sits at it: its data track that ffmpeg knows (a GoPro's <c>gpmd</c>) at a subtitle, a cover, a data track
+    /// of another codec or tag, or one of no known codec; that data track at one of its own kind that counts its time in other
+    /// steps, which would put its packets at the wrong times; and its subtitle, cover or further video at a data track that
+    /// ffmpeg knows. A picture or a sound in such a place is refused by <see cref="Compare"/>, a chapter track is never mapped,
+    /// and a font sends no packet.
     /// </summary>
-    internal static IEnumerable<(int At, TrackKind Into)> KnownDataTracksOutOfPlace(MediaInfo first, MediaInfo later)
+    internal static IEnumerable<(int At, TrackKind Into, Intruder By)> TracksOutOfPlace(MediaInfo first, MediaInfo later)
     {
         var own = Tracks(first);
-        foreach (var track in later.OtherTracks ?? Array.Empty<StreamInfo>())
+        var theirs = Tracks(later);
+        for (var at = 0; at < Math.Min(own.Length, theirs.Length); at++)
         {
-            var at = track.Index;
-            if (track.Type != "data" || IsChapterTrack(track) || HasNoKnownCodec(later, at) || at >= own.Length
-                || own[at].Kind is not (TrackKind.Subtitle or TrackKind.Cover or TrackKind.Data))
+            var into = own[at].Kind;
+            if (into is not (TrackKind.Subtitle or TrackKind.Cover or TrackKind.Data) || HasNoKnownCodec(later, at))
             {
-                continue;
+                continue; // a later clip's track of no known codec is judged by TargetOfAStrayTrack
             }
 
-            if (first.OtherTracks?.FirstOrDefault(t => t.Index == at) is { Type: "data" } mine
-                && mine.CodecName == track.CodecName && mine.CodecTag == track.CodecTag)
+            var mine = first.OtherTracks?.FirstOrDefault(t => t.Index == at && t.Type == "data");
+            if (theirs[at].Kind == TrackKind.Data
+                && later.OtherTracks?.FirstOrDefault(t => t.Index == at && t.Type == "data") is { } data)
             {
-                continue; // one kind, gpmd after gpmd
+                if (mine is null || mine.CodecName != data.CodecName || mine.CodecTag != data.CodecTag)
+                {
+                    yield return (at, into, Intruder.DataTrack);
+                }
+                else if (!SameTimeBase(mine.TimeBase, data.TimeBase))
+                {
+                    yield return (at, into, Intruder.OtherSteps);
+                }
             }
-
-            yield return (at, own[at].Kind);
+            else if (theirs[at].Kind is TrackKind.Subtitle or TrackKind.Cover && mine is not null && !HasNoKnownCodec(first, at))
+            {
+                // A second video in MJPEG or PNG counts as a cover; only one that runs as a video is given a time base (Tracks).
+                var by = theirs[at].Kind == TrackKind.Subtitle ? Intruder.Subtitle
+                    : theirs[at].TimeBase is null ? Intruder.Cover
+                    : Intruder.Video;
+                yield return (at, into, by);
+            }
         }
+    }
+
+    /// <summary>What of a later clip's would be written into a track of the first clip's where it does not belong.</summary>
+    internal enum Intruder
+    {
+        DataTrack,
+        Subtitle,
+        Cover,
+        Video,
+
+        /// <summary>A data track of the same codec and tag that counts its time in other steps (T-440).</summary>
+        OtherSteps,
     }
 
     /// <summary>
