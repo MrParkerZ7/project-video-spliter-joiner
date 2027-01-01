@@ -33,7 +33,11 @@ jobs:
     timeout-minutes: 45
 
     steps:
+      # T-418: no checkout leaves its token in git's config, where the downloaded FFmpeg and the tests would find it,
+      # and no ${{ }} expression sits inside a script, where a typed value would run as code: it comes in through env:.
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       - name: Check out the docs repo (docs layout v2)
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -41,12 +45,15 @@ jobs:
           repository: MrParkerZ7/project-video-spliter-joiner-documentation
           path: docs
           token: ${{ secrets.DOCS_REPO_TOKEN }}
+          persist-credentials: false
       - name: Resolve version
         id: ver
         shell: pwsh
+        env:
+          INPUT_VERSION: ${{ github.event.inputs.version }}
         run: |
           $v = if ($env:GITHUB_REF -like 'refs/tags/v*') { $env:GITHUB_REF -replace '^refs/tags/v','' }
-               else { '${{ github.event.inputs.version }}' }
+               else { $env:INPUT_VERSION }
           "version=$v" >> $env:GITHUB_OUTPUT
           Write-Host "Building version $v"
 
@@ -86,22 +93,29 @@ jobs:
         shell: pwsh
         run: ./packaging/package.ps1 -Dotnet 'dotnet'
 
+      # T-418: pinned, since this tool builds the shipped installer. The runner image carries its own Inno Setup
+      # (6.7.1 on 2027-01-01, so this installs nothing); --allow-downgrade puts the named one back when a later
+      # image carries a newer one. To move the pin, change it here and in the docs repo's operations/DEV.md.
       - name: Install Inno Setup
-        run: choco install innosetup -y --no-progress
+        run: choco install innosetup --version=6.7.1 --allow-downgrade -y --no-progress
 
       - name: Build installer
         shell: pwsh
+        env:
+          RELEASE_VERSION: ${{ steps.ver.outputs.version }}
         run: |
           # T-151: BRACED. PowerShell ends an unbraced $env: name at the paren, so the old form expanded
           # to "C:\Program Files(x86)\..." - a folder that does not exist - and this step could never
           # have run. ${env:ProgramFiles(x86)} keeps the parens inside the variable name.
           & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" `
-            "/DMyAppVersion=${{ steps.ver.outputs.version }}" packaging\VideoSplitJoiner.iss
+            "/DMyAppVersion=$env:RELEASE_VERSION" packaging\VideoSplitJoiner.iss
 
       - name: Checksums
         shell: pwsh
+        env:
+          RELEASE_VERSION: ${{ steps.ver.outputs.version }}
         run: |
-          $v = '${{ steps.ver.outputs.version }}'
+          $v = $env:RELEASE_VERSION
           Get-ChildItem dist\*.exe, dist\*.zip |
             Where-Object { $_.Name -like "*$v*" } |
             ForEach-Object { "{0}  {1}" -f (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower(), $_.Name } |
