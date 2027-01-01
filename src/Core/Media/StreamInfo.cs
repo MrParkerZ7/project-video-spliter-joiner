@@ -37,6 +37,9 @@ namespace VideoSplitJoiner.Core.Media;
 /// </param>
 /// <param name="Profile">The codec profile ffprobe names (<c>High</c>, <c>High 4:4:4 Predictive</c>), or null (T-352).</param>
 /// <param name="CodecTag">ffprobe <c>codec_tag_string</c>, or null (T-343: a data track tagged <c>text</c> is a chapter track).</param>
+/// <param name="Duration">
+/// ffprobe's per-stream <c>duration</c>, or null where the container states none, as Matroska does not (T-415).
+/// </param>
 public sealed record StreamInfo(
     int Index,
     string CodecName,
@@ -54,7 +57,8 @@ public sealed record StreamInfo(
     bool IsCoverPicture = false,
     bool HasAlpha = false,
     string? Profile = null,
-    string? CodecTag = null)
+    string? CodecTag = null,
+    TimeSpan? Duration = null)
 {
     /// <summary>
     /// The stream's frame rate in frames per second: <see cref="AvgFrameRate"/>, else <see cref="RFrameRate"/>; null

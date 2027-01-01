@@ -69,7 +69,7 @@ public interface IMediaProbe
 public sealed record KeyframeScanCall(Task<IReadOnlyList<TimeSpan>> Keyframes, Task Ended);
 
 /// <inheritdoc cref="IMediaProbe" />
-public sealed class MediaProbe : IMediaProbe, IReadLengthProbe, IVideoFrameProbe, ISeekLandingProbe, IHeadKeyframeProbe, IClipHeadProbe, ISoundPacketProbe, IKeyframePacketProbe, IHiddenEdgesProbe, ICutKeyframeProbe, IOpeningKeyframeProbe, IEditPiecesProbe, IRepeatedKeyframeProbe, IClipEndProbe
+public sealed class MediaProbe : IMediaProbe, IReadLengthProbe, IVideoFrameProbe, ISeekLandingProbe, IHeadKeyframeProbe, IClipHeadProbe, ISoundPacketProbe, IKeyframePacketProbe, IHiddenEdgesProbe, ICutKeyframeProbe, IOpeningKeyframeProbe, IEditPiecesProbe, IRepeatedKeyframeProbe, IClipEndProbe, IClipContentProbe
 {
     /// <summary>
     /// The picture, for every read of its packets: the first video stream that is not a cover picture (ffmpeg's <c>V</c>). ffprobe's
@@ -1440,6 +1440,101 @@ public sealed class MediaProbe : IMediaProbe, IReadLengthProbe, IVideoFrameProbe
         return packets;
     }
 
+    /// <summary>
+    /// How near a clip's stated end a packet has to reach for the file to hold what it states (T-415): past the rounding of a
+    /// header and the last frame of a sound track.
+    /// </summary>
+    internal static readonly TimeSpan ContentNear = TimeSpan.FromMilliseconds(250);
+
+    /// <inheritdoc />
+    public async Task<TimeSpan?> GetContentEndAsync(string path, TimeSpan stated, CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
+        {
+            return null;
+        }
+
+        var from = stated - ClipEndReach;
+        if (from > TimeSpan.Zero)
+        {
+            var interval = string.Create(CultureInfo.InvariantCulture, $"{from.TotalSeconds:0.######}%{TailWindowEnd}");
+            var tail = await ReadContentEndAsync(path, interval, ct).ConfigureAwait(false);
+            if (tail.PictureOrSound is { } reached && reached >= stated - ContentNear)
+            {
+                return tail.End;
+            }
+        }
+
+        // No picture or sound near the end: read whole, since a seek can fail or land past what is there.
+        return (await ReadContentEndAsync(path, null, ct).ConfigureAwait(false)).End;
+    }
+
+    /// <summary>
+    /// The last moment the packets of <paramref name="interval"/> reach, or of the whole file: of picture and sound, and of all
+    /// that is shown, a subtitle counted where it starts no earlier than the picture and sound end. One on screen as they end
+    /// states a time past them that the file may no longer hold.
+    /// </summary>
+    private async Task<(TimeSpan? PictureOrSound, TimeSpan? End)> ReadContentEndAsync(
+        string path, string? interval, CancellationToken ct)
+    {
+        var args = FfmpegArgs.ForFfprobe().Raw("-v", "error");
+        if (interval is not null)
+        {
+            args.Raw("-read_intervals", interval);
+        }
+
+        args.Raw("-show_entries", "packet=codec_type,pts_time,dts_time,duration_time", "-print_format", "json=compact=1").Input(path);
+
+        FfprobePacketsRoot? root;
+        try
+        {
+            root = JsonDeserialize<FfprobePacketsRoot>(await _ffprobe.RunJsonAsync(args, ct).ConfigureAwait(false));
+        }
+        catch (Exception ex) when (ex is FfprobeException or JsonException)
+        {
+            return (null, null);
+        }
+
+        TimeSpan? shown = null;
+        var subtitles = new List<(TimeSpan From, TimeSpan To)>();
+        foreach (var packet in root?.Packets ?? new List<FfprobePacket>())
+        {
+            // A data track (a timecode) can state the whole length in one packet at the start of the file.
+            if (packet.CodecType is not ("video" or "audio" or "subtitle")
+                || (!TryParseSeconds(packet.PtsTime, out var from) && !TryParseSeconds(packet.DtsTime, out from)))
+            {
+                continue;
+            }
+
+            var to = TryParseSeconds(packet.DurationTime, out var lasts) && lasts > TimeSpan.Zero ? from + lasts : from;
+            if (packet.CodecType == "subtitle")
+            {
+                subtitles.Add((from, to));
+            }
+            else if (shown is null || to > shown)
+            {
+                shown = to;
+            }
+        }
+
+        var end = shown;
+        foreach (var (from, to) in subtitles)
+        {
+            if ((shown is null || from >= shown - ContentNear) && (end is null || to > end))
+            {
+                end = to;
+            }
+        }
+
+        return (shown, end);
+    }
+
+    /// <inheritdoc />
+    public bool IsShorterThanItsHeader(string path) => AviHeader.CutShort(path) || MatroskaHeader.CutShort(path);
+
+    /// <inheritdoc />
+    public bool StatesItsSize(string path) => MatroskaHeader.StatesItsSize(path);
+
     /// <inheritdoc />
     public bool HasSeveralPieces(string path) =>
         !string.IsNullOrWhiteSpace(path) && File.Exists(path) && IsoBmffKeyframeIndex.HasSeveralPieces(() => OpenForKeyframeIndex(path));
@@ -2652,7 +2747,8 @@ public sealed class MediaProbe : IMediaProbe, IReadLengthProbe, IVideoFrameProbe
             IsCoverPicture: s.Disposition is { AttachedPic: 1 },
             HasAlpha: s.Tags?.Any(t => string.Equals(t.Key, "alpha_mode", StringComparison.OrdinalIgnoreCase) && t.Value == "1") == true,
             Profile: s.Profile,
-            CodecTag: s.CodecTagString);
+            CodecTag: s.CodecTagString,
+            Duration: TryParseSeconds(s.Duration, out var lasts) ? lasts : null);
     }
 
     /// <summary>

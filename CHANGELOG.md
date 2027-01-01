@@ -12,6 +12,10 @@ goal; `0.1.0` is the first end-to-end, shippable cut.
   carried before is out of support and gets no more security fixes. Nothing to install: the runtime still ships inside the app.
 
 ### Fixed
+- **A join now says when a clip was cut off part way.** A partial download, or a recording that stopped, can still state
+  its whole length. The join then held a stretch with no picture or sound where the missing part belonged, and was reported
+  done with no word. The join is still made, and the result line now names the clip, how much is missing and where the gap
+  is. An Exact cut that ffmpeg could not read to its end now fails, instead of being reported done seconds short.
 - **A join no longer writes sound minutes past the picture.** Videos saved in different formats (an `.mkv` and an `.mp4`, say)
   can count their sound in different time steps. Joined, the later clip's sound was written at the wrong times: long after the
   picture ended, or piled onto the first clip's, and the join was reported done. Subtitles went the same way. Such a join is now

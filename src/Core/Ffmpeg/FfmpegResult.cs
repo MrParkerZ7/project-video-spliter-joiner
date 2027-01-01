@@ -14,6 +14,12 @@ public sealed record FfmpegResult(int ExitCode, IReadOnlyList<string> StdErrTail
     // the same words in a file's metadata are printed indented, with no context.
     private static readonly Regex DemuxError = new(@"^\[[^\]]*\]\s*Error during demuxing:", RegexOptions.Compiled | RegexOptions.CultureInvariant);
 
+    // T-415: what the demuxers say of a file that stops short without a failed read: inside a packet ("partial file" from MP4,
+    // a packet marked corrupt) or, for Matroska, anywhere ("File ended prematurely"). Behind a log context, as above.
+    private static readonly Regex StoppedShort = new(
+        @"^\[[^\]]*\]\s*(?:stream \d+, offset 0x[0-9a-fA-F]+: partial file|corrupt input packet in stream \d+|Packet corrupt \(stream = \d+|File ended prematurely)",
+        RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
     private static readonly Regex StatusTime = new(
         @"\btime=\s*(?<h>\d+):(?<m>\d{1,2}):(?<s>\d{1,2}(?:\.\d+)?)", RegexOptions.Compiled | RegexOptions.CultureInvariant);
 
@@ -28,6 +34,12 @@ public sealed record FfmpegResult(int ExitCode, IReadOnlyList<string> StdErrTail
     /// T-412: true when ffmpeg says reading an input failed. It takes that input as ended, writes what it has and still exits 0.
     /// </summary>
     public bool InputFailed => StdErrTail.Any(line => DemuxError.IsMatch(line));
+
+    /// <summary>
+    /// T-415: true when ffmpeg says it may not have read an input to its end: a failed read, or a file that stops inside a
+    /// packet or before its container does. It can still have written all that was asked, so it is a reason to look.
+    /// </summary>
+    public bool InputMayBeShort => InputFailed || StdErrTail.Any(line => StoppedShort.IsMatch(line));
 
     /// <summary>T-412: how far the output got, by the last <c>time=</c> of the run's status lines; null where there is none.</summary>
     public TimeSpan? ReachedTime

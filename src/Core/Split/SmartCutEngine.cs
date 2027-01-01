@@ -338,6 +338,8 @@ public sealed class SmartCutEngine : ISmartCutEngine
                     $"Exact cut failed while re-encoding the leading fragment of '{Path.GetFileName(inputPath)}'.");
             }
 
+            await ThrowIfReadStoppedShortAsync(headRun, headPath, headLength, ok.Info, inputPath, ct).ConfigureAwait(false);
+
             // The head must be the frames it should be (T-190: not empty; T-191: the source's own frames of [Start, HeadEnd), in
             // number, starting on the first of them). A head that is not is a fall back, never a Done.
             if (_frames is not null && ok.Info.HasVideo
@@ -415,6 +417,8 @@ public sealed class SmartCutEngine : ISmartCutEngine
                 throw new SplitException(
                     $"Exact cut failed while joining the fragments of '{Path.GetFileName(inputPath)}'.");
             }
+
+            await ThrowIfReadStoppedShortAsync(concatRun, finalTemp, kept, ok.Info, inputPath, ct).ConfigureAwait(false);
 
             // T-352: on Matroska the copied part is checked too, as the head is: a file that looks done and is not was found three
             // ways (sound stored ahead, another timestamp scale, lossless H.264), and each passed a check of the head alone.
@@ -672,7 +676,7 @@ public sealed class SmartCutEngine : ISmartCutEngine
                     "Internal error: built ffmpeg command violates the stream-copy invariant (would re-encode). Refusing to run.");
             }
 
-            await RunEndTrimAsync(seek, inputPath, end - inpoint, rowProgress, ct).ConfigureAwait(false);
+            await RunEndTrimAsync(seek, info, inputPath, end - inpoint, rowProgress, ct).ConfigureAwait(false);
             if (await HasPictureAsync(finalTemp, unreadableIsEmpty: matroska, ct).ConfigureAwait(false))
             {
                 if (matroska && !await SoundStartsOnTimeAsync(inputPath, finalTemp, inpoint, info, ct).ConfigureAwait(false))
@@ -714,7 +718,7 @@ public sealed class SmartCutEngine : ISmartCutEngine
                 "Internal error: built ffmpeg command violates the stream-copy invariant (would re-encode). Refusing to run.");
         }
 
-        await RunEndTrimAsync(concat, inputPath, end - inpoint, rowProgress, ct).ConfigureAwait(false);
+        await RunEndTrimAsync(concat, info, inputPath, end - inpoint, rowProgress, ct).ConfigureAwait(false);
 
         rowProgress.Reach(1d);
         MoveIntoPlace(finalTemp, outputPath);
@@ -728,7 +732,8 @@ public sealed class SmartCutEngine : ISmartCutEngine
     /// fraction (a concat after a seek whose file had no picture reports into the same slice, which never goes back). A run that exits
     /// non-zero or writes nothing is the end trim's one error.
     /// </summary>
-    private async Task RunEndTrimAsync(FfmpegArgs args, string inputPath, TimeSpan total, RowProgress rowProgress, CancellationToken ct)
+    private async Task RunEndTrimAsync(
+        FfmpegArgs args, MediaInfo info, string inputPath, TimeSpan total, RowProgress rowProgress, CancellationToken ct)
     {
         var output = args.ToList()[^1];
         var run = await _runner.RunAsync(args, total, rowProgress.Slice(0d, 1d), ct).ConfigureAwait(false);
@@ -737,7 +742,43 @@ public sealed class SmartCutEngine : ISmartCutEngine
             throw new SplitException(
                 $"Exact cut failed while cutting the end of '{Path.GetFileName(inputPath)}'.");
         }
+
+        await ThrowIfReadStoppedShortAsync(run, output, total, info, inputPath, ct).ConfigureAwait(false);
     }
+
+    /// <summary>
+    /// T-415: ffmpeg takes a source it cannot go on reading as ended and exits 0, so a cut that reached the damage came out
+    /// short and was reported done. The file it wrote is measured where ffmpeg says so (a failed read, or a file that stops
+    /// short of itself): it reads ahead, and can meet the damage past the end of a cut that is whole.
+    /// </summary>
+    private async Task ThrowIfReadStoppedShortAsync(
+        FfmpegResult run, string output, TimeSpan asked, MediaInfo source, string inputPath, CancellationToken ct)
+    {
+        if (!run.InputMayBeShort)
+        {
+            return;
+        }
+
+        var frame = source.VideoStreams.Count > 0 && source.VideoStreams[0].FrameRate is > 0 and var fps
+            ? TimeSpan.FromSeconds(1 / fps)
+            : TimeSpan.Zero;
+        var slack = frame * 2 > ReadShortSlack ? frame * 2 : ReadShortSlack;
+        if (await _probe.ProbeAsync(output, ct).ConfigureAwait(false) is ProbeResult.ProbeSucceeded { Info: var made }
+            && made.Duration >= asked - slack)
+        {
+            return;
+        }
+
+        throw new SplitException(
+            $"Exact cut failed: ffmpeg could not read '{Path.GetFileName(inputPath)}' to the end of the range (the file may be "
+            + "damaged or cut off), so footage would be missing.");
+    }
+
+    /// <summary>
+    /// How far short of the range a cut may be and still be whole, where two frames are less (T-415): the rounding of a cut's
+    /// end to a frame and a sound packet.
+    /// </summary>
+    private static readonly TimeSpan ReadShortSlack = TimeSpan.FromMilliseconds(150);
 
     /// <summary>The span read for the first video packets of a seek's output (<see cref="HasPictureAsync"/>): its picture starts at the keyframe, about 0.</summary>
     private static readonly TimeSpan PictureCheckWindow = TimeSpan.FromSeconds(2);
