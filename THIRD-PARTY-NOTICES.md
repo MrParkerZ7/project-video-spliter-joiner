@@ -53,10 +53,13 @@ application executable. The folder contains BOTH:
 One `ffmpeg/` folder therefore serves both the preview and the engine.
 
 - Project: https://ffmpeg.org
-- Bundled build: **BtbN `win64-gpl-shared` build, FFmpeg 7.1** (win64).
-  - Source of binaries: https://github.com/BtbN/FFmpeg-Builds/releases
-    (`ffmpeg-n7.1-latest-win64-gpl-shared-7.1.zip`), fetched via
-    `packaging/fetch-ffmpeg-shared.ps1` / `.sh`.
+- Bundled build: **BtbN `win64-gpl-shared` build, FFmpeg n7.1.5-12-g1fdbca85aa** (win64).
+  - Source of binaries: `ffmpeg-n7.1.5-12-g1fdbca85aa-win64-gpl-shared-7.1.zip` from the dated release
+    `autobuild-2026-07-31-14-10` of https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases
+    (formerly `BtbN/FFmpeg-Builds`).
+  - SHA-256 of that file: `3e61e96b44bce30f0fad9fc31955be7fe4d6690d6a5a2b65c62494e262f8369e`.
+  - `packaging/ffmpeg-pin.txt` names it, and `packaging/fetch-ffmpeg-shared.ps1` / `.sh` refuse any other
+    file. `ffmpeg/ffmpeg-build.txt` beside the binaries records the build a package carries.
 - The full FFmpeg license text (when shipped by the build) is included alongside the
   application as `LICENSE`, copied from the ffmpeg build at package time.
 
@@ -98,8 +101,8 @@ What this means for VideoSplitJoiner:
   obligations (including making corresponding source available and licensing the combined work
   under GPL-compatible terms) apply.
 - **To distribute under permissive terms**, fetch an **LGPL** FFmpeg **shared** build instead
-  (e.g. a BtbN `win64-lgpl-shared` release — pass its URL to `fetch-ffmpeg-shared.ps1` via the
-  `-Url` parameter) and point `packaging/package.ps1`'s `-FfmpegSource` at that folder. The
+  (e.g. a BtbN `win64-lgpl-shared` release — pass its URL and SHA-256 to `fetch-ffmpeg-shared.ps1` via
+  `-Url` and `-Sha256`, with a `-Dest` of its own) and point `packaging/package.ps1`'s `-FfmpegSource` at that folder. The
   shared libraries are dynamically loaded (FFME P/Invoke) and the tool exes are invoked as
   external processes, which keeps the coupling loose and LGPL-friendly. Update this notice
   accordingly when you switch builds.

@@ -1,0 +1,4 @@
+# The one FFmpeg build VideoSplitJoiner ships: a dated release file and the SHA-256 of that file.
+# Read by fetch-ffmpeg-shared.ps1 / .sh and ffmpeg-record.ps1. How to move it: docs/operations/DEV.md.
+url=https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-07-31-14-10/ffmpeg-n7.1.5-12-g1fdbca85aa-win64-gpl-shared-7.1.zip
+sha256=3e61e96b44bce30f0fad9fc31955be7fe4d6690d6a5a2b65c62494e262f8369e

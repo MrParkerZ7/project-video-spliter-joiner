@@ -73,9 +73,11 @@ Write-Step "Repo root: $RepoRoot"
 # the notices are already gone, and the open window can then not split, join or preview. So look first, before
 # anything is deleted. An app whose path cannot be read (run as administrator) counts too.
 $PublishRoot = [System.IO.Path]::GetFullPath($PublishDir).TrimEnd('\') + '\'
+# The path is read once: a process that ends between two reads of it gave a method call on nothing.
 $Running = @(Get-Process | Where-Object {
-    ($_.Path -and $_.Path.StartsWith($PublishRoot, [System.StringComparison]::OrdinalIgnoreCase)) -or
-    (-not $_.Path -and $_.ProcessName -eq 'VideoSplitJoiner.App')
+    $ExePath = $_.Path
+    ($ExePath -and $ExePath.StartsWith($PublishRoot, [System.StringComparison]::OrdinalIgnoreCase)) -or
+    (-not $ExePath -and $_.ProcessName -eq 'VideoSplitJoiner.App')
 })
 if ($Running.Count -gt 0) {
     $Who = ($Running | ForEach-Object { "$($_.ProcessName) (PID $($_.Id))" }) -join ', '
@@ -111,6 +113,11 @@ if (-not ($SharedDlls | Where-Object { $_.Name -like 'avcodec-*.dll' })) {
     throw "avcodec-*.dll missing from -FfmpegSource '$FfmpegSource' — the FFME preview will not load. $FetchHint"
 }
 Write-Step "ffmpeg SHARED source OK: $FfmpegSource ($($SharedDlls.Count) DLLs + ffmpeg.exe + ffprobe.exe)"
+
+# Which build this is, for the record the package carries (T-417). The default folder has to hold the build
+# packaging/ffmpeg-pin.txt names; another folder given with -FfmpegSource is packaged as it is. Throws before anything is deleted.
+$FfmpegRecord = & (Join-Path $PSScriptRoot 'ffmpeg-record.ps1') -Source $FfmpegSource `
+    -RequirePinned:((Resolve-Path -LiteralPath $FfmpegSource).ProviderPath.TrimEnd('\') -eq (Join-Path $RepoRoot 'ffmpeg-shared'))
 
 # --- Clean prior publish output ---------------------------------------------
 if (Test-Path $PublishDir) {
@@ -151,6 +158,7 @@ Write-Step "Copying ffmpeg SHARED build ($($SharedDlls.Count) DLLs + ffmpeg.exe 
 $SharedDlls | Copy-Item -Destination $FfmpegDest -Force
 Copy-Item $FfmpegExe  -Destination $FfmpegDest -Force
 Copy-Item $FfprobeExe -Destination $FfmpegDest -Force
+Set-Content -Path (Join-Path $FfmpegDest 'ffmpeg-build.txt') -Value $FfmpegRecord -Encoding ascii
 
 # --- 3. Copy licenses / notices ---------------------------------------------
 Write-Step "Copying THIRD-PARTY-NOTICES.md + ffmpeg LICENSE"

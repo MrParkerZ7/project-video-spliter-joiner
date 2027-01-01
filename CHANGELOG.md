@@ -210,6 +210,12 @@ goal; `0.1.0` is the first end-to-end, shippable cut.
   removes only the outro, skipped the start of many of these videos and was reported as done.
 - **A part that comes out with no picture is reported as a failure.** It used to be saved, about 1 kB of nothing, and shown as done.
 
+### Security
+- **The FFmpeg inside the app is now one named build, checked before it is used.** A build of the app took whatever
+  FFmpeg was newest that day, unchecked, and nothing said which one a release carried. It is now FFmpeg n7.1.5-12,
+  refused unless the downloaded file is exactly that one, and each package names it in `ffmpeg/ffmpeg-build.txt`.
+  The old download address had also stopped working: the publisher no longer makes new builds of FFmpeg 7.1.
+
 ## [1.3.0] - 2026-12-23
 
 The first release since 1.1.0. It also carries everything listed under 1.2.0 below, which was prepared on 2026-09-02 but never published.

@@ -219,6 +219,7 @@ git clone https://github.com/MrParkerZ7/project-video-spliter-joiner-documentati
 
 # Dev setup: fetch the ffmpeg SHARED build (shared DLLs for the preview + ffmpeg/ffprobe exes for
 # the engine) into ffmpeg-shared/. Needed to run the app with a working preview and to package.
+# It is the one build packaging/ffmpeg-pin.txt names, and its SHA-256 is checked before it is unpacked.
 powershell -File packaging/fetch-ffmpeg-shared.ps1
 
 # Build
@@ -234,8 +235,9 @@ powershell -File packaging/package.ps1
 `packaging/package.ps1` publishes a single-file, self-contained win-x64 build, copies the ffmpeg
 **shared build** (shared `*.dll` + `ffmpeg.exe` / `ffprobe.exe`) into an app-local `ffmpeg/` folder,
 bundles the license notices, and zips the result into `dist/`. It defaults to the `ffmpeg-shared/`
-folder populated by `fetch-ffmpeg-shared.ps1`; point it at an alternate build with
-`-FfmpegSource <path>`.
+folder populated by `fetch-ffmpeg-shared.ps1`, and refuses that folder unless it holds the pinned build; point it at
+an alternate build with `-FfmpegSource <path>`. Each package says which build it carries, in
+`ffmpeg/ffmpeg-build.txt`.
 
 Running the app itself needs the ffmpeg shared build present — either bundled (as in the packaged
 zip), placed in an `ffmpeg/` folder next to the built exe, or (in a dev tree) discoverable via the
