@@ -1,8 +1,9 @@
 namespace VideoSplitJoiner.Core.Media;
 
 /// <summary>
-/// What a Join asks of how much of a clip is there (T-415), kept apart from <see cref="IMediaProbe"/> like the other packet
-/// questions: <see cref="MediaProbe"/> implements it, and a probe that does not leaves the join with no word about it.
+/// What a Join asks of how much of a clip is there (T-415), and a cut of the file it cuts (T-425), kept apart from
+/// <see cref="IMediaProbe"/> like the other packet questions: <see cref="MediaProbe"/> implements it, and a probe that does not
+/// leaves both with no word about it.
 /// </summary>
 public interface IClipContentProbe
 {
