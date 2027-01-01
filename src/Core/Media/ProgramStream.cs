@@ -19,6 +19,11 @@ internal static class ProgramStream
     /// <summary>True when the file at <paramref name="path"/> starts with a pack header. False for any file that cannot be read.</summary>
     public static bool Is(string path) => IsHead(Head(path));
 
+    /// <summary>
+    /// A program stream by its pack header, or by ffprobe's name for it (<c>mpeg</c>), which a piece cut out of one keeps (T-445).
+    /// </summary>
+    public static bool Is(string path, string container) => container == "mpeg" || Is(path);
+
     /// <summary>True when <paramref name="head"/>, a file's first four bytes, is a pack header.</summary>
     internal static bool IsHead(byte[] head) => head.AsSpan().SequenceEqual(PackStart);
 

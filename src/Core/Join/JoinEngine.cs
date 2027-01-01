@@ -329,7 +329,7 @@ public sealed class JoinEngine : IJoinEngine
                 listFile, tempOut, data.IgnoreUnknown, data.OwnTracks, starts.KeepsTimes, joints.Repeated, joints.PictureOrdinal,
                 joints.Hidden, inFile ? filterFile : null, keepLeading: starts.OpensAt is not null,
                 // T-444 (SPEC-003 I54): a program stream states a presentation time for some of its packets only.
-                workOutTimes: req.InputPaths.Where((path, i) => IsProgramStream(path, clips[i])).Any());
+                workOutTimes: req.InputPaths.Where((path, i) => ProgramStream.Is(path, clips[i].Container)).Any());
 
             // Enforce the copy invariant at runtime, not just in tests.
             if (!JoinArgsBuilder.SatisfiesCopyInvariant(args.ToList()))
@@ -453,7 +453,7 @@ public sealed class JoinEngine : IJoinEngine
 
         for (var i = 0; i < inputPaths.Count; i++)
         {
-            var programStream = IsProgramStream(inputPaths[i], clips[i]);
+            var programStream = ProgramStream.Is(inputPaths[i], clips[i].Container);
             if (!(programStream || SplitArgsBuilder.IsTransportStreamContainer(clips[i].Container))
                 || MainPicture(clips[i]) is not { } picture)
             {
@@ -577,12 +577,6 @@ public sealed class JoinEngine : IJoinEngine
 
     private static string RoundedTime(TimeSpan time) =>
         MediaFormat.FormatDuration(TimeSpan.FromSeconds(Math.Round(time.TotalSeconds)));
-
-    /// <summary>
-    /// An MPEG program stream: it starts with a pack header (<see cref="ProgramStream"/>), or ffprobe reads it as one, as a
-    /// piece cut out of one does (T-445).
-    /// </summary>
-    private static bool IsProgramStream(string path, MediaInfo info) => info.Container == "mpeg" || ProgramStream.Is(path);
 
     /// <summary>T-445: why clips whose pictures have no time are refused for this output, and the names that keep them.</summary>
     private static string UntimedRefusal(IReadOnlyList<int> clips, IReadOnlyList<string> codecs, string outFull) =>

@@ -25,6 +25,31 @@ public sealed record ClipClock(TimeSpan? BreaksAfter, bool UntimedPictures, Time
 /// <param name="Shortest">The shortest such step of the file: a split that allows a longer step mends none that short.</param>
 public sealed record ClockJump(TimeSpan From, TimeSpan Length, TimeSpan Shortest);
 
+/// <summary>What a split of a file does at a place where its clock is broken (T-448).</summary>
+public enum ClockStepKind
+{
+    /// <summary>The clock starts again, so that one time can name two places; what follows is moved to run on.</summary>
+    Restart,
+
+    /// <summary>
+    /// A <see cref="Restart"/> within the limit that ffmpeg mends twice over, the sound of one stretch being stored after the
+    /// picture of the next or the other way round: one picture then stands still for as long as the clock went back.
+    /// </summary>
+    RestartMovedTwice,
+
+    /// <summary>A step ahead over the limit: what follows is moved back, and its times are no longer the file's.</summary>
+    Jump,
+
+    /// <summary>A jump, the sound with it, that the limit keeps: one picture stays, with no sound, for its length.</summary>
+    KeptJump,
+}
+
+/// <summary>A place where a file's clock is broken, and what a split does there (T-448).</summary>
+/// <param name="From">The decoding time of the last picture before it, in the file's own times.</param>
+/// <param name="Length">How far the next picture's decoding time is from it: negative where the clock goes back.</param>
+/// <param name="Kind">What the split does there.</param>
+public sealed record ClockStep(TimeSpan From, TimeSpan Length, ClockStepKind Kind);
+
 /// <summary>Reads a file's clock from all its picture packets (T-445).</summary>
 public interface IClipClockProbe
 {
@@ -43,4 +68,12 @@ public interface IClipClockProbe
     /// cannot be read. Only a caller's cancellation throws.
     /// </summary>
     Task<ClockJump?> GetClockJumpAsync(string path, CancellationToken ct = default);
+
+    /// <summary>
+    /// T-448: the places of the picture's clock that a split which allows a step of <paramref name="limit"/> does something
+    /// at: each clock that starts again (any step back among them), each step ahead over the limit, and each jump the limit
+    /// keeps. A step ahead the sound runs through, at or under the limit, is a still picture and is none. Empty where there
+    /// is none and where the packets cannot be read. Only a caller's cancellation throws.
+    /// </summary>
+    Task<IReadOnlyList<ClockStep>> GetClockStepsAsync(string path, TimeSpan limit, CancellationToken ct = default);
 }

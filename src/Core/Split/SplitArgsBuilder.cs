@@ -733,12 +733,14 @@ public static class SplitArgsBuilder
         return matroska ? SeekRounding : TimeSpan.Zero;
     }
 
-    /// <summary>How far a transport stream's decoding time may step before ffmpeg takes its clock for broken, by its own default.</summary>
+    /// <summary>
+    /// How far a transport or program stream's decoding time may step before ffmpeg takes its clock for broken, by its own default.
+    /// </summary>
     internal static readonly TimeSpan FfmpegClockStep = TimeSpan.FromSeconds(10);
 
     /// <summary>
-    /// The step ffmpeg is to allow (<c>-dts_delta_threshold</c>) on a transport stream whose picture stands still for
-    /// <paramref name="longestStep"/> at most, or null where its own limit does (T-376). Past that limit ffmpeg takes the still for a
+    /// The step ffmpeg is to allow (<c>-dts_delta_threshold</c>) on a stream whose longest gap to keep, in its picture or sound, is
+    /// <paramref name="longestStep"/> (T-448: a program stream's too), or null where its own limit does (T-376). Past that limit ffmpeg takes the still for a
     /// broken clock and moves the packets, and the cuts are planned on the file's own times, so a moved packet is a packet in the wrong
     /// part. No more than the still and a second: ffmpeg needs the same limit to undo the 33-bit clock's 95,444 s, which its reading of
     /// a wrapped clock puts in, after a seek far into a long file and where a clock goes back.

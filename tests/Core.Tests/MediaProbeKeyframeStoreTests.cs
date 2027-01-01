@@ -391,6 +391,120 @@ public sealed class MediaProbeKeyframeStoreTests : IDisposable
         probe.LastScanPath.Should().Be(KeyframeScanPath.Frames);
     }
 
+    // T-448: the longest gap ffmpeg must allow. Whole seconds, but where the case is about a half.
+    [Trait("serves-spec", "SPEC-004")]
+    [Theory]
+    // a step of 11 s with under a second of sound at either edge: neither a jump nor sound inside, and kept
+    [InlineData("0 1 2 13 14", "0 1 2 2.6 12.4 13 14", 11.0)]
+    // a sound that comes back 12 s after its picture: the limit covers the 12 s, and the jump is still mended
+    [InlineData("0 1 2 602 603", "0 1 2 614 615", 12.0)]
+    // a sound gap far longer than a short step: both are kept
+    [InlineData("0 1 2 13 14", "0 1 2 32 33", 30.0)]
+    // a still raises the limit to between a later jump's two gaps: the longer one is kept as well
+    [InlineData("0 30 31 51 52", "0 5 10 15 20 25 30 31 64 65", 33.0)]
+    // a sound that ends before the step, or starts after it, is nothing to fall out of step with
+    [InlineData("0 1 2 602 603", "0 1 2", 0.0)]
+    [InlineData("0 1 2 602 603", "602 603", 0.0)]
+    // a sound gap of over an hour is no limit to pass
+    [InlineData("0 1 2 13 14", "0 1 2 4000 4001", 0.0)]
+    // two jumps in one gap of the sound, as with a silent recording between them: their sum is what the gap is held against
+    [InlineData("0 1 2 602 603 1203 1204", "0 1 2 1214 1215", 12.0)]
+    [InlineData("0 1 2 602 603 1203 1204", "0 1 2 1203 1204", 0.0)]
+    // a silence longer than the shorter of two jumps: the shorter is kept and the longer mended, not both kept
+    [InlineData("0 1 2 14 15 23 28 628 629", "0 1 2 628 629", 26.0)]
+    public async Task The_longest_gap_to_keep_takes_the_sound_into_account(string picture, string sound, double allowed)
+    {
+        var runner = new ScanRunner
+        {
+            Container = "mpegts",
+            Duration = 1,
+            Packets = Packets(Numbers(picture)),
+            Sound = Packets(Numbers(sound)),
+        };
+        var file = NewFile("a.ts");
+        var probe = new MediaProbe(runner, Store());
+        await probe.ProbeAsync(file);
+
+        (await probe.GetLongestStillAsync(file, withSound: true)).Should().Be(Seconds(allowed));
+    }
+
+    // T-448: what a split does at each place of a broken clock, under the limit it passes.
+    [Trait("serves-spec", "SPEC-004")]
+    [Fact]
+    public async Task The_clock_steps_are_each_break_each_jump_and_each_kept_jump()
+    {
+        var times = Packets(Numbers("20 21 22 34 35 635 636 10 11"));
+        var runner = new ScanRunner { Container = "mpegts", Duration = 1, Packets = times, Sound = times };
+        var file = NewFile("a.ts");
+        var probe = new MediaProbe(runner, Store());
+        await probe.ProbeAsync(file);
+
+        (await probe.GetClockStepsAsync(file, Seconds(13))).Should().Equal(
+            new ClockStep(Seconds(636), Seconds(-626), ClockStepKind.Restart),
+            new ClockStep(Seconds(35), Seconds(600), ClockStepKind.Jump),
+            new ClockStep(Seconds(22), Seconds(12), ClockStepKind.KeptJump));
+        (await probe.GetClockStepsAsync(file, Seconds(10))).Select(s => s.Kind).Should().Equal(
+            ClockStepKind.Restart, ClockStepKind.Jump, ClockStepKind.Jump);
+    }
+
+    // T-448: a short step back is moved twice, and a picture stands, where packets of the earlier stretch are stored after ones
+    // of the later; sound that ends early is no such thing.
+    [Trait("serves-spec", "SPEC-004")]
+    [Theory]
+    [InlineData("v5 a5 v6 a6 v0 a0 v1 a1", ClockStepKind.Restart)]
+    [InlineData("v5 a5 v6 v0 a6 a0 v1 a1", ClockStepKind.RestartMovedTwice)]
+    [InlineData("v5 a5 v6 a0 v0 a6 a0.5 v1", ClockStepKind.RestartMovedTwice)]
+    [InlineData("v5 a5 v6 v7 v8 v0 a0 v1 a1", ClockStepKind.Restart)]
+    public async Task A_short_restart_is_moved_twice_where_the_stretches_overlap(string stored, ClockStepKind kind)
+    {
+        var runner = new ScanRunner
+        {
+            Container = "mpegts",
+            Duration = 1,
+            Packets = Packets(Numbers("5 6 0 1")),
+            Stored = "{\"packets\":[" + string.Join(",", stored.Split(' ').Select(w =>
+                $"{{\"codec_type\":\"{(w[0] == 'v' ? "video" : "audio")}\",\"stream_index\":{(w[0] == 'v' ? 0 : 1)},"
+                + $"\"dts_time\":\"{w[1..]}\",\"duration_time\":\"1\"}}")) + "]}",
+        };
+        var file = NewFile("a.ts");
+        var probe = new MediaProbe(runner, Store());
+        await probe.ProbeAsync(file);
+
+        (await probe.GetClockStepsAsync(file, Seconds(10))).Should().ContainSingle().Which.Kind.Should().Be(kind);
+    }
+
+    // T-448: one time the ones around it do not bear out is a damaged time: no step, no break, no limit to raise.
+    [Trait("serves-spec", "SPEC-004")]
+    [Theory]
+    [InlineData("0 1 2 23 4 5")]
+    [InlineData("0 1 2 5.5 4 5")]
+    [InlineData("0 1 2 603 4 5")]
+    [InlineData("10 11 12 3 14 15")]
+    public async Task A_single_damaged_time_is_no_clock_break(string picture)
+    {
+        var times = Packets(Numbers(picture));
+        var runner = new ScanRunner { Container = "mpegts", Duration = 1, Packets = times, Sound = times };
+        var file = NewFile("a.ts");
+        var probe = new MediaProbe(runner, Store());
+        await probe.ProbeAsync(file);
+
+        (await probe.GetClockStepsAsync(file, Seconds(10))).Should().BeEmpty();
+        (await probe.GetLongestStillAsync(file, withSound: true)).Should().Be(TimeSpan.Zero);
+        (await probe.GetClipClockAsync(file))!.BreaksAfter.Should().BeNull();
+    }
+
+    // T-448: a scan that read no packets tells of no step.
+    [Trait("serves-spec", "SPEC-004")]
+    [Fact]
+    public async Task A_scan_that_read_no_packets_tells_of_no_clock_step()
+    {
+        var file = NewFile("a.ts");
+        var probe = new MediaProbe(new ScanRunner { Container = "mpegts", Duration = 1, PacketsFail = true }, Store());
+        await probe.ProbeAsync(file);
+
+        (await probe.GetClockStepsAsync(file, Seconds(10))).Should().BeEmpty();
+    }
+
     private static double[] Numbers(string words) =>
         words.Split(' ', StringSplitOptions.RemoveEmptyEntries)
             .Select(w => double.Parse(w, System.Globalization.CultureInfo.InvariantCulture))
@@ -932,6 +1046,9 @@ public sealed class MediaProbeKeyframeStoreTests : IDisposable
 
         public bool NoFrames { get; init; }
 
+        /// <summary>The answer to a query of every track's packets in the order stored (T-448).</summary>
+        public string Stored { get; init; } = NoPackets;
+
         /// <summary>The answer to a packet query of the sound tracks.</summary>
         public string Sound { get; init; } = NoPackets;
 
@@ -953,6 +1070,12 @@ public sealed class MediaProbeKeyframeStoreTests : IDisposable
                     ? string.Create(System.Globalization.CultureInfo.InvariantCulture, $"{Container}\",\"start_time\":\"{start:0.000000}")
                     : Container;
                 return Task.FromResult(ProbeCountingFfprobeRunner.MetadataJson(Duration).Replace("mov,mp4,m4a,3gp,3g2,mj2", format));
+            }
+
+            if (list.Contains("packet=codec_type,stream_index,dts_time,duration_time"))
+            {
+                Interlocked.Increment(ref _packets);
+                return Task.FromResult(Stored);
             }
 
             if (list.Contains("a"))

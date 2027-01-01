@@ -44,6 +44,7 @@ public sealed class SplitEngine : ISplitEngine
     private readonly IMediaProbe _probe;
     private readonly ISeekLandingProbe? _landing; // T-237: MediaProbe is one; a probe that is not leaves an MP4 seek at the keyframe, as before
     private readonly IHeadKeyframeProbe? _keyframeTimes; // T-371: the decoding times a scan already holds (Matroska, fragmented MP4, FLV)
+    private readonly IClipClockProbe? _clocks; // T-448: where a transport or program stream's clock breaks
     private readonly IKeyframePacketProbe? _packets; // T-330: which video packet each keyframe is, for an AVI the muxer cannot time
     private readonly IHiddenEdgesProbe? _edges; // T-348: what an MP4 or QuickTime file hides at its end, and in its sound
     private readonly ICutKeyframeProbe? _cuts; // T-378: what a cut on a keyframe leaves behind, from its bytes
@@ -106,6 +107,7 @@ public sealed class SplitEngine : ISplitEngine
         _probe = probe ?? throw new ArgumentNullException(nameof(probe));
         _landing = probe as ISeekLandingProbe;
         _keyframeTimes = probe as IHeadKeyframeProbe;
+        _clocks = probe as IClipClockProbe;
         _packets = probe as IKeyframePacketProbe;
         _edges = probe as IHiddenEdgesProbe;
         _cuts = probe as ICutKeyframeProbe;
@@ -192,6 +194,10 @@ public sealed class SplitEngine : ISplitEngine
         // --- T-349: refuse a cut at a time that names two places of the file, before anything is written. ---
         var pieceWarnings = await CheckPiecesAsync(req, ok.Info, keyframes, plan, selected, ct).ConfigureAwait(false);
 
+        // --- T-448: refuse a part that cannot be cut across a broken clock, before anything is written, and say what a part keeps of one. ---
+        var clockStep = await ClockStepAsync(_keyframeTimes, req.InputPath, ok.Info, ct).ConfigureAwait(false);
+        var clockWarnings = await CheckClockAsync(req, ok.Info, keyframes, selected, clockStep, ct).ConfigureAwait(false);
+
         // --- Refuse to clobber existing outputs unless Overwrite (only the SELECTED outputs). ---
         if (!req.Overwrite)
         {
@@ -234,7 +240,7 @@ public sealed class SplitEngine : ISplitEngine
             // T-337: not the muxer for an ASF file. The muxer cuts on no packet without a presentation time, and a .wmv with a video
             // delay (Windows' own encoder writes one) has none, so it came out as one file. Without a keyframe list (sound only, a cover
             // stored before the video) a part cannot be cut at one, and the muxer is still the better of the two.
-            var warnings = new List<string>(plan.Warnings.Concat(pieceWarnings));
+            var warnings = new List<string>(plan.Warnings.Concat(pieceWarnings).Concat(clockWarnings));
             // T-391 (SPEC-001 I88): said once, whichever path writes the parts.
             var extension = GetOutputExtension(req);
             // T-444 (SPEC-001 I92): a DVD's navigation track is among them, and is said in its own words.
@@ -293,8 +299,6 @@ public sealed class SplitEngine : ISplitEngine
             {
                 warnings.Add(cutShort);
             }
-
-            var clockStep = await ClockStepAsync(_keyframeTimes, req.InputPath, ok.Info, ct).ConfigureAwait(false);
 
             var produced = muxer
                 ? await ExtractViaSegmentMuxer(req, plan, selected, ok.Info, copyStart, hidden, duration, clockStep, tempDir, progress, partProgress, ct).ConfigureAwait(false)
@@ -917,21 +921,24 @@ public sealed class SplitEngine : ISplitEngine
     }
 
     /// <summary>
-    /// T-376: the step ffmpeg is to allow on a transport stream (<see cref="SplitArgsBuilder.ClockStepToAllow"/>), so that it does not take a
-    /// still picture for a broken clock: its longest still, or the longest a keyframe of it is decoded before it is shown, which no jump of a
-    /// clock makes and a part aimed past it needs. Null for every other file. A join asks it too (T-447): what it allows, a
-    /// split does not mend.
+    /// T-376, T-448: the step ffmpeg is to allow on a transport or program stream (<see cref="SplitArgsBuilder.ClockStepToAllow"/>), so
+    /// that it does not move picture and sound apart where it takes a step for a broken clock: the longest gap it must keep
+    /// (<see cref="IHeadKeyframeProbe.GetLongestStillAsync"/>) or, on a transport stream, the longest a keyframe of it is decoded before it
+    /// is shown, which no jump of a clock makes and a part aimed past it needs. Null for every other file, and for a program stream with no
+    /// sound: its picture has nothing to fall out of step with. A join asks it too (T-447): what it allows, a split does not mend.
     /// </summary>
     internal static async Task<TimeSpan?> ClockStepAsync(
         IHeadKeyframeProbe? keyframeTimes, string path, MediaInfo info, CancellationToken ct)
     {
-        if (keyframeTimes is null || !SplitArgsBuilder.IsTransportStreamContainer(info.Container))
+        var transport = SplitArgsBuilder.IsTransportStreamContainer(info.Container);
+        var sound = info.AudioStreams.Count > 0;
+        if (keyframeTimes is null || !(transport || (sound && ProgramStream.Is(path, info.Container))))
         {
             return null;
         }
 
-        var longest = await keyframeTimes.GetLongestStillAsync(path, info.AudioStreams.Count > 0, ct).ConfigureAwait(false) ?? TimeSpan.Zero;
-        var points = await keyframeTimes.GetKeyframeSeekPointsAsync(path, ct).ConfigureAwait(false);
+        var longest = await keyframeTimes.GetLongestStillAsync(path, sound, ct).ConfigureAwait(false) ?? TimeSpan.Zero;
+        var points = transport ? await keyframeTimes.GetKeyframeSeekPointsAsync(path, ct).ConfigureAwait(false) : null;
         foreach (var point in points ?? Array.Empty<KeyframeSeekPoint>())
         {
             var lag = point.Presentation - point.Decoding;
@@ -943,6 +950,145 @@ public sealed class SplitEngine : ISplitEngine
 
         return SplitArgsBuilder.ClockStepToAllow(longest);
     }
+
+    /// <summary>
+    /// T-448 (SPEC-001 I93, I94): what a broken clock does to this split of a transport or program stream. ffmpeg, reading the file
+    /// itself, moves what follows a clock that starts again, or a step ahead longer than <paramref name="clockStep"/> allows. A part
+    /// that starts before such a place and ends at a cut after it is counted in times the file no longer holds, and is refused; one
+    /// that starts after it, or runs to the file's end, is written right. A part that holds a place where the clock goes back and
+    /// what follows is moved twice, or a jump that is kept, shows one picture with no sound there: those are the returned warnings.
+    /// </summary>
+    private async Task<IReadOnlyList<string>> CheckClockAsync(
+        SplitRequest req,
+        MediaInfo info,
+        IReadOnlyList<TimeSpan> keyframes,
+        IReadOnlyList<SelectedSegment> selected,
+        TimeSpan? clockStep,
+        CancellationToken ct)
+    {
+        var none = Array.Empty<string>();
+        if (_clocks is null
+            || !(SplitArgsBuilder.IsTransportStreamContainer(info.Container) || ProgramStream.Is(req.InputPath, info.Container)))
+        {
+            return none;
+        }
+
+        var limit = clockStep ?? SplitArgsBuilder.FfmpegClockStep;
+        var steps = await _clocks.GetClockStepsAsync(req.InputPath, limit, ct).ConfigureAwait(false);
+
+        // The restarts in the order the file holds them part it into stretches. Breaks of under half a second, added up, move no
+        // cut to speak of.
+        var drift = TimeSpan.Zero;
+        var restarts = steps.Where(s => s.Kind is ClockStepKind.Restart or ClockStepKind.RestartMovedTwice)
+            .Where(s => (drift += s.Length.Duration()) >= SmallestStep)
+            .ToList();
+        var jumps = steps.Where(s => s.Kind == ClockStepKind.Jump).OrderBy(s => s.From).ToList();
+        var kept = steps.Where(s => s.Kind == ClockStepKind.KeptJump).ToList();
+        if (restarts.Count == 0 && jumps.Count == 0 && kept.Count == 0)
+        {
+            return none;
+        }
+
+        // A cut is placed by its keyframe's decoding time, which the clock's steps are counted in; a keyframe with none is taken
+        // to be decoded a frame and a half before it is shown.
+        var points = _keyframeTimes is null
+            ? null
+            : await _keyframeTimes.GetKeyframeSeekPointsAsync(req.InputPath, ct).ConfigureAwait(false);
+        var reorder = TimeSpan.FromSeconds(1.5 / Math.Max(10, info.VideoStreams.FirstOrDefault()?.AvgFrameRate ?? 25));
+        TimeSpan Placed(TimeSpan cut)
+        {
+            foreach (var point in points ?? Array.Empty<KeyframeSeekPoint>())
+            {
+                if ((point.Presentation - cut).Duration() <= SeekAim.LandingTolerance)
+                {
+                    return point.Decoding;
+                }
+            }
+
+            return cut - reorder;
+        }
+
+        var exact = TimeSpan.FromMilliseconds(1);
+
+        // The first stretch that holds a time, as ffmpeg reaches it: one no stretch holds was jumped over at the last restart.
+        int StretchOf(TimeSpan time)
+        {
+            for (var k = 0; k < restarts.Count; k++)
+            {
+                var begins = k == 0 ? TimeSpan.MinValue : restarts[k - 1].From + restarts[k - 1].Length - exact;
+                if (time >= begins && time <= restarts[k].From + exact)
+                {
+                    return k;
+                }
+            }
+
+            return restarts.Count;
+        }
+
+        bool Crosses(SelectedSegment part, ClockStep step) =>
+            Placed(part.Planned.SnappedStart) <= step.From + exact
+            && (part.IsFinalPart || Placed(part.Planned.SnappedEnd) > step.From + exact);
+
+        string Into(ClockStep step) => RoundedTime(step.From > info.StartTime ? step.From - info.StartTime : TimeSpan.Zero);
+
+        foreach (var part in selected.Where(s => !s.IsFinalPart))
+        {
+            var first = StretchOf(Placed(part.Planned.SnappedStart));
+            var across = StretchOf(Placed(part.Planned.SnappedEnd)) > first
+                ? restarts[first]
+                : jumps.FirstOrDefault(s => StretchOf(s.From) == first && Crosses(part, s));
+            if (across is null)
+            {
+                continue;
+            }
+
+            var at = Into(across);
+            var what = across.Kind == ClockStepKind.Jump
+                ? $"jumps {RoundedTime(across.Length)} ahead about {at} in"
+                : $"starts again about {at} in";
+            // The Split tab cuts only at a keyframe with a time, and not at the first.
+            var way = keyframes.Count > 1 && keyframes[1] < across.From
+                ? $"To cut there: split at a point before {at} first, then cut the last part."
+                : "There is no place to cut it before that point.";
+            throw new SplitException(
+                $"This video's clock {what}, so a part cannot run across that point to a cut after it. Nothing was written. {way}");
+        }
+
+        var warnings = new List<string>();
+        foreach (var part in selected)
+        {
+            // Only the final part can still hold a restart: it holds every one from its own stretch on.
+            var first = StretchOf(Placed(part.Planned.SnappedStart));
+            var held = restarts
+                .Where((s, k) => part.IsFinalPart && k >= first && s.Kind == ClockStepKind.RestartMovedTwice)
+                .Concat(kept.Where(s => StretchOf(s.From) == first ? Crosses(part, s) : part.IsFinalPart && StretchOf(s.From) > first))
+                .ToList();
+            if (held.Count == 0)
+            {
+                continue;
+            }
+
+            // A literal name is one kept part (a Bulk Cut row), which has no number on screen.
+            var name = req.NamingPatternIsLiteral ? "The kept part" : $"Part {part.OneBasedIndex.ToString(CultureInfo.InvariantCulture)}";
+            var does = held.All(s => s.Kind == ClockStepKind.KeptJump) ? "jumps ahead"
+                : held.All(s => s.Kind == ClockStepKind.RestartMovedTwice) ? "goes back"
+                : "breaks";
+            var longest = Math.Max(1, Math.Round(held.Max(s => s.Length.Duration()).TotalSeconds)).ToString(CultureInfo.InvariantCulture);
+            warnings.Add(held.Count == 1
+                ? $"{name} holds a place where the video's clock {does}, about {Into(held[0])} in: it may show one picture, "
+                    + $"with no sound, for about {longest} s there."
+                : $"{name} holds {held.Count.ToString(CultureInfo.InvariantCulture)} places where the video's clock {does}, the first "
+                    + $"about {Into(held[0])} in: it may show one picture, with no sound, for up to {longest} s at each.");
+        }
+
+        return warnings;
+    }
+
+    /// <summary>Breaks of the clock that add up to less than this move no cut to speak of, and leave no stretch to see.</summary>
+    private static readonly TimeSpan SmallestStep = TimeSpan.FromSeconds(0.5);
+
+    private static string RoundedTime(TimeSpan time) =>
+        MediaFormat.FormatDuration(TimeSpan.FromSeconds(Math.Round(time.Duration().TotalSeconds)));
 
     /// <summary>
     /// T-376: true when a transport stream with sound is cut at the end of a long still stretch (<see cref="SplitArgsBuilder.LongStillLag"/>).

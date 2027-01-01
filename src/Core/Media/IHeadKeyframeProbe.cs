@@ -32,10 +32,13 @@ public interface IHeadKeyframeProbe
     Task<IReadOnlyList<KeyframeSeekPoint>?> GetKeyframeSeekPointsAsync(string path, CancellationToken ct = default);
 
     /// <summary>
-    /// How long a transport stream's picture stands still at most (T-376): the longest step over 10 s, and up to an hour, between two
-    /// picture packets' decoding times, from the same scan. <paramref name="withSound"/> for a file with an audio track: a step counts
-    /// only when sound runs through it, since a clock that jumps takes the sound with it; that reads the sound's times once, and only
-    /// when there is such a step. Zero when the picture never stands still that long, null when it cannot be said.
+    /// The longest gap ffmpeg must allow in a transport or program stream (T-376, T-448): over 10 s, and up to an hour, by the
+    /// picture's long steps of the same scan, each from one picture packet's decoding time to the next one's.
+    /// <paramref name="withSound"/> for a file with an audio track: then a step counts where the sound does not jump with it
+    /// (a picture that stands still, kept with whatever gap the sound has across it), and a jump only where ffmpeg would not
+    /// mend the picture's and the sound's gap alike at its own limit: the difference, or both. That reads the sound's times
+    /// once, and only when there is such a step. Without sound it is the longest step. Zero where ffmpeg's own limit serves,
+    /// null when it cannot be said.
     /// </summary>
     Task<TimeSpan?> GetLongestStillAsync(string path, bool withSound, CancellationToken ct = default) => Task.FromResult<TimeSpan?>(null);
 }

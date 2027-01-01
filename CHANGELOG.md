@@ -12,6 +12,13 @@ goal; `0.1.0` is the first end-to-end, shippable cut.
   carried before is out of support and gets no more security fixes. Nothing to install: the runtime still ships inside the app.
 
 ### Fixed
+- **A split of a `.ts`, `.mpg` or `.vob` with a broken clock no longer reports done over damaged parts.** Where the sound
+  stopped for only part of a long still picture, or came back well after the picture when the clock jumped, the parts came
+  out with picture and sound up to about 14 seconds apart; they now stay together. A part that would run across a point
+  where the clock starts again or jumps ahead, and end at a cut after it, is refused before anything is written and says
+  what to do (split at a point before it first, then cut the last part); until now such a cut failed with an ffmpeg segment
+  error or landed somewhere else. Where a clock goes back by 10 seconds or less, or a split keeps a jump, the part that
+  holds the place can show one picture with no sound there, and the result now says so.
 - **A join no longer freezes a stretch of a `.ts`, `.mpg` or `.vob` and reports done.** A `.ts` whose clock goes back partway
   through (stream segments put end to end) was joined with about half its pictures standing still, and a file whose clock
   jumps ahead, picture and sound together, left one picture on screen for the whole jump. Both are now refused before the
