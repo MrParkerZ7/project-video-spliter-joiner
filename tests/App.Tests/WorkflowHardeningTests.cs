@@ -11,8 +11,8 @@ namespace VideoSplitJoiner.App.Tests;
 
 /// <summary>
 /// T-418 — what every step of every workflow under <c>.github/workflows/</c> holds: no <c>${{ }}</c> expression
-/// inside a script, no checkout that leaves its token in git's config, and no Chocolatey install without a
-/// version.
+/// inside a script, no checkout that leaves its token in git's config, no Chocolatey install without a
+/// version, and no action named by anything but a commit (T-426).
 ///
 /// <para>Actions pastes an expression into a script as text before the shell reads it, so a value someone
 /// typed (a <c>workflow_dispatch</c> input, or a step output made from one) runs as code. It goes through
@@ -24,6 +24,8 @@ public sealed class WorkflowHardeningTests
 {
     private static readonly Regex ChocolateyInstall =
         new(@"\b(choco|chocolatey)(\.exe)?(\s+-\S+)*\s+(install|upgrade)\b", RegexOptions.IgnoreCase);
+
+    private static readonly Regex PinnedByCommit = new("@[0-9a-f]{40}$");
 
     /// <summary>A number, or a variable that holds one.</summary>
     private static readonly Regex NamedVersion = new(@"--version[=\s]\s*['""]?(\d+(\.\d+)+|\$)");
@@ -59,6 +61,19 @@ public sealed class WorkflowHardeningTests
     }
 
     [Fact]
+    public void EveryActionIsPinnedByACommit()
+    {
+        // A step's action, and the workflow a job calls.
+        var loose = Steps()
+            .Select(s => (s.Where, Uses: Text(Child(s.Node, "uses"))))
+            .Concat(Jobs().Select(j => (Where: $"{j.Workflow}:{j.Node.Start.Line}", Uses: Text(Child(j.Node, "uses")))))
+            .Where(s => s.Uses.Length > 0 && !PinnedByCommit.IsMatch(s.Uses))
+            .Select(s => $"{s.Where}: {s.Uses}");
+
+        loose.Should().BeEmpty("a tag can be moved to other code, a commit cannot");
+    }
+
+    [Fact]
     public void EveryChocolateyInstallNamesItsVersion()
     {
         var unpinned = Steps()
@@ -88,6 +103,22 @@ public sealed class WorkflowHardeningTests
 
     private static IEnumerable<Step> Steps()
     {
+        foreach (var (workflow, job) in Jobs())
+        {
+            if (Child(job, "steps") is not YamlSequenceNode steps)
+            {
+                continue; // a job that calls a reusable workflow has none
+            }
+
+            foreach (var step in steps.OfType<YamlMappingNode>())
+            {
+                yield return new Step(workflow, step);
+            }
+        }
+    }
+
+    private static IEnumerable<(string Workflow, YamlMappingNode Node)> Jobs()
+    {
         var dir = new DirectoryInfo(AppContext.BaseDirectory);
         while (dir is not null && !Directory.Exists(Path.Combine(dir.FullName, ".github", "workflows")))
         {
@@ -112,15 +143,7 @@ public sealed class WorkflowHardeningTests
             var jobs = (YamlMappingNode)Child((YamlMappingNode)yaml.Documents[0].RootNode, "jobs")!;
             foreach (var job in jobs.Children.Values.OfType<YamlMappingNode>())
             {
-                if (Child(job, "steps") is not YamlSequenceNode steps)
-                {
-                    continue; // a job that calls a reusable workflow has none
-                }
-
-                foreach (var step in steps.OfType<YamlMappingNode>())
-                {
-                    yield return new Step(Path.GetFileName(file), step);
-                }
+                yield return (Path.GetFileName(file), job);
             }
         }
     }

@@ -6,6 +6,10 @@
 #     gh secret set RELEASE_PAT -R MrParkerZ7/project-video-spliter-joiner
 # Until it is set, the build still runs and the publish step is skipped (never a hard red).
 #
+# T-426: two jobs. `build` runs tools it downloads (FFmpeg, Inno Setup) as administrator, so it is never given
+# RELEASE_PAT. Only `publish` is: it has its own runner, checks nothing out, runs no downloaded tool and no test,
+# and publishes only files that match the checksums `build` handed over.
+#
 # The local counterpart is `release-local`, which builds + publishes from a dev machine
 # using `gh` auth and needs no PAT at all. v1.0.0 was cut that way.
 
@@ -28,9 +32,11 @@ permissions:
   contents: read
 
 jobs:
-  build-and-publish:
+  build:
     runs-on: windows-latest
     timeout-minutes: 45
+    outputs:
+      sums: ${{ steps.sums.outputs.sums }}
 
     steps:
       # T-418: no checkout leaves its token in git's config, where the downloaded FFmpeg and the tests would find it,
@@ -54,6 +60,8 @@ jobs:
         run: |
           $v = if ($env:GITHUB_REF -like 'refs/tags/v*') { $env:GITHUB_REF -replace '^refs/tags/v','' }
                else { $env:INPUT_VERSION }
+          # The publish job refuses anything else; refused here too, the run stops in its first minute.
+          if ($v -cnotmatch '\A[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?\z') { throw "'$v' is not a version." }
           "version=$v" >> $env:GITHUB_OUTPUT
           Write-Host "Building version $v"
 
@@ -111,6 +119,7 @@ jobs:
             "/DMyAppVersion=$env:RELEASE_VERSION" packaging\VideoSplitJoiner.iss
 
       - name: Checksums
+        id: sums
         shell: pwsh
         env:
           RELEASE_VERSION: ${{ steps.ver.outputs.version }}
@@ -122,6 +131,69 @@ jobs:
             Set-Content dist\SHA256SUMS.txt -Encoding utf8
           Get-Content dist\SHA256SUMS.txt
 
+          # The publish job checks the files against this copy, which does not travel with them in the artifact.
+          "sums<<END_OF_SUMS" >> $env:GITHUB_OUTPUT
+          Get-Content dist\SHA256SUMS.txt >> $env:GITHUB_OUTPUT
+          "END_OF_SUMS" >> $env:GITHUB_OUTPUT
+
+      # The three files only, already compressed. Kept 7 days, so a failed publish job can be run again.
+      - name: Hand the files to the publish job
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release
+          path: |
+            dist/VideoSplitJoiner-v${{ steps.ver.outputs.version }}-setup.exe
+            dist/VideoSplitJoiner-v${{ steps.ver.outputs.version }}-win-x64.zip
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+          overwrite: true
+
+  # T-426: the only job that is given RELEASE_PAT. Keep every build tool, test and checkout out of it
+  # (tests/App.Tests/ReleaseWorkflowTests.cs holds that).
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions: {} # this run's artifact needs no GITHUB_TOKEN scope, and the release is written with RELEASE_PAT
+
+    steps:
+      - name: Download what the build job made
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: dist
+
+      # The version is worked out again from what started the run, never taken from the build job: it names the
+      # release's tag and goes into the publish step's file list, where a comma would add a file.
+      - name: Check the files against the build job's checksums
+        id: check
+        shell: pwsh
+        env:
+          INPUT_VERSION: ${{ github.event.inputs.version }}
+          EXPECTED_SUMS: ${{ needs.build.outputs.sums }}
+        run: |
+          $v = if ($env:GITHUB_REF -like 'refs/tags/v*') { $env:GITHUB_REF -replace '^refs/tags/v','' }
+               else { $env:INPUT_VERSION }
+          if ($v -cnotmatch '\A[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?\z') { throw "'$v' is not a version." }
+          $expected = @($env:EXPECTED_SUMS -split "\r?\n" | Where-Object { $_ })
+          if ($expected.Count -ne 2) {
+            throw "The build job handed over $($expected.Count) checksums, not the installer's and the zip's."
+          }
+
+          $actual = foreach ($name in "VideoSplitJoiner-v$v-setup.exe", "VideoSplitJoiner-v$v-win-x64.zip") {
+            "{0}  {1}" -f (Get-FileHash "dist/$name" -Algorithm SHA256).Hash.ToLower(), $name
+          }
+          if (Compare-Object $expected $actual) {
+            throw "A downloaded package is not the one the build job made."
+          }
+          if (Compare-Object $expected @(Get-Content dist/SHA256SUMS.txt)) {
+            throw "The downloaded SHA256SUMS.txt is not the one the build job wrote."
+          }
+          $actual
+          "version=$v" >> $env:GITHUB_OUTPUT
+
       - name: Publish Release to the installer repo
         if: env.RELEASE_PAT != ''
         env:
@@ -130,12 +202,12 @@ jobs:
         with:
           repository: MrParkerZ7/installer-video-spliter-joiner
           token: ${{ secrets.RELEASE_PAT }}
-          tag_name: v${{ steps.ver.outputs.version }}
-          name: v${{ steps.ver.outputs.version }}
+          tag_name: v${{ steps.check.outputs.version }}
+          name: v${{ steps.check.outputs.version }}
           generate_release_notes: true
           files: |
-            dist/VideoSplitJoiner-v${{ steps.ver.outputs.version }}-setup.exe
-            dist/VideoSplitJoiner-v${{ steps.ver.outputs.version }}-win-x64.zip
+            dist/VideoSplitJoiner-v${{ steps.check.outputs.version }}-setup.exe
+            dist/VideoSplitJoiner-v${{ steps.check.outputs.version }}-win-x64.zip
             dist/SHA256SUMS.txt
 
       - name: Note when RELEASE_PAT is unset
