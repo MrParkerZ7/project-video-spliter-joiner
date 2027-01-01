@@ -509,6 +509,9 @@ public sealed class JoinViewModel : ObservableObject
                         "output_is_clip" => "Choose a different output name, then try again.",
                         // T-356: the detail names the ways out, which depend on the clips.
                         "pcm_hidden_start" or "no_length" => "Take one of the ways to join named above, then try again.",
+                        // T-413: so does a time base that differs, where nothing else does.
+                        _ when r.Refusal?.Mismatches is { Count: > 0 } all && all.All(m => CompatChecker.IsTimeBase(m.Field)) =>
+                            "Take one of the ways to join named above, then try again.",
                         _ => "Fix or remove the offending clip, then try again.",
                     },
                     // When the refusal came from a failed ffmpeg run, carry its saved-log path + full

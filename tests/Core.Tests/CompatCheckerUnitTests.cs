@@ -441,4 +441,164 @@ public class CompatCheckerUnitTests
         report.Compatible.Should().BeTrue("codec/pix_fmt/audio-codec comparisons are OrdinalIgnoreCase");
         report.Mismatches.Should().BeEmpty();
     }
+
+    // serves-spec: SPEC-003#I44 - T-413: the concat demuxer never rescales a later clip's times, so a sound counted in other
+    // steps than clip 1's is refused, whichever comes first.
+    [Trait("serves-spec", "SPEC-003")]
+    [Theory]
+    [InlineData("1/1000", "1/48000")]
+    [InlineData("1/48000", "1/1000")]
+    [InlineData("1/48000", "1/90000")]
+    [InlineData("1/48000", null)]
+    public void DifferingAudioTimeBase_ProducesAudioTimeBaseMismatch(string first, string? later)
+    {
+        var report = CompatChecker.Compare(new[]
+        {
+            Clip(Video(), Audio() with { TimeBase = first }),
+            Clip(Video(), Audio() with { TimeBase = first }),
+            Clip(Video(), Audio() with { TimeBase = later }),
+        });
+
+        var mismatch = report.Mismatches.Should().ContainSingle().Which;
+        mismatch.Field.Should().Be("audio_time_base");
+        mismatch.Detail.Should().StartWith("clip 3 ").And.Contain($"'{later ?? "unknown"}'").And.Contain($"'{first}'").And.Contain(".mkv");
+    }
+
+    // serves-spec: SPEC-003#I44 - T-413: an MP4 counts its sound in its sample rate, so another rate is told once, as a rate:
+    // saving the clip again would not help.
+    [Trait("serves-spec", "SPEC-003")]
+    [Fact]
+    public void ADifferingSampleRate_IsNotToldAsATimeBaseToo()
+    {
+        var report = CompatChecker.Compare(new[]
+        {
+            Clip(Video(), Audio(sampleRate: 48000)),
+            Clip(Video(), Audio(sampleRate: 44100) with { TimeBase = "1/44100" }),
+        });
+
+        report.Mismatches.Select(m => m.Field).Should().Equal("audio_sample_rate");
+    }
+
+    // serves-spec: SPEC-003#I44 - T-413: every further picture and sound, and every subtitle, is held to clip 1's steps too.
+    [Trait("serves-spec", "SPEC-003")]
+    [Theory]
+    [InlineData("vaa", 2, "a further sound track")]
+    [InlineData("vav", 2, "a further video track")]
+    [InlineData("vas", 2, "a subtitle")]
+    [InlineData("vsa", 1, "a subtitle")]
+    public void ADifferingTimeBaseOfAFurtherTrack_IsRefused(string tracks, int at, string named)
+    {
+        var report = CompatChecker.Compare(new[] { Laid(tracks), Counting(Laid(tracks), at, "1/600") });
+
+        var mismatch = report.Mismatches.Should().ContainSingle().Which;
+        mismatch.Field.Should().Be("track_time_base");
+        mismatch.Detail.Should().StartWith($"clip 2 has {named} ").And.Contain("'1/600'").And.Contain(".mkv");
+    }
+
+    // serves-spec: SPEC-003#I44 - T-413: a cover is one picture and a data or chapter track is not judged by its steps.
+    [Trait("serves-spec", "SPEC-003")]
+    [Theory]
+    [InlineData("vac", 2)]
+    [InlineData("vah", 2)]
+    [InlineData("vad", 2)]
+    public void ADifferingTimeBaseOfACoverOrADataTrack_IsNotRefused(string tracks, int at)
+    {
+        CompatChecker.Compare(new[] { Laid(tracks), Counting(Laid(tracks), at, "1/600") }).Compatible.Should().BeTrue();
+    }
+
+    // serves-spec: SPEC-003#I38, I44 - T-413: two later clips whose spare track counts in other steps cannot share one track of
+    // the result, so only clip 1's tracks are copied.
+    [Trait("serves-spec", "SPEC-003")]
+    [Fact]
+    public void SpareTracksThatCountInDifferentSteps_Collide()
+    {
+        CompatChecker.SpareTracksCollide(new[] { Laid("va"), Laid("vaa"), Laid("vaa") }).Should().BeFalse();
+        CompatChecker.SpareTracksCollide(new[] { Laid("va"), Laid("vaa"), Counting(Laid("vaa"), 2, "1/600") }).Should().BeTrue();
+        CompatChecker.SpareTracksCollide(new[] { Laid("va"), Laid("vas"), Counting(Laid("vas"), 2, "1/600") }).Should().BeTrue();
+    }
+
+    // serves-spec: SPEC-003#I44 - T-413: a second video in MJPEG that runs at a video's rate is no cover written as video, so it is
+    // held to clip 1's steps; a cover written as video (no rate, or thousands a second) is not.
+    [Trait("serves-spec", "SPEC-003")]
+    [Theory]
+    [InlineData(30.0, 30.0, false)]
+    [InlineData(2.0, 2.0, false)]
+    [InlineData(null, null, true)]
+    [InlineData(90000.0, 30000.0, true)]
+    [InlineData(30.0, 90000.0, true)]
+    public void ASecondVideoInMjpeg_IsHeldToClipOnesSteps_WhereItRunsAsAVideo(double? first, double? later, bool compatible)
+    {
+        var report = CompatChecker.Compare(new[]
+        {
+            Running(Laid("vam"), 2, first),
+            Counting(Running(Laid("vam"), 2, later), 2, "1/600"),
+        });
+
+        report.Compatible.Should().Be(compatible);
+        if (!compatible)
+        {
+            report.Mismatches.Should().ContainSingle().Which.Detail.Should().StartWith("clip 2 has a further video track ");
+        }
+    }
+
+    // serves-spec: SPEC-003#I44 - T-413: a subtitle written into a chapter or data track of other steps lands hours off. The other
+    // way round sends the subtitle track a stray line at most, and such parts of the app's own still join.
+    [Trait("serves-spec", "SPEC-003")]
+    [Theory]
+    [InlineData("vah", "vas", false)]
+    [InlineData("vad", "vas", false)]
+    [InlineData("vas", "vah", true)]
+    public void ASubtitleAgainstAChapterOrDataTrackOfOtherSteps(string first, string later, bool compatible)
+    {
+        var report = CompatChecker.Compare(new[] { Laid(first), Counting(Laid(later), 2, "1/1000000") });
+
+        report.Compatible.Should().Be(compatible);
+        if (!compatible)
+        {
+            report.Mismatches.Should().ContainSingle(m => m.Field == "track_time_base")
+                .Which.Detail.Should().StartWith("clip 2 has a subtitle ");
+        }
+    }
+
+    // serves-spec: SPEC-003#I44 - T-413: saving again as .mkv is named once, and only where the time bases are all that differs.
+    [Trait("serves-spec", "SPEC-003")]
+    [Fact]
+    public void TheWayRoundATimeBase_IsNamedOnce_AndOnlyWhereNothingElseDiffers()
+    {
+        var clip = Clip(Video(), Audio());
+        var otherSteps = Clip(Video(tb: "1/600"), Audio() with { TimeBase = "1/1000" });
+
+        var alone = CompatChecker.Compare(new[] { clip, otherSteps }).Mismatches;
+
+        alone.Select(m => m.Field).Should().Equal("time_base", "audio_time_base");
+        alone[0].Detail.Should().NotContain("To join");
+        alone[1].Detail.Should().EndWith("To join: save every clip again as .mkv, without re-encoding, and join those files.");
+        CompatChecker.Compare(new[] { clip, Clip(Video(tb: "1/600"), Audio()) }).Mismatches.Should().ContainSingle()
+            .Which.Detail.Should().Contain(".mkv");
+
+        var beside = CompatChecker.Compare(new[] { clip, Clip(Video(1280, 720, tb: "1/600"), Audio()) }).Mismatches;
+
+        beside.Select(m => m.Field).Should().Equal("resolution", "time_base");
+        beside.Should().NotContain(m => m.Detail.Contains(".mkv"));
+        CompatChecker.Compare(new[] { clip, Clip(Video(), Audio(codec: "mp3") with { TimeBase = "1/1000" }) }).Mismatches
+            .Select(m => m.Field).Should().Equal(new[] { "audio_codec" }, "saving again would not change the codec");
+    }
+
+    /// <summary><paramref name="clip"/> with the video at position <paramref name="at"/> running <paramref name="fps"/> a second.</summary>
+    private static MediaInfo Running(MediaInfo clip, int at, double? fps) =>
+        clip with { VideoStreams = clip.VideoStreams.Select(s => s.Index == at ? s with { AvgFrameRate = fps } : s).ToList() };
+
+    /// <summary><paramref name="clip"/> with the track at position <paramref name="at"/> counted in <paramref name="timeBase"/>.</summary>
+    private static MediaInfo Counting(MediaInfo clip, int at, string timeBase)
+    {
+        IReadOnlyList<StreamInfo> With(IReadOnlyList<StreamInfo> streams) =>
+            streams.Select(s => s.Index == at ? s with { TimeBase = timeBase } : s).ToList();
+
+        return clip with
+        {
+            VideoStreams = With(clip.VideoStreams),
+            AudioStreams = With(clip.AudioStreams),
+            OtherTracks = With(clip.OtherTracks ?? Array.Empty<StreamInfo>()),
+        };
+    }
 }

@@ -17,7 +17,7 @@ public interface IJoinEngine
     /// <summary>
     /// Probe every input (via the T-003 <see cref="IMediaProbe"/>) and compare them for concat
     /// safety, taking the first as the reference. Compares video (codec, width, height, pix_fmt,
-    /// time_base) and audio (codec, sample_rate, channels). A missing file or failed probe on any
+    /// time_base) and audio (codec, sample_rate, channels, time_base). A missing file or failed probe on any
     /// input is itself reported as a mismatch — this never throws for a bad input.
     /// </summary>
     Task<CompatReport> CheckCompatibilityAsync(IReadOnlyList<string> inputPaths, CancellationToken ct = default);

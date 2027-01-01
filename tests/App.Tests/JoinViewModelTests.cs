@@ -438,6 +438,45 @@ public sealed class JoinViewModelTests
         vm.Operation.Error!.Hint.Should().Be("Take one of the ways to join named above, then try again.");
     }
 
+    // serves-spec: SPEC-012#I26 - T-413: so does a refusal over a time base that differs.
+    [Trait("serves-spec", "SPEC-012")]
+    [Theory]
+    [InlineData("audio_time_base")]
+    [InlineData("track_time_base")]
+    [InlineData("time_base")]
+    public async Task RunJoin_TimeBaseRefusal_SuggestsTheWaysNamed(string field)
+    {
+        var (vm, engine, _) = Build();
+        engine.CompatToReturn = CompatReport.Ok();
+        await vm.AddFilesAsync(new[] { Clip1, Clip2 });
+        vm.OutputPath = Output;
+        engine.JoinHandler = _ => JoinResult.Refused(Incompatible(field, "clip 2 sound time base is '1/48000'"));
+
+        await vm.RunJoinAsync();
+
+        vm.Operation.Error!.Hint.Should().Be("Take one of the ways to join named above, then try again.");
+    }
+
+    // serves-spec: SPEC-012#I26 - T-413: where something else differs too, no way is named, so the hint is the ordinary one.
+    [Trait("serves-spec", "SPEC-012")]
+    [Fact]
+    public async Task RunJoin_TimeBaseBesideAnotherMismatch_SaysToFixTheClip()
+    {
+        var (vm, engine, _) = Build();
+        engine.CompatToReturn = CompatReport.Ok();
+        await vm.AddFilesAsync(new[] { Clip1, Clip2 });
+        vm.OutputPath = Output;
+        engine.JoinHandler = _ => JoinResult.Refused(CompatReport.Incompatible(new[]
+        {
+            new Mismatch("time_base", "clip 2 time base is '1/600'"),
+            new Mismatch("resolution", "clip 2 is 1280x720"),
+        }));
+
+        await vm.RunJoinAsync();
+
+        vm.Operation.Error!.Hint.Should().Be("Fix or remove the offending clip, then try again.");
+    }
+
     [Fact]
     public async Task RunJoin_FfmpegFailure_ErrorExposesFullText_AndLogPath()
     {

@@ -19,7 +19,8 @@ public static class CompatChecker
     /// video/audio stream the reference has (or vice versa) is itself a mismatch. Fewer than one
     /// input → a single mismatch (nothing to join). Video-only vs video-only is fine; the audio
     /// checks simply no-op when neither side has audio. The tracks at each position both fill must
-    /// also be ones that can follow one another (T-343, T-388).
+    /// also be ones that can follow one another (T-343, T-388). Every picture, sound and subtitle must
+    /// count its time in the steps of clip 1's track (T-413).
     /// </summary>
     public static CompatReport Compare(IReadOnlyList<MediaInfo> infos)
     {
@@ -65,8 +66,23 @@ public static class CompatChecker
             }
         }
 
+        // T-413: saving again is a way round a time base, so it is named only where nothing else differs.
+        if (mismatches.Count > 0 && mismatches.All(m => IsTimeBase(m.Field)))
+        {
+            mismatches[^1] = mismatches[^1] with { Detail = $"{mismatches[^1].Detail}. {SaveAsMkv}." };
+        }
+
         return mismatches.Count == 0 ? CompatReport.Ok() : CompatReport.Incompatible(mismatches);
     }
+
+    /// <summary>
+    /// True for the fields that say two clips count a track's time in different steps (T-413), which saving both again as .mkv
+    /// gets round.
+    /// </summary>
+    public static bool IsTimeBase(string field) => field is "time_base" or "audio_time_base" or "track_time_base";
+
+    /// <summary>The way round a time base that differs: a Matroska file counts every track in milliseconds.</summary>
+    private const string SaveAsMkv = "To join: save every clip again as .mkv, without re-encoding, and join those files";
 
     private static bool HoldsACover(MediaInfo info) => info.VideoStreams.Any(v => v.IsCoverPicture);
 
@@ -135,13 +151,52 @@ public static class CompatChecker
             // T-388: the fields above compare the first picture and the first sound only. A further one must fit the track it is
             // written into.
             var kind = first[at].Kind;
-            if (kind is TrackKind.Picture or TrackKind.Sound && later[at].Kind == kind && at != Array.FindIndex(first, t => t.Kind == kind)
-                && !FitsOneTrack(first[at], later[at]))
+            var further = kind is TrackKind.Picture or TrackKind.Sound && later[at].Kind == kind
+                && at != Array.FindIndex(first, t => t.Kind == kind);
+            if (further && !FitsOneTrack(first[at], later[at]))
             {
                 mismatches.Add(FurtherTrackMismatch(clip, first[at], later[at]));
                 return;
             }
+
+            // T-413: and it must count in that track's steps. So must a subtitle, whether clip 1 holds a subtitle, a chapter or a
+            // data track there, and a second video in MJPEG or PNG that runs as a video.
+            var timed = further
+                || (later[at].Kind == TrackKind.Subtitle && kind is TrackKind.Subtitle or TrackKind.Chapters or TrackKind.Data)
+                || (kind == TrackKind.Cover && later[at].Kind == kind && first[at].TimeBase is not null && later[at].TimeBase is not null);
+            if (timed && !SameTimeBase(first[at].TimeBase, later[at].TimeBase))
+            {
+                mismatches.Add(TrackTimeBaseMismatch(clip, first[at], later[at]));
+                return;
+            }
         }
+    }
+
+    /// <summary>
+    /// T-413: the concat demuxer takes each track's time base from clip 1 and never rescales a later clip's packets into it, so
+    /// the packets of a track counted in other steps are written at the wrong times: sound minutes past the picture, or piled up
+    /// at its start, and the join reported done.
+    /// </summary>
+    private static bool SameTimeBase(string? first, string? later) => string.Equals(first, later, StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// T-413: a second video in MJPEG or PNG is a cover an earlier join wrote as video, or a video of its own. A cover's one or two
+    /// packets give no frame rate, or thousands a second; only a video runs at a video's rate.
+    /// </summary>
+    private static bool RunsAsAVideo(StreamInfo video) => !video.IsCoverPicture && video.AvgFrameRate is >= 1 and <= 240;
+
+    private static Mismatch TrackTimeBaseMismatch(int clip, Track first, Track later)
+    {
+        var named = later.Kind switch
+        {
+            TrackKind.Sound => "a further sound track",
+            TrackKind.Subtitle => "a subtitle",
+            _ => "a further video track",
+        };
+        return new Mismatch(
+            "track_time_base",
+            $"clip {clip} has {named} whose time base is '{later.TimeBase ?? "unknown"}' where clip 1's track at its place counts "
+            + $"in '{first.TimeBase ?? "unknown"}', so joining without re-encoding would put it at the wrong times");
     }
 
     /// <summary>
@@ -292,9 +347,13 @@ public static class CompatChecker
         Chapters,
     }
 
-    /// <summary>A track by what it holds: its kind, its codec, for a sound its rate and channels, for a picture its size.</summary>
+    /// <summary>
+    /// A track by what it holds: its kind, its codec, for a sound its rate and channels, for a picture its size, and its time
+    /// base, but for an attached font and for a cover that does not run as a video.
+    /// </summary>
     private readonly record struct Track(
-        TrackKind Kind, string? Codec, int? SampleRate = null, int? Channels = null, int? Width = null, int? Height = null);
+        TrackKind Kind, string? Codec, int? SampleRate = null, int? Channels = null, int? Width = null, int? Height = null,
+        string? TimeBase = null);
 
     /// <summary>
     /// The tracks of a clip by their position, as the file stores them. A second video in MJPEG or PNG counts as a cover
@@ -315,12 +374,17 @@ public static class CompatChecker
             .Select(v => (
                 v.Index,
                 Track: v.IsCoverPicture || (v.Index != picture && IsStill(v))
-                    ? new Track(TrackKind.Cover, v.CodecName)
-                    : new Track(TrackKind.Picture, v.CodecName, Width: v.Width, Height: v.Height)))
-            .Concat(info.AudioStreams.Select(a => (a.Index, Track: new Track(TrackKind.Sound, a.CodecName, a.SampleRate, a.Channels))))
+                    ? new Track(TrackKind.Cover, v.CodecName, TimeBase: RunsAsAVideo(v) ? v.TimeBase : null)
+                    : new Track(TrackKind.Picture, v.CodecName, Width: v.Width, Height: v.Height, TimeBase: v.TimeBase)))
+            .Concat(info.AudioStreams.Select(a => (
+                a.Index, Track: new Track(TrackKind.Sound, a.CodecName, a.SampleRate, a.Channels, TimeBase: a.TimeBase))))
             // A font sends no packet, so which font format it is does not matter.
-            .Concat((info.OtherTracks ?? Array.Empty<StreamInfo>())
-                .Select(t => (t.Index, Track: new Track(Kind(t), Kind(t) == TrackKind.Font ? null : t.CodecName))))
+            .Concat((info.OtherTracks ?? Array.Empty<StreamInfo>()).Select(t => (
+                t.Index,
+                Track: new Track(
+                    Kind(t),
+                    Kind(t) == TrackKind.Font ? null : t.CodecName,
+                    TimeBase: Kind(t) == TrackKind.Font ? null : t.TimeBase))))
             .ToList();
 
         // ExtraStreams counts every track that is neither a picture nor a sound, the covers among them.
@@ -418,6 +482,18 @@ public static class CompatChecker
             mismatches.Add(new Mismatch(
                 "audio_channels",
                 $"clip {clip} has {ChannelText(audio.Channels)}, reference (clip 1) has {ChannelText(refAudio.Channels)}"));
+        }
+
+        // T-413. Where the codec, the rate or the channels differ, that is what stops the join, and an MP4 counts its sound in its
+        // rate: saving again would not help.
+        var sameSound = string.Equals(refAudio.CodecName, audio.CodecName, StringComparison.OrdinalIgnoreCase)
+            && refAudio.SampleRate == audio.SampleRate && refAudio.Channels == audio.Channels;
+        if (sameSound && !SameTimeBase(refAudio.TimeBase, audio.TimeBase))
+        {
+            mismatches.Add(new Mismatch(
+                "audio_time_base",
+                $"clip {clip} sound time base is '{audio.TimeBase ?? "unknown"}', reference (clip 1) is "
+                + $"'{refAudio.TimeBase ?? "unknown"}', so joining without re-encoding would put that sound at the wrong times"));
         }
     }
 

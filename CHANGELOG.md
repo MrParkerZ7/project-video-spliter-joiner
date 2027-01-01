@@ -12,6 +12,10 @@ goal; `0.1.0` is the first end-to-end, shippable cut.
   carried before is out of support and gets no more security fixes. Nothing to install: the runtime still ships inside the app.
 
 ### Fixed
+- **A join no longer writes sound minutes past the picture.** Videos saved in different formats (an `.mkv` and an `.mp4`, say)
+  can count their sound in different time steps. Joined, the later clip's sound was written at the wrong times: long after the
+  picture ended, or piled onto the first clip's, and the join was reported done. Subtitles went the same way. Such a join is now
+  refused before it starts, and says how to go on: save every clip again as `.mkv`, without re-encoding.
 - **A join no longer stops partway and says it is done.** An `.mp4` or `.mov` file that starts between keyframes and hides
   its start (the tail of a capture), joined after another clip, stopped the join at that clip: it and every clip after it
   were missing, and the join was reported done. Such a clip is now joined after the one before; where that one states no
