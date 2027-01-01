@@ -12,6 +12,9 @@ goal; `0.1.0` is the first end-to-end, shippable cut.
   carried before is out of support and gets no more security fixes. Nothing to install: the runtime still ships inside the app.
 
 ### Fixed
+- **Videos with a second sound the app cannot read, such as an iPhone's Spatial Audio, can be split.** A split or a Bulk
+  Cut of such an `.mp4` or `.mkv` failed with ffmpeg's error, and of a `.mov` wrote a sound track that nothing can play.
+  The picture and the ordinary sound are now cut, and the result says that a sound track was not copied.
 - **Videos with a second sound the app cannot read, such as an iPhone's Spatial Audio, can be joined.** Two such videos
   made the join fail with ffmpeg's error, and one beside a video without that sound could be refused. The picture and the
   ordinary sound are now joined, and the result line says which videos' extra sound was left out. A later video's extra

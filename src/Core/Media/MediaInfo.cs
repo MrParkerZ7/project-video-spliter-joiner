@@ -49,6 +49,17 @@ public sealed record MediaInfo(
     /// <summary>True when the file has at least one audio stream.</summary>
     public bool HasAudio => AudioStreams.Count > 0;
 
+    /// <summary>A sound ffmpeg knows no codec for, such as an iPhone's Spatial Audio, <c>apac</c> (T-406).</summary>
+    internal static bool IsUnreadSound(StreamInfo sound) => sound.CodecName == "unknown";
+
+    /// <summary>
+    /// T-406, T-441: the positions of the sounds of no known codec, where the file also has a sound ffmpeg can read: a join (of
+    /// clip 1) leaves them out, and so does a split into a part that cannot take them. None for a file with no other sound, which
+    /// is not written without its sound.
+    /// </summary>
+    internal IReadOnlyList<int> UnreadSoundsBesideReadable =>
+        AudioStreams.All(IsUnreadSound) ? Array.Empty<int>() : AudioStreams.Where(IsUnreadSound).Select(a => a.Index).ToList();
+
     /// <summary>
     /// Where the picture (the first of <see cref="VideoStreams"/>) stands among the video streams as the file stores them: the N of
     /// ffmpeg's <c>v:N</c>, which counts the cover pictures. 0 unless a cover is stored ahead of the picture (T-343).

@@ -116,7 +116,7 @@ public static class CompatChecker
         var covers = HoldsACover(reference) || HoldsACover(info);
         var first = Tracks(reference);
         var later = Tracks(info);
-        var unheard = SoundsLeftOut(reference);
+        var unheard = reference.UnreadSoundsBesideReadable;
         for (var at = 0; at < Math.Min(first.Length, later.Length); at++)
         {
             // T-406: clip 1's sound of no known codec is not copied, so nothing is written into its track.
@@ -242,25 +242,13 @@ public static class CompatChecker
     /// <summary>What the probe calls the codec of a track it knows none for.</summary>
     private const string UnknownCodec = "unknown";
 
-    /// <summary>T-406: a sound ffmpeg knows no codec for (an iPhone's Spatial Audio, <c>apac</c>): it cannot be copied.</summary>
-    internal static bool IsUnreadSound(StreamInfo sound) => sound.CodecName == UnknownCodec;
-
-    /// <summary>
-    /// T-406: the positions of the first clip's sounds that a join leaves out: those of no known codec, where it also has a sound
-    /// ffmpeg can read. A clip with no other sound keeps them, and is not joined without its sound.
-    /// </summary>
-    internal static IReadOnlyList<int> SoundsLeftOut(MediaInfo first) =>
-        first.AudioStreams.All(IsUnreadSound)
-            ? Array.Empty<int>()
-            : first.AudioStreams.Where(IsUnreadSound).Select(a => a.Index).ToList();
-
     /// <summary>
     /// T-353: the kind of the first clip's track that a later clip's track of no known codec at position <paramref name="at"/>
     /// would be written into, or null for none: past its last track, a track of its own that the join leaves out, or a font,
     /// which <see cref="Spoils"/> refuses.
     /// </summary>
     internal static TrackKind? TargetOfAStrayTrack(MediaInfo first, int at) =>
-        !HasNoKnownCodec(first, at) && !SoundsLeftOut(first).Contains(at) && Tracks(first) is var tracks && at < tracks.Length
+        !HasNoKnownCodec(first, at) && !first.UnreadSoundsBesideReadable.Contains(at) && Tracks(first) is var tracks && at < tracks.Length
             && tracks[at].Kind != TrackKind.Font
             ? tracks[at].Kind
             : null;

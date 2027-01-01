@@ -1,7 +1,10 @@
+using System.Buffers.Binary;
 using System.Text.Json;
 using FluentAssertions;
+using VideoSplitJoiner.Core.Bulk;
 using VideoSplitJoiner.Core.Errors;
 using VideoSplitJoiner.Core.Ffmpeg;
+using VideoSplitJoiner.Core.Io;
 using VideoSplitJoiner.Core.Media;
 using VideoSplitJoiner.Core.Split;
 using Xunit;
@@ -273,6 +276,336 @@ public sealed class SplitDataTrackIntegrationTests : IDisposable
         runner.Runs.Should().ContainSingle();
         runner.Runs[0].Should().ContainInConsecutiveOrder("-map", "0");
         runner.Runs[0].Should().NotContain(token => token.StartsWith("-0:", StringComparison.Ordinal) || token.Contains("tmcd"));
+    }
+
+    /// <summary>
+    /// T-441: <see cref="SourceAsync"/>'s picture and sound as an iPhone records them with Spatial Audio, as near as ffmpeg can
+    /// make it: two sounds, the one at <paramref name="unread"/> renamed to <c>apac</c>, which this ffmpeg knows no codec for,
+    /// and a timecode track renamed to <c>mebx</c>. The file is QuickTime's, given <paramref name="extension"/>: ffmpeg reads it
+    /// by its contents, and writes a part by its name.
+    /// </summary>
+    private async Task<string> SpatialAsync(string extension, int unread = 1, bool subtitle = false, int sounds = 2)
+    {
+        var plain = await SourceAsync(".mp4", timecode: false);
+        var made = In("spatial.mov");
+        var args = FfmpegArgs.ForFfmpeg().Raw("-y", "-loglevel", "error").Input(plain);
+        if (subtitle)
+        {
+            await File.WriteAllTextAsync(In("words.srt"), "1\n00:00:01,000 --> 00:00:02,000\none\n\n2\n00:00:05,000 --> 00:00:06,000\ntwo\n");
+            args.Input(In("words.srt"));
+        }
+
+        args.Raw("-map", "0:v");
+        for (var i = 0; i < sounds; i++)
+        {
+            args.Raw("-map", "0:a");
+        }
+
+        if (subtitle)
+        {
+            args.Raw("-map", "1");
+        }
+
+        args.Raw("-c", "copy");
+        if (subtitle)
+        {
+            args.Raw("-c:s", "mov_text");
+        }
+
+        await MakeAsync(args.Raw("-timecode", "01:00:00:00").Output(made));
+        JoinDataTrackIntegrationTests.TurnIntoMetadataTrack(made);
+        JoinDataTrackIntegrationTests.TurnSoundIntoSpatial(made, unread);
+        var path = In("spatial-source" + extension);
+        File.Move(made, path);
+
+        var info = (await new MediaProbe(new FfprobeRunner(Locator())).ProbeAsync(path))
+            .Should().BeOfType<ProbeResult.ProbeSucceeded>().Subject.Info;
+        info.AudioStreams.Select(a => a.CodecName).Should()
+            .Equal(Enumerable.Range(0, sounds).Select(i => i == unread ? "unknown" : "aac"), "precondition");
+        return path;
+    }
+
+    private const string UnreadSoundSaid = "cannot be read (such as an iPhone's Spatial Audio) was not copied";
+
+    /// <summary>The parts hold the picture and the one readable sound, and together every packet of both.</summary>
+    private static async Task AssertPictureAndReadableSoundAsync(string source, IReadOnlyList<string> parts, string sound = "a:0")
+    {
+        foreach (var part in parts)
+        {
+            (await KindsAsync(part)).Count(k => k == "audio").Should().Be(1, part);
+        }
+
+        foreach (var (from, to) in new[] { ("V:0", "V:0"), (sound, "a:0") })
+        {
+            var written = new List<string>();
+            foreach (var part in parts)
+            {
+                written.AddRange(await HashesAsync(part, to));
+            }
+
+            written.Should().Equal(await HashesAsync(source, from), from);
+        }
+    }
+
+    // serves-spec: SPEC-001#I91 - T-441, the repro, written first: a split of such a video into .mp4 and .mkv failed, and into
+    // .mov it wrote a sound track without its decoder setup, which nothing can read.
+    [Trait("serves-spec", "SPEC-001")]
+    [SkippableTheory]
+    [InlineData(".mp4")]
+    [InlineData(".mkv")]
+    [InlineData(".mov")]
+    public async Task AVideoWithASoundOfNoKnownCodec_IsSplitWithoutThatSound(string extension)
+    {
+        RequireBinaries();
+        var source = await SpatialAsync(extension);
+
+        var result = await Engine().SplitAsync(new SplitRequest(source, Cuts, In("out")));
+
+        result.Segments.Should().HaveCount(3);
+        foreach (var part in result.Segments)
+        {
+            (await KindsAsync(part.Path)).Should().BeEquivalentTo(new[] { "video", "audio" }, part.Path);
+        }
+
+        await AssertPictureAndReadableSoundAsync(source, result.Segments.Select(s => s.Path).ToList());
+        result.Warnings.Should().HaveCount(2);
+        result.Warnings.Should().ContainSingle(w => w.Contains(UnreadSoundSaid));
+    }
+
+    // serves-spec: SPEC-001#I91 - one part at a time, as the Split screen's selection and a Bulk Cut row ask.
+    [Trait("serves-spec", "SPEC-001")]
+    [SkippableTheory]
+    [InlineData(".mp4")]
+    [InlineData(".mkv")]
+    [InlineData(".mov")]
+    public async Task EachSelectedPartOfSuchAVideo_IsWrittenWithoutThatSound(string extension)
+    {
+        RequireBinaries();
+        var source = await SpatialAsync(extension);
+        var parts = new List<string>();
+
+        for (var part = 1; part <= 3; part++)
+        {
+            var result = await Engine().SplitAsync(new SplitRequest(
+                source, Cuts, In("out" + part), SelectedSegmentIndices: new[] { part }));
+
+            result.Warnings.Should().ContainSingle(w => w.Contains(UnreadSoundSaid));
+            parts.Add(result.Segments.Single().Path);
+        }
+
+        await AssertPictureAndReadableSoundAsync(source, parts);
+    }
+
+    // serves-spec: SPEC-001#I91 - the sound left out is the unread one, wherever it stands.
+    [Trait("serves-spec", "SPEC-001")]
+    [SkippableFact]
+    public async Task AnUnreadSoundStoredAheadOfTheReadableOne_IsTheOneLeftOut()
+    {
+        RequireBinaries();
+        var source = await SpatialAsync(".mp4", unread: 0);
+
+        var result = await Engine().SplitAsync(new SplitRequest(source, Cuts, In("out")));
+
+        await AssertPictureAndReadableSoundAsync(source, result.Segments.Select(s => s.Path).ToList(), sound: "a:1");
+        result.Warnings.Should().ContainSingle(w => w.Contains(UnreadSoundSaid));
+    }
+
+    // serves-spec: SPEC-001#I91 / SPEC-001#I82 - a part that takes its subtitle from the side file maps picture and sound by their
+    // own places, among which the unread sound is not.
+    [Trait("serves-spec", "SPEC-001")]
+    [SkippableTheory]
+    [InlineData(0)]
+    [InlineData(1)]
+    public async Task APartThatTakesItsSubtitleFromTheSideFile_LeavesTheSoundOutToo(int unread)
+    {
+        RequireBinaries();
+        var source = await SpatialAsync(".mp4", unread, subtitle: true);
+        var runner = new RecordingRunner(new FfmpegRunner(Locator()));
+
+        var result = await Engine(runner).SplitAsync(new SplitRequest(
+            source, Cuts, In("out"), SelectedSegmentIndices: new[] { 1, 2 }));
+
+        runner.Runs.Should().HaveCount(3, "one side file and two parts");
+        runner.ExitCodes.Should().OnlyContain(code => code == 0);
+        runner.Runs.Skip(1).Should().OnlyContain(run => run.Count(token => token == "-i") == 2);
+        foreach (var part in result.Segments)
+        {
+            (await KindsAsync(part.Path)).Should().BeEquivalentTo(new[] { "video", "audio", "subtitle" }, part.Path);
+        }
+
+        // The two parts end before the file does: together they hold its first pictures and readable sound, packet for packet.
+        foreach (var (from, to) in new[] { ("V:0", "V:0"), (unread == 0 ? "a:1" : "a:0", "a:0") })
+        {
+            var written = new List<string>();
+            foreach (var part in result.Segments)
+            {
+                written.AddRange(await HashesAsync(part.Path, to));
+            }
+
+            var wanted = await HashesAsync(source, from);
+            written.Should().HaveCountGreaterThan(wanted.Count / 2, from);
+            written.Should().Equal(wanted.Take(written.Count), from);
+        }
+
+        result.Warnings.Should().ContainSingle(w => w.Contains(UnreadSoundSaid));
+    }
+
+    // serves-spec: SPEC-001#I91 / SPEC-002 - a Bulk Cut row, Lossless and Exact. Exact cut refuses the sound's unknown codec, so
+    // the row is cut lossless and says both.
+    [Trait("serves-spec", "SPEC-001")]
+    [SkippableTheory]
+    [InlineData(CutPrecision.Lossless)]
+    [InlineData(CutPrecision.Exact)]
+    public async Task ABulkCutRowOfSuchAVideo_IsDoneWithoutThatSound(CutPrecision precision)
+    {
+        RequireBinaries();
+        var source = await SpatialAsync(".mp4");
+        var probe = new MediaProbe(new FfprobeRunner(Locator()));
+        var batch = new BulkTrimEngine(
+            Engine(), new KeptMiddleRequestBuilder(probe), new DriveInfoDiskSpaceProbe(),
+            new SmartCutEngine(new FfmpegRunner(Locator()), probe), new KeepOriginalBackupDisposer());
+
+        var outcome = await batch.RunAsync(
+            new[] { new BulkTrimItem(source, TimeSpan.FromSeconds(3), TimeSpan.FromSeconds(9), In("kept.mp4")) },
+            new BulkTrimOptions(Precision: precision));
+
+        var row = outcome.Items.Single();
+        row.Outcome.Should().Be(ItemOutcome.Done, row.Error?.FullText);
+        (await KindsAsync(row.OutputPath!)).Should().BeEquivalentTo(new[] { "video", "audio" }, row.OutputPath);
+        row.Warnings.Should().ContainSingle(w => w.Contains(UnreadSoundSaid));
+        row.Warnings.Any(w => w.Contains("this kind of sound")).Should().Be(precision == CutPrecision.Exact);
+    }
+
+    // serves-spec: SPEC-001#I91 - a video with no other sound keeps it, and is not split without its sound: QuickTime writes it as
+    // before, and nothing is said of it.
+    [Trait("serves-spec", "SPEC-001")]
+    [SkippableFact]
+    public async Task AVideoWhoseOnlySoundIsOfNoKnownCodec_KeepsIt()
+    {
+        RequireBinaries();
+        var source = await SpatialAsync(".mov", unread: 0, sounds: 1);
+
+        var result = await Engine().SplitAsync(new SplitRequest(source, Cuts, In("out")));
+
+        foreach (var part in result.Segments)
+        {
+            (await KindsAsync(part.Path)).Should().BeEquivalentTo(new[] { "video", "audio" }, part.Path);
+        }
+
+        result.Warnings.Should().NotContain(w => w.Contains(UnreadSoundSaid));
+    }
+
+    // serves-spec: SPEC-001#I91 - into .mp4 or .mkv such a video still fails: leaving its only sound out would lose all of it.
+    [Trait("serves-spec", "SPEC-001")]
+    [SkippableTheory]
+    [InlineData(".mp4")]
+    [InlineData(".mkv")]
+    public async Task AVideoWhoseOnlySoundIsOfNoKnownCodec_IsNotSplitWithoutItsSound(string extension)
+    {
+        RequireBinaries();
+        var source = await SpatialAsync(extension, unread: 0, sounds: 1);
+
+        var split = () => Engine().SplitAsync(new SplitRequest(source, Cuts, In("out")));
+
+        await split.Should().ThrowAsync<SplitException>();
+        Directory.EnumerateFiles(In("out")).Should().BeEmpty();
+    }
+
+    /// <summary>
+    /// 12 s of picture and two sounds written by <paramref name="sound"/>, whose WAVE format tag is <paramref name="tag"/>; the
+    /// second's is then changed to one no codec has (an AVI's or an ASF file's header).
+    /// </summary>
+    private async Task<string> WaveSoundUnknownAsync(string extension, string video, string sound, ushort tag)
+    {
+        var path = In("wave-source" + extension);
+        await MakeAsync(FfmpegArgs.ForFfmpeg().Raw("-y", "-loglevel", "error")
+            .Raw("-f", "lavfi", "-i", "testsrc2=duration=12:size=320x240:rate=30")
+            .Raw("-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=12")
+            .Raw("-map", "0:v", "-map", "1:a", "-map", "1:a", "-c:v", video, "-g", "60", "-c:a", sound)
+            .Output(path));
+
+        var bytes = await File.ReadAllBytesAsync(path);
+        var format = new byte[8]; // the tag, one channel, 48000 Hz
+        BinaryPrimitives.WriteUInt16LittleEndian(format, tag);
+        BinaryPrimitives.WriteUInt16LittleEndian(format.AsSpan(2), 1);
+        BinaryPrimitives.WriteUInt32LittleEndian(format.AsSpan(4), 48000);
+        var found = Enumerable.Range(0, bytes.Length - format.Length)
+            .Where(i => bytes.AsSpan(i, format.Length).SequenceEqual(format))
+            .ToList();
+        found.Should().HaveCount(2, "one format for each sound");
+        BinaryPrimitives.WriteUInt16LittleEndian(bytes.AsSpan(found[1]), 0x4d12);
+        await File.WriteAllBytesAsync(path, bytes);
+
+        var info = (await new MediaProbe(new FfprobeRunner(Locator())).ProbeAsync(path))
+            .Should().BeOfType<ProbeResult.ProbeSucceeded>().Subject.Info;
+        info.AudioStreams.Select(a => a.CodecName).Should().Equal(new[] { sound, "unknown" }, "precondition");
+        return path;
+    }
+
+    private static async Task<string?> SecondSoundTagAsync(string path) =>
+        (await new MediaProbe(new FfprobeRunner(Locator())).ProbeAsync(path))
+            .Should().BeOfType<ProbeResult.ProbeSucceeded>().Subject.Info.AudioStreams[1].CodecTag;
+
+    // serves-spec: SPEC-001#I91 - T-441 review: ffmpeg copies an AVI's or an ASF file's sound it has no codec for into a file of
+    // the same kind, format and all, so it is kept there as before.
+    [Trait("serves-spec", "SPEC-001")]
+    [SkippableTheory]
+    [InlineData(".avi", "mpeg4", "mp2", 0x0050)]
+    [InlineData(".wmv", "wmv2", "wmav2", 0x0161)]
+    public async Task ASoundOfNoKnownCodecThatFfmpegCopiesWhole_IsKept(string extension, string video, string sound, int tag)
+    {
+        RequireBinaries();
+        var source = await WaveSoundUnknownAsync(extension, video, sound, (ushort)tag);
+
+        var all = await Engine().SplitAsync(new SplitRequest(source, Cuts, In("out")));
+        var second = await Engine().SplitAsync(new SplitRequest(source, Cuts, In("out2"), SelectedSegmentIndices: new[] { 2 }));
+
+        var named = await SecondSoundTagAsync(source);
+        foreach (var part in all.Segments.Concat(second.Segments))
+        {
+            (await KindsAsync(part.Path)).Should().BeEquivalentTo(new[] { "video", "audio", "audio" }, part.Path);
+            (await HashesAsync(part.Path, "a:1")).Should().NotBeEmpty(part.Path);
+            (await SecondSoundTagAsync(part.Path)).Should().Be(named, part.Path);
+        }
+
+        var written = new List<string>();
+        foreach (var part in all.Segments)
+        {
+            written.AddRange(await HashesAsync(part.Path, "a:1"));
+        }
+
+        written.Should().Equal(await HashesAsync(source, "a:1"), "every packet of the sound no codec is known for");
+        all.Warnings.Concat(second.Warnings).Should().NotContain(w => w.Contains(UnreadSoundSaid));
+    }
+
+    // serves-spec: SPEC-001#I91 - T-441 review: QuickTime keeps a sound of another unknown codec as before; only apac, whose
+    // decoder setup its writer loses, is left out of a .mov.
+    [Trait("serves-spec", "SPEC-001")]
+    [SkippableFact]
+    public async Task AMovKeepsAnUnknownSoundThatIsNotSpatialAudio()
+    {
+        RequireBinaries();
+        var path = In("ulaw-source.mov");
+        await MakeAsync(FfmpegArgs.ForFfmpeg().Raw("-y", "-loglevel", "error")
+            .Raw("-f", "lavfi", "-i", "testsrc2=duration=12:size=320x240:rate=30")
+            .Raw("-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=12")
+            .Raw("-map", "0:v", "-map", "1:a", "-map", "1:a", "-c:v", "libx264", "-g", "60", "-keyint_min", "60")
+            .Raw("-sc_threshold", "0", "-pix_fmt", "yuv420p", "-c:a:0", "aac", "-c:a:1", "pcm_mulaw")
+            .Output(path));
+        var bytes = await File.ReadAllBytesAsync(path);
+        var entry = Enumerable.Range(0, bytes.Length - 20)
+            .Single(i => bytes.AsSpan(i, 4).SequenceEqual("stsd"u8) && bytes.AsSpan(i + 16, 4).SequenceEqual("ulaw"u8));
+        "zzzz"u8.CopyTo(bytes.AsSpan(entry + 16));
+        await File.WriteAllBytesAsync(path, bytes);
+
+        var result = await Engine().SplitAsync(new SplitRequest(path, Cuts, In("out")));
+
+        foreach (var part in result.Segments)
+        {
+            (await KindsAsync(part.Path)).Should().BeEquivalentTo(new[] { "video", "audio", "audio" }, part.Path);
+        }
+
+        result.Warnings.Should().NotContain(w => w.Contains(UnreadSoundSaid));
     }
 
     private sealed class RecordingRunner : IFfmpegRunner

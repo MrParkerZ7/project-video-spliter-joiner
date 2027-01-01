@@ -242,6 +242,12 @@ public sealed class SplitEngine : ISplitEngine
                 warnings.Add(SplitArgsBuilder.IsQuickTimeName(extension) ? MetadataTracksWarning : DataTracksWarning);
             }
 
+            // T-441 (SPEC-001 I91): a sound of no known codec that the part cannot take.
+            if (SplitArgsBuilder.LeftOutSounds(ok.Info, extension).Count > 0)
+            {
+                warnings.Add(UnreadSoundWarning);
+            }
+
             var hidden = HiddenIn(req, ok.Info, copyStart, edges, selected, plan.Segments.Count, warnings);
             // T-371: the muxer starts a part at its keyframe's place in the file, after sound shown up to one lag later, so a set with a
             // cut that lags is written one run a part, when every part's seek can be settled first. T-372: so is a set with a cut whose
@@ -589,7 +595,7 @@ public sealed class SplitEngine : ISplitEngine
         var args = SplitArgsBuilder.SegmentMuxer(
             FfmpegInputPath(req), segmentTimes, tempPattern, delta, hidden.KeepStart, segmentFrames,
             hidden.Until is { } until ? until - info.StartTime : null, info.PictureOrdinal, clockStep,
-            SplitArgsBuilder.LeftOutTracks(info, ext));
+            SplitArgsBuilder.LeftOutTracks(info, ext), SplitArgsBuilder.LeftOutSounds(info, ext));
         AssertCopyInvariant(args);
 
         // T-069: the muxer stays a SINGLE ffmpeg pass. The runner reports one monotonic overall
@@ -721,9 +727,10 @@ public sealed class SplitEngine : ISplitEngine
         // Only when picture and sound come first: a part takes them, then the side file's tracks, and keeps the source's order.
         var pictureAndSound = info.VideoStreams.Where(v => !v.IsCoverPicture).Concat(info.AudioStreams).Select(s => s.Index).Order().ToList();
         var leftOut = SplitArgsBuilder.LeftOutTracks(info, ext); // T-391: they are no reason for a side file
+        var unheard = SplitArgsBuilder.LeftOutSounds(info, ext); // T-441: a part takes no such sound, from either input
         var side = info.ExtraStreams > leftOut.Count && TakesSeekRoute(req, info, keyframes) && selected.Count(s => !s.IsFinalPart) >= 2
             && pictureAndSound.Count > 0 && pictureAndSound[^1] == pictureAndSound.Count - 1
-            ? await WriteSideStreamsAsync(req, info, pictureAndSound, tempDir, ext, ct).ConfigureAwait(false)
+            ? await WriteSideStreamsAsync(req, info, pictureAndSound.Except(unheard).ToList(), tempDir, ext, ct).ConfigureAwait(false)
             : null;
 
         for (var i = 0; i < selected.Count; i++)
@@ -778,13 +785,14 @@ public sealed class SplitEngine : ISplitEngine
                 }
                 args = SplitArgsBuilder.PerSegment(
                     FfmpegInputPath(req), planned.SnappedStart, end, sourceStartTime, tempFile, anchor, lead, hidden.KeepStart, until,
-                    info.PictureOrdinal, clockStep, afterALongStill, leftOut);
+                    info.PictureOrdinal, clockStep, afterALongStill, leftOut, unheard);
             }
 
             if (SplitArgsBuilder.IsAsfContainer(info.Container) && keyframes.Count > 0 && sel.OneBasedIndex > 1)
             {
                 var seekFrom = await AsfSeekFromAsync(req.InputPath, info, planned.SnappedStart, ct).ConfigureAwait(false);
-                args = SplitArgsBuilder.PerSegmentFromBefore(FfmpegInputPath(req), planned.SnappedStart, end, sourceStartTime, tempFile, seekFrom);
+                args = SplitArgsBuilder.PerSegmentFromBefore(
+                    FfmpegInputPath(req), planned.SnappedStart, end, sourceStartTime, tempFile, seekFrom, unheard);
             }
 
             AssertCopyInvariant(args);
@@ -821,7 +829,7 @@ public sealed class SplitEngine : ISplitEngine
             {
                 args = SplitArgsBuilder.PerSegment(
                     FfmpegInputPath(req), planned.SnappedStart, end, sourceStartTime, tempFile, until: until, pictureOrdinal: info.PictureOrdinal,
-                    clockStep: clockStep, leftOut: leftOut);
+                    clockStep: clockStep, leftOut: leftOut, unheard: unheard);
                 AssertCopyInvariant(args);
                 result = await _runner.RunAsync(args, reportedDuration, runProgress, ct).ConfigureAwait(false);
                 ThrowIfFailed(result, args);
@@ -958,6 +966,9 @@ public sealed class SplitEngine : ISplitEngine
     private const string MetadataTracksWarning = "The video's camera metadata tracks were not copied.";
 
     private const string FirstPartTimecodeWarning = "Only part 1 has the video's timecode.";
+
+    private const string UnreadSoundWarning =
+        "A sound track that cannot be read (such as an iPhone's Spatial Audio) was not copied.";
 
     private const string UncheckedSetWarning = "Some pictures or sound beside a cut may be missing: the video could not be checked.";
 
@@ -1134,7 +1145,8 @@ public sealed class SplitEngine : ISplitEngine
         return SplitArgsBuilder.PerSegmentSeek(
             FfmpegInputPath(req), start, aim, end, keepEnd, info.StartTime, tempFile, info.VideoStreams[0].TimeBase, until,
             clampEarlyCues: info.ExtraStreams > 0, side, info.PictureOrdinal,
-            SplitArgsBuilder.LeftOutTracks(info, GetOutputExtension(req)));
+            SplitArgsBuilder.LeftOutTracks(info, GetOutputExtension(req)),
+            SplitArgsBuilder.LeftOutSounds(info, GetOutputExtension(req)));
     }
 
     /// <summary>

@@ -59,6 +59,8 @@ public static class SplitArgsBuilder
     /// <see cref="ClockStepToAllow"/>: how far the source's decoding time may step before ffmpeg takes its clock for broken, or null for
     /// ffmpeg's own limit (T-376).
     /// </param>
+    /// <param name="leftOut">The data tracks the part's name cannot be written with (<see cref="LeftOutTracks"/>, T-391).</param>
+    /// <param name="unheard">The sounds the part is written without (<see cref="LeftOutSounds"/>, T-441).</param>
     public static FfmpegArgs SegmentMuxer(
         string inputPath,
         IReadOnlyList<TimeSpan> interiorSnappedCuts,
@@ -69,7 +71,8 @@ public static class SplitArgsBuilder
         TimeSpan? until = null,
         int pictureOrdinal = 0,
         TimeSpan? clockStep = null,
-        IReadOnlyList<int>? leftOut = null)
+        IReadOnlyList<int>? leftOut = null,
+        IReadOnlyList<int>? unheard = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(inputPath);
         ArgumentNullException.ThrowIfNull(interiorSnappedCuts);
@@ -90,6 +93,7 @@ public static class SplitArgsBuilder
             .Input(inputPath)
             .Raw("-map", "0");
         LeaveOut(args, leftOut);
+        LeaveOut(args, unheard);
         args.Raw("-c", "copy")
             .Raw("-f", "segment");
         if (NeedsNoTimecodeTrack(leftOut, outputPattern))
@@ -214,7 +218,8 @@ public static class SplitArgsBuilder
         int pictureOrdinal = 0,
         TimeSpan? clockStep = null,
         bool dropBeforeStart = false,
-        IReadOnlyList<int>? leftOut = null)
+        IReadOnlyList<int>? leftOut = null,
+        IReadOnlyList<int>? unheard = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(inputPath);
         ArgumentException.ThrowIfNullOrWhiteSpace(outputPath);
@@ -265,6 +270,7 @@ public static class SplitArgsBuilder
 
         args.Raw("-map", "0");
         LeaveOut(args, leftOut);
+        LeaveOut(args, unheard);
         args.Raw("-c", "copy");
         if (dropBeforeStart)
         {
@@ -319,7 +325,8 @@ public static class SplitArgsBuilder
         bool clampEarlyCues = false,
         SideStreams? side = null,
         int pictureOrdinal = 0,
-        IReadOnlyList<int>? leftOut = null)
+        IReadOnlyList<int>? leftOut = null,
+        IReadOnlyList<int>? unheard = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(inputPath);
         ArgumentException.ThrowIfNullOrWhiteSpace(outputPath);
@@ -410,6 +417,7 @@ public static class SplitArgsBuilder
         {
             args.Raw("-map", "0");
             LeaveOut(args, leftOut);
+            LeaveOut(args, unheard);
         }
         else
         {
@@ -474,6 +482,33 @@ public static class SplitArgsBuilder
             .ToList();
     }
 
+    /// <summary>
+    /// T-441 (SPEC-001 I91): the places of the sounds of no known codec that a part named <paramref name="extension"/> is written
+    /// without: those of <see cref="MediaInfo.UnreadSoundsBesideReadable"/>, unless ffmpeg copies them there whole without
+    /// knowing them. It does from an AVI or ASF file into <c>.avi</c>, <c>.wmv</c> or <c>.asf</c>, which describe a sound alike,
+    /// format tag and setup with it, and from a QuickTime or MP4 file into <c>.mov</c>, all but Apple's <c>apac</c>, whose
+    /// decoder setup is lost there. Into <c>.mp4</c> or <c>.mkv</c> the writer refuses such a sound.
+    /// </summary>
+    internal static IReadOnlyList<int> LeftOutSounds(MediaInfo info, string extension)
+    {
+        ArgumentNullException.ThrowIfNull(info);
+
+        bool Named(string name) => string.Equals(extension, name, StringComparison.OrdinalIgnoreCase);
+
+        var unread = info.UnreadSoundsBesideReadable;
+        if ((IsAviContainer(info.Container) || IsAsfContainer(info.Container)) && (Named(".avi") || Named(".wmv") || Named(".asf")))
+        {
+            return Array.Empty<int>();
+        }
+
+        return IsQuickTimeName(extension) && IsMovContainer(info.Container)
+            ? unread.Where(i => info.AudioStreams.Any(a => a.Index == i && IsSpatialAudio(a))).ToList()
+            : unread;
+    }
+
+    /// <summary>True for a sound tagged <c>apac</c>: Apple's Spatial Audio.</summary>
+    private static bool IsSpatialAudio(StreamInfo sound) => string.Equals(sound.CodecTag, "apac", StringComparison.OrdinalIgnoreCase);
+
     /// <summary>True for a track tagged <c>tmcd</c>.</summary>
     internal static bool IsTimecodeTrack(StreamInfo track) => string.Equals(track.CodecTag, "tmcd", StringComparison.OrdinalIgnoreCase);
 
@@ -487,7 +522,9 @@ public static class SplitArgsBuilder
     /// <summary>The names ffmpeg writes with an MP4-family writer, which makes a timecode track from a picture's tag.</summary>
     private static readonly string[] Mp4Writers = { ".mp4", ".m4v", ".3gp", ".3g2", ".f4v" };
 
-    /// <summary>Takes the tracks of <see cref="LeftOutTracks"/> back out of a <c>-map 0</c>.</summary>
+    /// <summary>
+    /// Takes the tracks of <see cref="LeftOutTracks"/>, or the sounds of <see cref="LeftOutSounds"/>, back out of a <c>-map 0</c>.
+    /// </summary>
     private static void LeaveOut(FfmpegArgs args, IReadOnlyList<int>? leftOut)
     {
         foreach (var index in leftOut ?? Array.Empty<int>())
@@ -592,7 +629,8 @@ public static class SplitArgsBuilder
         TimeSpan? end,
         TimeSpan sourceStartTime,
         string outputPath,
-        TimeSpan? seekFrom)
+        TimeSpan? seekFrom,
+        IReadOnlyList<int>? unheard = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(inputPath);
         ArgumentException.ThrowIfNullOrWhiteSpace(outputPath);
@@ -612,8 +650,9 @@ public static class SplitArgsBuilder
             args.Raw("-to", SplitPlanner.ToFfmpegSeconds(e - start));
         }
 
+        args.Raw("-map", "0");
+        LeaveOut(args, unheard);
         return args
-            .Raw("-map", "0")
             .Raw("-c", "copy")
             .Raw("-avoid_negative_ts", "make_zero")
             .Output(outputPath);

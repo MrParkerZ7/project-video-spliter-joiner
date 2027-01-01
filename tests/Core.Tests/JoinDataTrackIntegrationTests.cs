@@ -874,7 +874,7 @@ public sealed class JoinDataTrackIntegrationTests : IDisposable
             .Raw("-map", "0:v", "-map", "0:a", "-map", "0:a", "-c", "copy", "-timecode", $"0{hour}:00:00:00")
             .Output(path));
         TurnIntoMetadataTrack(path);
-        TurnSecondSoundIntoSpatial(path);
+        TurnSoundIntoSpatial(path);
 
         var info = (await new MediaProbe(new FfprobeRunner(Locator())).ProbeAsync(path))
             .Should().BeOfType<ProbeResult.ProbeSucceeded>().Subject.Info;
@@ -882,15 +882,18 @@ public sealed class JoinDataTrackIntegrationTests : IDisposable
         return path;
     }
 
-    /// <summary>The second sound's sample entry renamed, and its decoder setup with it: ffmpeg reads AAC from the setup whatever the name.</summary>
-    private static void TurnSecondSoundIntoSpatial(string path)
+    /// <summary>
+    /// One sound's sample entry renamed (the second's, unless <paramref name="sound"/> says another), and its decoder setup with it:
+    /// ffmpeg reads AAC from the setup whatever the name.
+    /// </summary>
+    internal static void TurnSoundIntoSpatial(string path, int sound = 1)
     {
         var bytes = File.ReadAllBytes(path);
         var entries = Enumerable.Range(0, bytes.Length - 20)
             .Where(i => Encoding.ASCII.GetString(bytes, i, 4) == "stsd" && Encoding.ASCII.GetString(bytes, i + 16, 4) == "mp4a")
             .ToList();
-        entries.Should().HaveCount(2, "the two sounds");
-        var at = entries[1];
+        entries.Count.Should().BeGreaterThan(sound, "the file has that many sounds");
+        var at = entries[sound];
         Encoding.ASCII.GetBytes("apac").CopyTo(bytes, at + 16);
         var setup = bytes.AsSpan(at).IndexOf("esds"u8);
         setup.Should().BeInRange(0, 120, "the entry's own decoder setup");

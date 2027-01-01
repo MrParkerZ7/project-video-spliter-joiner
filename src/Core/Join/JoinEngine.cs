@@ -657,7 +657,7 @@ public sealed class JoinEngine : IJoinEngine
     /// (<see cref="CompatChecker.KnownDataTracksOutOfPlace"/>).</para>
     ///
     /// <para><b>A sound of no known codec (T-406)</b> of clip 1's is not copied where clip 1 also has a sound ffmpeg can read
-    /// (<see cref="CompatChecker.SoundsLeftOut"/>); the readable pictures and sounds of the later clips must then sit where clip
+    /// (<see cref="MediaInfo.UnreadSoundsBesideReadable"/>); the readable pictures and sounds of the later clips must then sit where clip
     /// 1's do. Where a later clip has a sound past clip 1's last track, clip 1's tracks alone are mapped. Every clip whose sound
     /// is not copied is named.</para>
     ///
@@ -676,7 +676,7 @@ public sealed class JoinEngine : IJoinEngine
             }
         }
 
-        var unheard = CompatChecker.SoundsLeftOut(first);
+        var unheard = first.UnreadSoundsBesideReadable;
         var spares = CompatChecker.SpareTracksCollide(clips);
         var misplaced = new List<int>();
         var stray = new List<int>();
@@ -780,12 +780,12 @@ public sealed class JoinEngine : IJoinEngine
         // T-406: the clips whose sound is not in the result. Clip 1's unread one counts only where it is left out; a later
         // clip's never reaches a track that is copied (CompatChecker refuses it there).
         var unread = Enumerable.Range(0, clips.Count)
-            .Where(i => i == 0 ? unheard.Count > 0 : clips[i].AudioStreams.Any(CompatChecker.IsUnreadSound))
+            .Where(i => i == 0 ? unheard.Count > 0 : clips[i].AudioStreams.Any(MediaInfo.IsUnreadSound))
             .Select(i => i + 1)
             .ToList();
         var further = Enumerable.Range(1, clips.Count - 1) // one entry a sound, by its clip
             .SelectMany(i => clips[i].AudioStreams
-                .Where(a => own is not null && !CompatChecker.IsUnreadSound(a) && !own.Contains(a.Index))
+                .Where(a => own is not null && !MediaInfo.IsUnreadSound(a) && !own.Contains(a.Index))
                 .Select(_ => i + 1))
             .ToList();
         return new DataTracks(
@@ -863,7 +863,7 @@ public sealed class JoinEngine : IJoinEngine
     /// </summary>
     private static IEnumerable<(int Index, bool Picture)> PicturesAndSound(MediaInfo info, bool readableOnly) =>
         info.VideoStreams.Where(v => !v.IsCoverPicture).Select(v => (v.Index, Picture: true))
-            .Concat(info.AudioStreams.Where(a => !readableOnly || !CompatChecker.IsUnreadSound(a))
+            .Concat(info.AudioStreams.Where(a => !readableOnly || !MediaInfo.IsUnreadSound(a))
                 .Select(a => (a.Index, Picture: false)))
             .OrderBy(track => track.Index);
 
