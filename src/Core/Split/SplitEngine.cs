@@ -237,9 +237,16 @@ public sealed class SplitEngine : ISplitEngine
             var warnings = new List<string>(plan.Warnings.Concat(pieceWarnings));
             // T-391 (SPEC-001 I88): said once, whichever path writes the parts.
             var extension = GetOutputExtension(req);
-            if (SplitArgsBuilder.LeftOutTracks(ok.Info, extension).Count > 0)
+            // T-444 (SPEC-001 I92): a DVD's navigation track is among them, and is said in its own words.
+            var navigation = SplitArgsBuilder.LeftOutNavigation(ok.Info, extension).Count;
+            if (SplitArgsBuilder.LeftOutTracks(ok.Info, extension).Count > navigation)
             {
                 warnings.Add(SplitArgsBuilder.IsQuickTimeName(extension) ? MetadataTracksWarning : DataTracksWarning);
+            }
+
+            if (navigation > 0)
+            {
+                warnings.Add(SplitArgsBuilder.NavigationNote);
             }
 
             // T-441 (SPEC-001 I91): a sound of no known codec that the part cannot take.

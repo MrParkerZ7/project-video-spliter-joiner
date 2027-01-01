@@ -225,7 +225,17 @@ public sealed class JoinEngine : IJoinEngine
         {
             // T-353: a data track of no known codec is left out, and so is a track of clip 1's that a later clip's would be written
             // into; refused where that would take sound, picture or subtitles with it.
-            var data = DataTracksOf(clips);
+            var data = DataTracksOf(clips, Path.GetExtension(outFull));
+
+            // T-444: a DVD's LPCM sound and subtitles go into few kinds of file, and some others take them as data nothing reads.
+            // Asked ahead of the data track below, whose names would lose them.
+            if (data.Refusal is null && DvdTrackRefusal(clips[0], data.OwnTracks, outFull) is { } disc)
+            {
+                return JoinResult.Refused(CompatReport.Incompatible(new[]
+                {
+                    new Mismatch("dvd_track", disc),
+                }));
+            }
 
             // T-443: a data track ffmpeg knows (a GoPro's gpmd) that the join would copy stops ffmpeg in a kind of file that takes
             // none. Asked ahead of the MP4 subtitle below: the names given here keep both.
@@ -306,7 +316,9 @@ public sealed class JoinEngine : IJoinEngine
 
             var args = JoinArgsBuilder.ConcatCopy(
                 listFile, tempOut, data.IgnoreUnknown, data.OwnTracks, starts.KeepsTimes, joints.Repeated, joints.PictureOrdinal,
-                joints.Hidden, inFile ? filterFile : null, keepLeading: starts.OpensAt is not null);
+                joints.Hidden, inFile ? filterFile : null, keepLeading: starts.OpensAt is not null,
+                // T-444 (SPEC-003 I54): a program stream states a presentation time for some of its packets only.
+                workOutTimes: req.InputPaths.Any(ProgramStream.Is));
 
             // Enforce the copy invariant at runtime, not just in tests.
             if (!JoinArgsBuilder.SatisfiesCopyInvariant(args.ToList()))
@@ -386,7 +398,8 @@ public sealed class JoinEngine : IJoinEngine
                 {
                     ShortNote(shortClips), drift, StartLeftOutNote(starts.StartLeftOut), HiddenStartNote(hiding), PiecesNote(ends.Pieced),
                     MidGroupNote(midGroup), DataTrackNote(data.Dropped), UnreadSoundNote(data.UnreadSounds),
-                    FurtherSoundNote(data.FurtherSounds), data.LeftOut, SpareTracksNote(data.SparesLeft), ChapterNote(clips), warning,
+                    FurtherSoundNote(data.FurtherSounds), data.LeftOut, SpareTracksNote(data.SparesLeft), ChapterNote(clips),
+                    data.Navigation ? SplitArgsBuilder.NavigationNote : null, warning,
                 }
                 .Where(n => n is not null)
                 .ToList();
@@ -603,7 +616,7 @@ public sealed class JoinEngine : IJoinEngine
         var mapped = CompatChecker.TrackCount(clips[0]);
         var refused = clips.Any(c => c.OtherTracks?.Any(t =>
             t.Index < mapped
-            && ((t.Type == "data" && t.CodecName != "unknown" && !CompatChecker.IsChapterTrack(t))
+            && ((t.Type == "data" && t.CodecName != "unknown" && !CompatChecker.IsChapterTrack(t) && !SplitArgsBuilder.IsDvdNavigation(t))
                 || t.CodecName == "mov_text")) == true);
         return refused
             ? " To keep it in step, save the clips again without their subtitle and data tracks, and join them into an .mkv."
@@ -681,8 +694,12 @@ public sealed class JoinEngine : IJoinEngine
     ///
     /// <para><b>Chapter tracks (T-404)</b> are never mapped, in any clip set: clip 1's are taken out of its tracks, and one a
     /// later clip has past them would be taken into the output while ffmpeg reads ahead, so clip 1's alone are mapped then.</para>
+    ///
+    /// <para><b>A DVD's navigation track (T-444)</b> of clip 1's is not mapped where the output's writer refuses it
+    /// (<see cref="SplitArgsBuilder.LeftOutNavigation"/>), unless that writer takes no DVD picture either: there the data
+    /// refusal of T-443 names the output that works.</para>
     /// </summary>
-    private static DataTracks DataTracksOf(IReadOnlyList<MediaInfo> clips)
+    private static DataTracks DataTracksOf(IReadOnlyList<MediaInfo> clips, string extension)
     {
         var first = clips[0];
         var dropped = new List<int>();
@@ -769,6 +786,7 @@ public sealed class JoinEngine : IJoinEngine
         }
 
         var chapters = CompatChecker.ChapterTracks(first);
+        var navigation = TakesNoDvdPicture(extension) ? Array.Empty<int>() : SplitArgsBuilder.LeftOutNavigation(first, extension);
         var tracksOfFirst = CompatChecker.TrackCount(first);
         var chapterLeftOut = chapters.Count > 0
             || clips.Skip(1).Any(later => CompatChecker.ChapterTracks(later).Any(at => at >= tracksOfFirst));
@@ -788,8 +806,9 @@ public sealed class JoinEngine : IJoinEngine
 
         // Null copies every track ffmpeg finds, as ever.
         var own = spares || leftOut.Count > 0 || chapterLeftOut || unheard.Count > 0 || spareSound || spareOther || spareData.Count > 0
+                || navigation.Count > 0
             ? Enumerable.Range(0, tracksOfFirst)
-                .Where(at => !leftOut.ContainsKey(at) && !chapters.Contains(at) && !unheard.Contains(at)
+                .Where(at => !leftOut.ContainsKey(at) && !chapters.Contains(at) && !unheard.Contains(at) && !navigation.Contains(at)
                     && (!ignore || first.UnreadableExtras?.Any(t => t.Index == at) != true))
                 .ToList()
             : null;
@@ -822,7 +841,7 @@ public sealed class JoinEngine : IJoinEngine
         var named = LeftOutNote(intruders.ToList(), leftOut.Values.Count(kind => kind == CompatChecker.TrackKind.Data), dataOfFirst);
         return new DataTracks(
             ignore, dropped.Distinct().Order().ToList(), refusal, own, named, sparesLeft, unread, further,
-            ReadLengths(clips));
+            ReadLengths(clips), navigation.Count > 0);
     }
 
     /// <summary>T-406: what a join says of the sounds it could not read, by the clips that hold them.</summary>
@@ -879,6 +898,37 @@ public sealed class JoinEngine : IJoinEngine
     private static bool TakesNoDataTrack(string outputPath) =>
         Path.GetExtension(outputPath).ToLowerInvariant() is
             ".mkv" or ".mka" or ".m4v" or ".m4a" or ".m4b" or ".3gp" or ".3g2" or ".f4v" or ".flv" or ".m2ts";
+
+    /// <summary>
+    /// T-444: an output name whose writer takes no MPEG-1 or MPEG-2 video, which is all a DVD holds (measured with the bundled
+    /// build).
+    /// </summary>
+    private static bool TakesNoDvdPicture(string extension) =>
+        extension.ToLowerInvariant() is ".m4v" or ".m4a" or ".m4b" or ".3gp" or ".3g2" or ".f4v" or ".flv";
+
+    /// <summary>
+    /// T-444 (SPEC-003 I55): why a DVD's LPCM sound or subtitles that the join would copy are refused for this output, and the
+    /// names that keep them; null where nothing is in the way. LPCM (<c>pcm_dvd</c>) is read back only from a program stream:
+    /// a transport stream's writer takes it as data, and the others fail. Subtitles are asked about for a program stream
+    /// source only: it keeps them into <c>.mp4</c>, Matroska and NUT too, and a transport stream takes them as data.
+    /// </summary>
+    private static string? DvdTrackRefusal(MediaInfo first, IReadOnlyList<int>? mapped, string outFull)
+    {
+        var extension = Path.GetExtension(outFull).ToLowerInvariant();
+        var programStream = extension is ".vob" or ".mpg" or ".mpeg" or ".dvd";
+        bool Copied(StreamInfo track) => mapped is null || mapped.Contains(track.Index);
+        var sound = !programStream && first.AudioStreams.Any(a => a.CodecName == "pcm_dvd" && Copied(a));
+        var subtitles = !programStream && first.Container == "mpeg" && extension is not (".mp4" or ".mkv" or ".mka" or ".nut")
+            && first.OtherTracks?.Any(t => t.CodecName == "dvd_subtitle" && Copied(t)) == true;
+        if (!sound && !subtitles)
+        {
+            return null;
+        }
+
+        var held = !subtitles ? "DVD LPCM sound" : sound ? "DVD LPCM sound and DVD subtitles" : "DVD subtitles";
+        return $"Clip 1 has {held}, which a file ending in {extension} cannot hold. To join: give the output a name ending in "
+            + (sound ? ".vob or .mpg." : ".mp4, .mkv or .vob.");
+    }
 
     /// <summary>
     /// T-443: how many data tracks ffmpeg knows the join would copy: those of clip 1's that <paramref name="mapped"/> holds (null
@@ -969,10 +1019,11 @@ public sealed class JoinEngine : IJoinEngine
     /// <param name="UnreadSounds">The numbers of the clips with a sound of no known codec that is not copied (T-406).</param>
     /// <param name="FurtherSounds">The later clips' readable sounds that are not copied, each by its clip's number (T-406).</param>
     /// <param name="Lengths">One per input: the length read from its packets, null for the header's (T-380).</param>
+    /// <param name="Navigation">True when clip 1's DVD navigation track is not copied (T-444).</param>
     private sealed record DataTracks(
         bool IgnoreUnknown, List<int> Dropped, string? Refusal, IReadOnlyList<int>? OwnTracks,
         string? LeftOut, bool SparesLeft, IReadOnlyList<int> UnreadSounds, IReadOnlyList<int> FurtherSounds,
-        IReadOnlyList<TimeSpan?> Lengths);
+        IReadOnlyList<TimeSpan?> Lengths, bool Navigation);
 
     private static string TrackLayoutRefusal(IReadOnlyList<int> clips, bool dataTracks, bool unreadSound)
     {

@@ -443,6 +443,7 @@ public sealed class JoinViewModelTests
     [Theory]
     [InlineData("mp4_subtitle", "Clip 1 has an MP4 text subtitle")]
     [InlineData("data_track", "Clip 1 has a data track")]
+    [InlineData("dvd_track", "Clip 1 has DVD subtitles")]
     public async Task RunJoin_ATrackTheOutputCannotTake_SuggestsTheWaysNamed(string field, string detail)
     {
         var (vm, engine, _) = Build();

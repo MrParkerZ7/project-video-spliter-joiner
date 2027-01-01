@@ -59,6 +59,30 @@ public sealed class SplitDataTrackArgsTests
         SplitArgsBuilder.LeftOutTracks(Info() with { UnreadableExtras = null }, ".mp4").Should().BeEmpty();
     }
 
+    // serves-spec: SPEC-001#I92 - a DVD's navigation track, which ffmpeg knows, is left out but where the part's writer takes it.
+    [Trait("serves-spec", "SPEC-001")]
+    [Theory]
+    [InlineData(".vob", true)]
+    [InlineData(".VOB", true)]
+    [InlineData(".mpg", true)]
+    [InlineData(".mpeg", true)]
+    [InlineData(".mp4", true)]
+    [InlineData(".mov", true)]
+    [InlineData(".mkv", true)]
+    [InlineData(".m2ts", true)]
+    [InlineData(".ts", false)]
+    [InlineData(".TS", false)]
+    [InlineData(".mts", false)]
+    [InlineData(".m2t", false)]
+    [InlineData(".avi", true)]
+    public void A_dvds_navigation_track_stays_only_where_the_writer_takes_it(string extension, bool leftOut)
+    {
+        var nav = new StreamInfo(0, "dvd_nav_packet", "data", null, null, null, null, null, null);
+        var info = Info() with { OtherTracks = new[] { nav } };
+
+        SplitArgsBuilder.LeftOutTracks(info, extension).Should().Equal(leftOut ? new[] { 0 } : Array.Empty<int>());
+    }
+
     private static readonly int[] Two = { 2 };
 
     private static TimeSpan S(double seconds) => TimeSpan.FromSeconds(seconds);

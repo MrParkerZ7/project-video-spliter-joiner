@@ -627,4 +627,62 @@ public sealed class SplitDataTrackIntegrationTests : IDisposable
             return result;
         }
     }
+
+    /// <summary>12 s of a DVD's <c>.vob</c>: pictures in B-picture order, sound, and the navigation track ahead of them.</summary>
+    private async Task<string> DvdAsync()
+    {
+        var path = In("source.vob");
+        await MakeAsync(FfmpegArgs.ForFfmpeg().Raw("-y", "-loglevel", "error")
+            .Raw("-f", "lavfi", "-i", "testsrc2=duration=12:size=320x240:rate=25")
+            .Raw("-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=12")
+            .Raw("-c:v", "mpeg2video", "-bf", "2", "-g", "25", "-sc_threshold", "1000000000", "-c:a", "ac3", "-f", "dvd").Output(path));
+        JoinDataTrackIntegrationTests.FillNavigationPacks(path);
+        (await KindsAsync(path)).Should().BeEquivalentTo(new[] { "data", "video", "audio" }, "precondition");
+        (await HashesAsync(path, "d")).Should().NotBeEmpty("precondition: the navigation track holds packets");
+        return path;
+    }
+
+    private const string NavigationNote = "The disc's navigation data (its menu and chapter points) was not copied.";
+
+    // serves-spec: SPEC-001#I92 - T-444, the repro, written first: a split of a DVD's .vob failed before anything was written
+    // (ffmpeg's "Invalid media type data for output stream #0").
+    [Trait("serves-spec", "SPEC-001")]
+    [SkippableFact]
+    public async Task ADvdsVob_SplitsIntoItsParts_WithoutTheNavigationTrack()
+    {
+        RequireBinaries();
+        var source = await DvdAsync();
+
+        var result = await Engine().SplitAsync(new SplitRequest(source, Cuts, In("out")));
+
+        result.Segments.Should().HaveCount(3);
+        foreach (var part in result.Segments)
+        {
+            (await KindsAsync(part.Path)).Should().BeEquivalentTo(new[] { "video", "audio" }, part.Path);
+        }
+
+        await AssertEveryPacketAsync(source, result.Segments.Select(s => s.Path).ToList());
+        result.Warnings.Should().Contain(NavigationNote).And.NotContain(w => w.Contains("data tracks"));
+    }
+
+    // serves-spec: SPEC-001#I92 - one part at a time, and a Bulk Cut row in both precisions (Exact falls back to the lossless
+    // cut on a program stream).
+    [Trait("serves-spec", "SPEC-001")]
+    [SkippableTheory]
+    [InlineData(CutPrecision.Lossless)]
+    [InlineData(CutPrecision.Exact)]
+    public async Task ABulkCutRowOfADvdsVob_IsWritten(CutPrecision precision)
+    {
+        RequireBinaries();
+        var source = await DvdAsync();
+        var probe = new MediaProbe(new FfprobeRunner(Locator()));
+        var bulk = new BulkTrimEngine(
+            Engine(), new KeptMiddleRequestBuilder(probe), new SmartCutEngine(new FfmpegRunner(Locator()), probe));
+
+        var batch = await bulk.RunAsync(
+            new[] { new BulkTrimItem(source, Cuts[0], Cuts[1], In("kept.vob")) }, new BulkTrimOptions(Precision: precision));
+
+        batch.DoneCount.Should().Be(1, string.Join("; ", batch.Items.Select(i => i.Error?.FullText)));
+        (await KindsAsync(In("kept.vob"))).Should().BeEquivalentTo(new[] { "video", "audio" });
+    }
 }

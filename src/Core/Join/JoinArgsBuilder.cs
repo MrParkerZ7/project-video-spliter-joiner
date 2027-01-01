@@ -60,18 +60,25 @@ public static class JoinArgsBuilder
     /// reads in place of carrying it: one too long for a command line.
     /// <paramref name="keepLeading"/> (T-414) adds <c>-copyinkf:v</c>: the pictures ahead of the first keyframe are copied too.
     /// Without it ffmpeg leaves them out, and it only ever meets such pictures at the start of the first clip.
+    /// <paramref name="workOutTimes"/> (T-444) adds <c>-fflags +genpts</c>: where a clip is an MPEG program stream
+    /// (<see cref="Media.ProgramStream"/>), the packets that state no presentation time are given one.
     /// </summary>
     public static FfmpegArgs ConcatCopy(
         string listFilePath, string outputPath, bool ignoreUnknown = false, IReadOnlyList<int>? tracks = null,
         bool keepTimes = false, IReadOnlyList<RepeatedPicture>? repeated = null, int pictureOrdinal = 0,
-        IReadOnlyList<LeftOutPicture>? hidden = null, string? filterFile = null, bool keepLeading = false)
+        IReadOnlyList<LeftOutPicture>? hidden = null, string? filterFile = null, bool keepLeading = false, bool workOutTimes = false)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(listFilePath);
         ArgumentException.ThrowIfNullOrWhiteSpace(outputPath);
 
         var args = FfmpegArgs.ForFfmpeg()
-            .Raw("-y")
-            .Raw("-f", "concat")
+            .Raw("-y");
+        if (workOutTimes)
+        {
+            args.Raw("-fflags", "+genpts");
+        }
+
+        args.Raw("-f", "concat")
             .Raw("-safe", "0")
             .Input(listFilePath);
         if (tracks is null)

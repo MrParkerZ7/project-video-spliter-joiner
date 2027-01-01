@@ -15,7 +15,16 @@ goal; `0.1.0` is the first end-to-end, shippable cut.
 - **A join of GoPro videos into `.mkv` is refused before it starts, and names the output that works.** An `.mkv`,
   `.mka`, `.m4v` and a few other kinds of file cannot hold the data track a GoPro records, and the join failed with
   ffmpeg's error. Give the output a name ending in `.mp4` or `.mov`, which keeps the data; a DVD's `.vob` files, which
-  carry a track of their own, join into a `.ts`.
+  carry a track of their own, join into a `.ts` too.
+- **A DVD's `.vob` files can be split, cut and joined.** Their navigation data (the disc's menu and chapter points) stopped
+  every split and Bulk Cut of a `.vob`, and a join into `.mp4`, `.mov`, `.vob` or `.mpg`, with ffmpeg's error. It is now
+  left out, and the result line says so; a `.ts` join still keeps it. A join into `.mkv` or `.m2ts`, refused until now, is
+  made too.
+- **A join no longer loses a DVD's LPCM sound or subtitles without a word.** Joined into a `.ts`, they were written as data
+  no player reads, and the join was reported done. Such a join, and one that failed with ffmpeg's error over them, is now
+  refused before it starts and names the kind of file that keeps them.
+- **Joined `.mpg` and `.vob` videos with MPEG-1 or MPEG-2 picture keep their timing.** A join of such files into `.mp4` or
+  `.mov` could give some pictures the time of another one and report done, and into `.mkv` it failed with ffmpeg's error.
 - **A join now says what it left out of a later video.** Where a later video has a subtitle, a second picture, a cover
   picture or a GoPro's data track that the first video has no track for, the joined file was made without it and reported
   done with no word. The result line now says so.

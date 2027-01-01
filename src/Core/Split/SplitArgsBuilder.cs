@@ -464,23 +464,52 @@ public static class SplitArgsBuilder
     /// T-391 (SPEC-001 I88): the places of the source's data tracks ffprobe knows no codec for (a camera's <c>tmcd</c> timecode, an
     /// iPhone's <c>mebx</c> metadata) that a part named <paramref name="extension"/> cannot be written with. Most writers refuse them
     /// ("Could not find tag for codec none"). QuickTime (<c>.mov</c>) writes a timecode track whole, and any other such track with no
-    /// sample description, which nothing can read back, so it keeps the timecode only.
+    /// sample description, which nothing can read back, so it keeps the timecode only. The places of <see cref="LeftOutNavigation"/>
+    /// follow them.
     /// </summary>
     internal static IReadOnlyList<int> LeftOutTracks(MediaInfo info, string extension)
     {
         ArgumentNullException.ThrowIfNull(info);
 
         var quickTime = IsQuickTimeName(extension);
+        var navigation = LeftOutNavigation(info, extension);
         if (info.UnreadableExtras is not { } unread || !(quickTime || RefusesUnreadData.Contains(extension, StringComparer.OrdinalIgnoreCase)))
         {
-            return Array.Empty<int>();
+            return navigation;
         }
 
         return unread
             .Where(t => string.Equals(t.Type, "data", StringComparison.OrdinalIgnoreCase) && !(quickTime && IsTimecodeTrack(t)))
             .Select(t => t.Index)
+            .Concat(navigation)
             .ToList();
     }
+
+    /// <summary>
+    /// T-444 (SPEC-001 I92, SPEC-003 I53): the places of a DVD's navigation track (its menu and chapter points, a data track of a
+    /// <c>.vob</c>) that a file named <paramref name="extension"/> cannot be written with. ffmpeg knows the track, so <c>-map 0</c>
+    /// carried it, and the MP4, MOV, Matroska, ASF, <c>.m2ts</c> and MPEG program stream writers refuse it ("Could not find tag
+    /// for codec dvd_nav_packet", "Invalid media type data"). AVI's writer takes it, then fails or makes a file several times
+    /// too large, since its packets come half a second apart. It is not footage: only a <c>.ts</c>, <c>.m2t</c> or <c>.mts</c>
+    /// part holds it.
+    /// </summary>
+    internal static IReadOnlyList<int> LeftOutNavigation(MediaInfo info, string extension)
+    {
+        ArgumentNullException.ThrowIfNull(info);
+
+        return TakesNavigation.Contains(extension, StringComparer.OrdinalIgnoreCase)
+            ? Array.Empty<int>()
+            : info.OtherTracks?.Where(IsDvdNavigation).Select(t => t.Index).ToList() ?? (IReadOnlyList<int>)Array.Empty<int>();
+    }
+
+    /// <summary>True for a DVD's navigation track.</summary>
+    internal static bool IsDvdNavigation(StreamInfo track) => track.CodecName == "dvd_nav_packet";
+
+    /// <summary>The output names ffmpeg was measured to write a DVD's navigation track into (ffmpeg n7.1.5).</summary>
+    private static readonly string[] TakesNavigation = { ".ts", ".m2t", ".mts" };
+
+    /// <summary>What a split or a join says where it left a DVD's navigation track out (T-444).</summary>
+    internal const string NavigationNote = "The disc's navigation data (its menu and chapter points) was not copied.";
 
     /// <summary>
     /// T-441 (SPEC-001 I91): the places of the sounds of no known codec that a part named <paramref name="extension"/> is written

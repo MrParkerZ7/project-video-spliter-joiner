@@ -530,23 +530,230 @@ public sealed class JoinDataTrackIntegrationTests : IDisposable
         (await PacketCountAsync(result.OutputPath!, "2")).Should().Be(2 * await PacketCountAsync(clip, "2"));
     }
 
-    // serves-spec: SPEC-003#I52 - a DVD's .vob carries a navigation track, which an .mp4 does not take either: the name given is
-    // .ts, which takes it.
-    [Trait("serves-spec", "SPEC-003")]
-    [SkippableFact]
-    public async Task A_dvds_clips_are_refused_into_matroska_and_the_named_ts_joins_them()
+    /// <summary>
+    /// ffmpeg writes a disc's navigation packs with empty fields, so its reader gives no packet of the track. Each pack's two
+    /// halves are given the sector they sit in and times half a second apart, as a disc states them.
+    /// </summary>
+    internal static void FillNavigationPacks(string path)
     {
-        RequireBinaries();
-        var clip = In("dvd.vob");
+        var bytes = File.ReadAllBytes(path);
+        var (packs, sector) = (0, 0u);
+        for (var i = 0; i + 6 <= bytes.Length;)
+        {
+            if (BinaryPrimitives.ReadUInt32BigEndian(bytes.AsSpan(i)) != 0x000001BF)
+            {
+                i++;
+                continue;
+            }
+
+            var length = BinaryPrimitives.ReadUInt16BigEndian(bytes.AsSpan(i + 4));
+            var at = i + 6;
+            if (length == 980) // the presentation half
+            {
+                sector = (uint)(i / 2048);
+                var start = 48_600u + (43_200u * (uint)packs++);
+                bytes[at] = 0;
+                BinaryPrimitives.WriteUInt32BigEndian(bytes.AsSpan(at + 1), sector);
+                BinaryPrimitives.WriteUInt32BigEndian(bytes.AsSpan(at + 0x0d), start);
+                BinaryPrimitives.WriteUInt32BigEndian(bytes.AsSpan(at + 0x11), start + 43_200);
+                bytes.AsSpan(at + 0x19, 4).Clear();
+            }
+            else if (length == 1018) // the search half
+            {
+                bytes[at] = 1;
+                BinaryPrimitives.WriteUInt32BigEndian(bytes.AsSpan(at + 5), sector);
+                bytes.AsSpan(at + 0x1d, 4).Clear();
+            }
+
+            i = at + length;
+        }
+
+        packs.Should().BePositive("the file has navigation packs");
+        File.WriteAllBytes(path, bytes);
+    }
+
+    /// <summary>
+    /// 3 s of picture and sound as an MPEG program stream, its pictures in the B-picture order a disc has, so some have no
+    /// presentation time of their own: <c>dvd</c> writes a <c>.vob</c> with the navigation track ahead of them, <c>mpeg</c> a
+    /// <c>.mpg</c> without one.
+    /// </summary>
+    private async Task<string> ProgramStreamAsync(string format = "dvd", string sound = "ac3")
+    {
+        var path = In(format == "dvd" ? "dvd.vob" : "plain.mpg");
         await MakeAsync(FfmpegArgs.ForFfmpeg().Raw("-y", "-loglevel", "error")
             .Raw("-f", "lavfi", "-i", "testsrc=duration=3:size=320x240:rate=25")
             .Raw("-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=3")
-            .Raw("-c:v", "mpeg2video", "-c:a", "ac3", "-f", "dvd").Output(clip));
-        var probed = ((ProbeResult.ProbeSucceeded)await new MediaProbe(new FfprobeRunner(Locator())).ProbeAsync(clip)).Info;
-        probed.OtherTracks!.Select(t => (t.Type, t.CodecName)).Should().Contain(("data", "dvd_nav_packet"), "precondition");
+            .Raw("-c:v", "mpeg2video", "-bf", "2", "-g", "15", "-c:a", sound, "-f", format).Output(path));
+        if (format == "dvd")
+        {
+            FillNavigationPacks(path);
+            (await DataPacketCountAsync(path)).Should().BePositive("precondition: the navigation track holds packets");
+            var probed = ((ProbeResult.ProbeSucceeded)await new MediaProbe(new FfprobeRunner(Locator())).ProbeAsync(path)).Info;
+            probed.OtherTracks!.Select(t => (t.Type, t.CodecName)).Should().Contain(("data", "dvd_nav_packet"), "precondition");
+        }
+
+        return path;
+    }
+
+    /// <summary>Every picture of the file is shown at a time of its own.</summary>
+    private static async Task NoTwoPicturesShareATimeAsync(string path)
+    {
+        // A program stream states a time only for some of its pictures, so its reader works the others out.
+        var args = FfmpegArgs.ForFfprobe().Raw("-v", "error", "-fflags", "+genpts", "-select_streams", "v:0")
+            .Raw("-show_entries", "packet=pts_time", "-print_format", "json").Input(path);
+        using var json = System.Text.Json.JsonDocument.Parse(await new FfprobeRunner(Locator()).RunJsonAsync(args));
+        var times = json.RootElement.GetProperty("packets").EnumerateArray()
+            .Select(p => p.GetProperty("pts_time").GetString()!).ToList();
+        times.Should().OnlyHaveUniqueItems();
+    }
+
+    // serves-spec: SPEC-003#I53 - T-444, the repro, written first: two .vob clips stopped with ffmpeg's "Could not find tag for
+    // codec dvd_nav_packet" (.mp4, .mov) or "Invalid media type data for output stream #0" (.vob, .mpg), and .mkv and .m2ts
+    // were refused though only the navigation track stood in the way.
+    [Trait("serves-spec", "SPEC-003")]
+    [SkippableTheory]
+    [InlineData(".mp4")]
+    [InlineData(".mov")]
+    [InlineData(".vob")]
+    [InlineData(".mpg")]
+    [InlineData(".mpeg")]
+    [InlineData(".mkv")]
+    [InlineData(".m2ts")]
+    [InlineData(".avi")]
+    public async Task A_dvds_clips_join_without_the_discs_navigation_track(string output)
+    {
+        RequireBinaries();
+        var clip = await ProgramStreamAsync();
         var clips = new[] { clip, clip };
 
-        var refused = await JoinAsync(clips, "joined.mkv");
+        var result = await JoinAsync(clips, "joined" + output);
+
+        await EveryPictureAndSoundPacketAsync(result, clips);
+        (await DataPacketCountAsync(result.OutputPath!)).Should().Be(0);
+        result.Warning.Should().Be("The disc's navigation data (its menu and chapter points) was not copied.");
+        await NoTwoPicturesShareATimeAsync(result.OutputPath!);
+    }
+
+    // serves-spec: SPEC-003#I53 - where the output takes the navigation track, it is copied as before and nothing is said.
+    [Trait("serves-spec", "SPEC-003")]
+    [SkippableTheory]
+    [InlineData(".ts")]
+    [InlineData(".mts")]
+    public async Task A_dvds_clips_keep_their_navigation_track_where_the_output_takes_it(string output)
+    {
+        RequireBinaries();
+        var clip = await ProgramStreamAsync();
+
+        var result = await JoinAsync(new[] { clip, clip }, "joined" + output);
+
+        await EveryPictureAndSoundPacketAsync(result, new[] { clip, clip });
+        (await DataPacketCountAsync(result.OutputPath!)).Should().Be(2 * await DataPacketCountAsync(clip));
+        result.Warning.Should().BeNull();
+    }
+
+    // serves-spec: SPEC-003#I55 - T-444: a DVD's LPCM sound was written into a .ts or .m2ts as data nothing reads, and the join
+    // reported done; into .mp4 or .mkv ffmpeg stopped. Refused before ffmpeg, and the named output keeps every packet.
+    [Trait("serves-spec", "SPEC-003")]
+    [SkippableTheory]
+    [InlineData(".ts")]
+    [InlineData(".m2ts")]
+    [InlineData(".mp4")]
+    [InlineData(".mkv")]
+    public async Task A_dvds_lpcm_sound_is_refused_and_the_named_output_keeps_it(string output)
+    {
+        RequireBinaries();
+        var clip = await ProgramStreamAsync(sound: "pcm_dvd");
+        var clips = new[] { clip, clip };
+
+        var refused = await JoinAsync(clips, "joined" + output);
+
+        refused.Success.Should().BeFalse();
+        var mismatch = refused.Refusal!.Mismatches.Should().ContainSingle().Subject;
+        mismatch.Field.Should().Be("dvd_track", mismatch.Detail);
+        mismatch.Detail.Should().Be($"Clip 1 has DVD LPCM sound, which a file ending in {output} cannot hold. To join: give "
+            + "the output a name ending in .vob or .mpg.");
+        Directory.GetFiles(_dir, "joined*").Should().BeEmpty("nothing is written");
+
+        var result = await JoinAsync(clips, "joined.vob");
+
+        result.Success.Should().BeTrue(string.Join("; ", result.Refusal?.Mismatches.Select(m => m.Detail) ?? Array.Empty<string>()));
+        var sound = ((ProbeResult.ProbeSucceeded)await new MediaProbe(new FfprobeRunner(Locator())).ProbeAsync(result.OutputPath!)).Info
+            .AudioStreams;
+        sound.Select(a => a.CodecName).Should().Equal("pcm_dvd");
+        (await PacketCountAsync(result.OutputPath!, "v:0")).Should().Be(2 * await PacketCountAsync(clip, "v:0"));
+    }
+
+    // serves-spec: SPEC-003#I55 - the maps and refusals for a DVD's LPCM sound (l) and subtitles (b).
+    [Trait("serves-spec", "SPEC-003")]
+    [Theory]
+    [InlineData("n v a b", "joined.mov", "DVD subtitles", ".mp4, .mkv or .vob.")]
+    [InlineData("n v a b", "joined.ts", "DVD subtitles", ".mp4, .mkv or .vob.")]
+    [InlineData("n v a b", "joined.M2TS", "DVD subtitles", ".mp4, .mkv or .vob.")]
+    [InlineData("n v a b", "joined.avi", "DVD subtitles", ".mp4, .mkv or .vob.")]
+    [InlineData("n v a b", "joined.m4v", "DVD subtitles", ".mp4, .mkv or .vob.")]
+    [InlineData("n v l", "joined.mov", "DVD LPCM sound", ".vob or .mpg.")]
+    [InlineData("n v l", "joined.m4v", "DVD LPCM sound", ".vob or .mpg.")]
+    [InlineData("n v l b", "joined.mp4", "DVD LPCM sound", ".vob or .mpg.")]
+    [InlineData("n v l b", "joined.ts", "DVD LPCM sound and DVD subtitles", ".vob or .mpg.")]
+    public async Task A_dvd_track_the_output_cannot_hold_is_refused_before_ffmpeg(
+        string layout, string output, string held, string keeps)
+    {
+        var (result, run) = await JoinLayoutsAsync(output, layout, layout);
+
+        result.Success.Should().BeFalse();
+        var mismatch = result.Refusal!.Mismatches.Should().ContainSingle().Subject;
+        mismatch.Field.Should().Be("dvd_track", mismatch.Detail);
+        mismatch.Detail.Should().StartWith($"Clip 1 has {held}, which").And.EndWith("ending in " + keeps);
+        run.Args.Should().BeEmpty("nothing is launched");
+    }
+
+    // serves-spec: SPEC-003#I55 - not refused into a file that holds them.
+    [Trait("serves-spec", "SPEC-003")]
+    [Theory]
+    [InlineData("n v a b", "joined.mp4", "0:1 0:2 0:3")]
+    [InlineData("n v a b", "joined.mkv", "0:1 0:2 0:3")]
+    [InlineData("n v a b", "joined.vob", "0:1 0:2 0:3")]
+    [InlineData("n v a b", "joined.MPG", "0:1 0:2 0:3")]
+    [InlineData("n v l b", "joined.vob", "0:1 0:2 0:3")]
+    [InlineData("n v l", "joined.mpeg", "0:1 0:2")]
+    public async Task A_dvd_track_goes_into_a_file_that_holds_it(string layout, string output, string maps)
+    {
+        var (result, run) = await JoinLayoutsAsync(output, layout, layout);
+
+        result.Success.Should().BeTrue(string.Join("; ", result.Refusal?.Mismatches.Select(m => m.Detail) ?? Array.Empty<string>()));
+        run.Args.Where((_, i) => i > 0 && run.Args[i - 1] == "-map").Should().Equal(maps.Split(' '));
+    }
+
+    // serves-spec: SPEC-003#I54 - T-444: a program stream without a navigation track gave its pictures the same trouble: into
+    // .mp4 some were written at another picture's time, and into .mkv ffmpeg stopped with "Can't write packet with unknown
+    // timestamp".
+    [Trait("serves-spec", "SPEC-003")]
+    [SkippableTheory]
+    [InlineData(".mp4")]
+    [InlineData(".mkv")]
+    public async Task Program_stream_clips_give_every_picture_a_time_of_its_own(string output)
+    {
+        RequireBinaries();
+        var clip = await ProgramStreamAsync("mpeg");
+
+        var result = await JoinAsync(new[] { clip, clip }, "joined" + output);
+
+        await EveryPictureAndSoundPacketAsync(result, new[] { clip, clip });
+        await NoTwoPicturesShareATimeAsync(result.OutputPath!);
+        result.Warning.Should().BeNull();
+    }
+
+    // serves-spec: SPEC-003#I52 - a DVD's pictures cannot go into an .m4v whatever is left out, so that join is still refused,
+    // and the name given is .ts, which takes every track.
+    [Trait("serves-spec", "SPEC-003")]
+    [SkippableFact]
+    public async Task A_dvds_clips_are_refused_into_m4v_and_the_named_ts_joins_them()
+    {
+        RequireBinaries();
+        var clip = await ProgramStreamAsync();
+        var clips = new[] { clip, clip };
+
+        var refused = await JoinAsync(clips, "joined.m4v");
 
         refused.Success.Should().BeFalse();
         var mismatch = refused.Refusal!.Mismatches.Should().ContainSingle().Subject;
@@ -599,6 +806,52 @@ public sealed class JoinDataTrackIntegrationTests : IDisposable
 
         result.Success.Should().BeTrue(string.Join("; ", result.Refusal?.Mismatches.Select(m => m.Detail) ?? Array.Empty<string>()));
         run.Args.Where((_, i) => i > 0 && run.Args[i - 1] == "-map").Should().Equal(maps.Split(' '));
+    }
+
+    // serves-spec: SPEC-003#I53 - the maps for a DVD's navigation track (n): left out but where the output takes it.
+    [Trait("serves-spec", "SPEC-003")]
+    [Theory]
+    [InlineData("n v a", "joined.mp4", "0:1 0:2")]
+    [InlineData("n v a", "joined.MKV", "0:1 0:2")]
+    [InlineData("n v a", "joined.wmv", "0:1 0:2")]
+    [InlineData("v n a", "joined.vob", "0:0 0:2")]
+    [InlineData("n v a", "joined.ts", "0")]
+    [InlineData("n v a", "joined.M2T", "0")]
+    [InlineData("n v a", "joined.mts", "0")]
+    [InlineData("n v a", "joined.avi", "0:1 0:2")]
+    public async Task A_dvds_navigation_track_is_mapped_only_into_a_file_that_takes_it(string layout, string output, string maps)
+    {
+        var (result, run) = await JoinLayoutsAsync(output, layout, layout);
+
+        result.Success.Should().BeTrue(string.Join("; ", result.Refusal?.Mismatches.Select(m => m.Detail) ?? Array.Empty<string>()));
+        run.Args.Where((_, i) => i > 0 && run.Args[i - 1] == "-map").Should().Equal(maps.Split(' '));
+        if (maps == "0")
+        {
+            result.Warning.Should().BeNull();
+        }
+        else
+        {
+            result.Warning.Should().Be("The disc's navigation data (its menu and chapter points) was not copied.");
+        }
+    }
+
+    // serves-spec: SPEC-003#I52 - into a file that takes no DVD picture either, the navigation track is still a reason to refuse.
+    [Trait("serves-spec", "SPEC-003")]
+    [Theory]
+    [InlineData("joined.m4v")]
+    [InlineData("joined.m4a")]
+    [InlineData("joined.m4b")]
+    [InlineData("joined.3gp")]
+    [InlineData("joined.3g2")]
+    [InlineData("joined.f4v")]
+    [InlineData("joined.FLV")]
+    public async Task A_dvds_navigation_track_is_refused_where_its_pictures_cannot_go(string output)
+    {
+        var (result, run) = await JoinLayoutsAsync(output, "n v a", "n v a");
+
+        result.Success.Should().BeFalse();
+        result.Refusal!.Mismatches.Should().ContainSingle().Which.Field.Should().Be("data_track");
+        run.Args.Should().BeEmpty("nothing is launched");
     }
 
     // serves-spec: SPEC-003#I49 - T-405, the maps and what is said (g a GoPro's data track, k a KLV one, both known).
@@ -682,6 +935,7 @@ public sealed class JoinDataTrackIntegrationTests : IDisposable
     [Theory]
     [InlineData("g", "h")]
     [InlineData("g", "k")]
+    [InlineData("n", "n")]
     public async Task Clips_with_nothing_left_to_copy_are_refused_before_ffmpeg(string first, string second)
     {
         var (result, run) = await JoinLayoutsAsync("joined.mp4", first, second);
@@ -1525,6 +1779,15 @@ public sealed class JoinDataTrackIntegrationTests : IDisposable
                 case "h":
                     others.Add(new StreamInfo(i, "bin_data", "data", null, null, null, null, null, "1/1000", CodecTag: "gpmd"));
                     break;
+                case "n":
+                    others.Add(new StreamInfo(i, "dvd_nav_packet", "data", null, null, null, null, null, "1/90000"));
+                    break;
+                case "l":
+                    audio.Add(new StreamInfo(i, "pcm_dvd", "audio", null, null, null, 48000, 2, "1/90000"));
+                    break;
+                case "b":
+                    others.Add(new StreamInfo(i, "dvd_subtitle", "subtitle", null, null, null, null, null, "1/90000"));
+                    break;
                 case "k":
                     others.Add(new StreamInfo(i, "klv", "data", null, null, null, null, null, null, CodecTag: "KLVA"));
                     break;
@@ -1539,7 +1802,8 @@ public sealed class JoinDataTrackIntegrationTests : IDisposable
         }
 
         var extras = others.Count + video.Count(v => v.IsCoverPicture);
-        return new MediaInfo(TimeSpan.FromSeconds(3), "matroska,webm", video, audio, default, extras, unreadable, others);
+        var container = kinds.Contains("n") ? "mpeg" : "matroska,webm"; // a navigation track is a DVD's program stream
+        return new MediaInfo(TimeSpan.FromSeconds(3), container, video, audio, default, extras, unreadable, others);
     }
 
     private sealed class LayoutProbe(Func<string, MediaInfo> info) : IMediaProbe
