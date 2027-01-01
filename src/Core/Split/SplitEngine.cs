@@ -1222,6 +1222,13 @@ public sealed class SplitEngine : ISplitEngine
             }
 
             // The scan's lag settles it without reading the cut.
+            // A Matroska list read from the file's Cues comes with no decoding times (T-369): this cut's is read on its own.
+            var matroska = SplitArgsBuilder.IsMatroskaContainer(info.Container);
+            if (hasSound && lag is null && matroska)
+            {
+                lag = await AskAsync(() => _landing!.GetKeyframeLagAsync(path, cut, ct)).ConfigureAwait(false);
+            }
+
             if (hasSound && lag > MaxMuxerLag)
             {
                 reroute = true;
@@ -1235,8 +1242,7 @@ public sealed class SplitEngine : ISplitEngine
                 continue;
             }
 
-            // A Matroska edge's lag is not to be used (ISeekLandingProbe): with no lag from the scan, that cut's lag is not known.
-            var matroska = SplitArgsBuilder.IsMatroskaContainer(info.Container);
+            // A Matroska edge's lag is not to be used (ISeekLandingProbe): with no lag from the scan or that read, it is not known.
             if (edge.HasLeadingPictures || (hasSound && lag is null && !matroska && edge.Lag > MaxMuxerLag))
             {
                 reroute = true;

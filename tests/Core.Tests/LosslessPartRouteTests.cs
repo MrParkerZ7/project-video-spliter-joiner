@@ -90,6 +90,10 @@ public sealed class LosslessPartRouteTests : IDisposable
 
         public IReadOnlyList<KeyframeSeekPoint>? Points { get; init; }
 
+        public Func<TimeSpan, TimeSpan?> Lag { get; init; } = _ => null;
+
+        public List<TimeSpan> Lags { get; } = new();
+
         public List<TimeSpan> Aims { get; } = new();
 
         public List<TimeSpan> Edges { get; } = new();
@@ -120,6 +124,12 @@ public sealed class LosslessPartRouteTests : IDisposable
 
         public Task<bool?> SoundReachesBackAsync(string path, TimeSpan aim, TimeSpan time, CancellationToken ct = default) =>
             Task.FromResult(Sound(aim));
+
+        public Task<TimeSpan?> GetKeyframeLagAsync(string path, TimeSpan keyframe, CancellationToken ct = default)
+        {
+            Lags.Add(keyframe);
+            return Task.FromResult(Lag(keyframe));
+        }
 
         public Task<IReadOnlyList<KeyframeSeekPoint>?> GetKeyframeSeekPointsAsync(string path, CancellationToken ct = default) =>
             Task.FromResult(Points);
@@ -347,6 +357,41 @@ public sealed class LosslessPartRouteTests : IDisposable
         var (one, quiet) = await SplitAsync(silent, parts: null);
         one.Runs.Should().ContainSingle().Which.Tokens.Should().Contain("segment");
         quiet.Warnings.Should().BeEmpty();
+    }
+
+    // serves-spec: SPEC-001#I82 - T-369: a Matroska list read from the file's Cues has no decoding times, so each cut's lag is read
+    // on its own: a long one leaves the muxer, a short one stays on it with nothing to warn of.
+    [Trait("serves-spec", "SPEC-001")]
+    [Theory]
+    [InlineData(0.4, 3)]
+    [InlineData(0.1, 1)]
+    public async Task AllParts_OfAMatroskaListWithNoDecodingTimes_ReadEachCutsLag(double lag, int runs)
+    {
+        var mkv = new Probe(Info(Mkv)) { Lag = _ => S(lag) };
+
+        var (runner, result) = await SplitAsync(mkv, parts: null, ".mkv");
+
+        runner.Runs.Should().HaveCount(runs);
+        result.Warnings.Should().BeEmpty();
+        mkv.Lags.Should().Contain(S(3)).And.NotContain(S(0));
+    }
+
+    // serves-spec: SPEC-001#I82 - T-369: the lag is asked only where it matters and is not known: not with the scan's own decoding
+    // times, not for a file with no sound, and not for an MP4, whose edge says it.
+    [Trait("serves-spec", "SPEC-001")]
+    [Fact]
+    public async Task TheLagIsNotAsked_WhereTheScanHasIt_OrItDoesNotMatter()
+    {
+        var scanned = new Probe(Info(Mkv)) { Points = Grid.Select(k => new KeyframeSeekPoint(k, k)).ToList() };
+        await SplitAsync(scanned, parts: null, ".mkv");
+        var silent = new Probe(Info(Mkv) with { AudioStreams = Array.Empty<StreamInfo>() });
+        await SplitAsync(silent, parts: null, ".mkv");
+        var mp4 = new Probe(Info(Mp4));
+        await SplitAsync(mp4, parts: null);
+
+        scanned.Lags.Should().BeEmpty();
+        silent.Lags.Should().BeEmpty();
+        mp4.Lags.Should().BeEmpty();
     }
 
     // serves-spec: SPEC-001#I82 - the scan's own decoding times answer where it has them (Matroska), and no delay asks nothing.

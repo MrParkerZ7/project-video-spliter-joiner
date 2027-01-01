@@ -4,14 +4,16 @@ using System.Globalization;
 namespace VideoSplitJoiner.Core.Media;
 
 /// <summary>
-/// The keyframe list of an MP4 / MOV file read from the file's own sample table (<c>moov → trak → stbl</c>: <c>stss</c>, <c>stts</c>,
-/// <c>ctts</c>, with the track's <c>mdhd</c> time scale and its edit list), and the bytes the read took (T-194). The times are what
+/// The keyframe list of a file read from its container's own index, and the bytes the read took: an MP4 / MOV file's sample table
+/// (<c>moov → trak → stbl</c>: <c>stss</c>, <c>stts</c>, <c>ctts</c>, with the track's <c>mdhd</c> time scale and its edit list,
+/// T-194), or a Matroska file's <c>Cues</c> (<see cref="MatroskaKeyframeIndex"/>, <c>FromCues</c>, T-369). The times are what
 /// <c>ffprobe -show_packets</c> prints as <c>pts_time</c> for the packets it flags <c>K</c>: sorted, distinct, TimeSpan-equal.
 /// <c>JudgeLastInSequence</c> is true for AV1 (T-368): ffmpeg's parser cannot read an AV1 frame header without the frames before
-/// it, so after a seek onto a frame that is not a keyframe it can keep the table's own flag. The probe's windows then have to
+/// it, so after a seek onto a frame that is not a keyframe it can keep the index's own flag. The probe's windows then have to
 /// read the last keyframe in sequence to judge it.
 /// </summary>
-internal sealed record SampleTableKeyframes(IReadOnlyList<TimeSpan> Keyframes, long BytesRead, bool JudgeLastInSequence = false);
+internal sealed record SampleTableKeyframes(
+    IReadOnlyList<TimeSpan> Keyframes, long BytesRead, bool JudgeLastInSequence = false, bool FromCues = false);
 
 /// <summary>What the sample-table reader answered: the list it read, or why it declined (T-367).</summary>
 internal readonly record struct SampleTableAnswer(SampleTableKeyframes? Read, string? Declined)

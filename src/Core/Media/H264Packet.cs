@@ -305,6 +305,132 @@ internal static class H264Packet
         return null;
     }
 
+    // The profiles whose sequence parameter set carries the chroma format, bit depths and scaling matrices before the numbering.
+    private static readonly int[] ProfilesWithChromaFormat = [100, 110, 122, 244, 44, 83, 86, 118, 128, 138, 139, 134, 135];
+
+    /// <summary>
+    /// The <c>max_num_ref_frames</c> of the first sequence parameter set of an <c>avcC</c> record (T-369), or null when it cannot
+    /// be read.
+    /// </summary>
+    internal static int? MaxReferenceFrames(ReadOnlySpan<byte> record)
+    {
+        // version, profile, compatibility, level, length size, SPS count, then the first SPS behind its two-byte length.
+        if (record.Length < 9 || record[0] != 1 || (record[5] & 0x1F) == 0)
+        {
+            return null;
+        }
+
+        var length = (record[6] << 8) | record[7];
+        if (length < 5 || length > record.Length - 8 || (record[8] & 0x1F) != 7)
+        {
+            return null;
+        }
+
+        // profile_idc, the constraint flags and level_idc, then Exp-Golomb fields.
+        var bits = Unescape(record.Slice(9, length - 1));
+        if (bits.Length < 4)
+        {
+            return null;
+        }
+
+        var bit = 24;
+        if (ExpGolomb(bits, ref bit) is null || (ProfilesWithChromaFormat.Contains(bits[0]) && !SkipChromaAndScaling(bits, ref bit)))
+        {
+            return null;
+        }
+
+        if (ExpGolomb(bits, ref bit) is null || ExpGolomb(bits, ref bit) is not { } order)
+        {
+            return null; // log2_max_frame_num_minus4, pic_order_cnt_type
+        }
+
+        if (order == 0 && ExpGolomb(bits, ref bit) is null)
+        {
+            return null;
+        }
+
+        if (order == 1)
+        {
+            bit++; // delta_pic_order_always_zero_flag
+            if (ExpGolomb(bits, ref bit) is null || ExpGolomb(bits, ref bit) is null || ExpGolomb(bits, ref bit) is not { } cycle
+                || cycle > 255)
+            {
+                return null;
+            }
+
+            for (var i = 0; i < cycle; i++)
+            {
+                if (ExpGolomb(bits, ref bit) is null)
+                {
+                    return null;
+                }
+            }
+        }
+
+        return ExpGolomb(bits, ref bit);
+    }
+
+    /// <summary>Moves <paramref name="bit"/> past a high profile's chroma format, bit depths and scaling matrices; false past the end.</summary>
+    private static bool SkipChromaAndScaling(ReadOnlySpan<byte> bits, ref int bit)
+    {
+        if (ExpGolomb(bits, ref bit) is not { } chroma)
+        {
+            return false;
+        }
+
+        if (chroma == 3)
+        {
+            bit++; // separate_colour_plane_flag
+        }
+
+        if (ExpGolomb(bits, ref bit) is null || ExpGolomb(bits, ref bit) is null)
+        {
+            return false; // the two bit depths
+        }
+
+        bit++; // qpprime_y_zero_transform_bypass_flag
+        if (Flag(bits, ref bit) is not { } matrices)
+        {
+            return false;
+        }
+
+        for (var list = 0; matrices && list < (chroma == 3 ? 12 : 8); list++)
+        {
+            if (Flag(bits, ref bit) is not { } present)
+            {
+                return false;
+            }
+
+            // A list is deltas until the scale they make is zero.
+            var scale = 8;
+            for (var j = 0; present && scale != 0 && j < (list < 6 ? 16 : 64); j++)
+            {
+                if (ExpGolomb(bits, ref bit) is not { } code)
+                {
+                    return false;
+                }
+
+                var delta = (code & 1) == 1 ? (code + 1) / 2 : -(code / 2);
+                scale = (scale + delta + 256) % 256;
+            }
+        }
+
+        return true;
+    }
+
+    /// <summary>The one-bit flag at <paramref name="bit"/>, which is moved past it; null past the end.</summary>
+    private static bool? Flag(ReadOnlySpan<byte> bits, ref int bit)
+    {
+        if (bit >= bits.Length * 8)
+        {
+            return null;
+        }
+
+        var set = ((bits[bit / 8] >> (7 - (bit % 8))) & 1) == 1;
+        bit++;
+        return set;
+    }
+
     /// <summary>The bytes of a NAL unit's payload without its emulation prevention bytes (the 3 of <c>00 00 03</c>).</summary>
     private static byte[] Unescape(ReadOnlySpan<byte> payload)
     {

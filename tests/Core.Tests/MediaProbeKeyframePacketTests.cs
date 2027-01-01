@@ -68,8 +68,10 @@ public class MediaProbeKeyframePacketTests
         }
 
         // T-194: an MP4 now takes the sample-table path (SPEC-004 I41), so the packet path is exercised on a Matroska remux of
-        // the same kind of fixture (10 s @ 30 fps, GOP 30, B-frames): no sample table, so the demux packet scan answers.
+        // the same kind of fixture (10 s @ 30 fps, GOP 30, B-frames), with the index reader declining it (T-369: its Cues
+        // would answer), so the demux packet scan answers.
         var probe = MakeProbe();
+        probe.KeyframeIndexReader = (_, _) => default;
         var kf = await probe.GetKeyframesAsync(_samples.Matroska);
 
         // Fixture is 10s @ 30fps, GOP 30 (1s) → keyframes at ~0,1,2,…,10.

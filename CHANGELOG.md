@@ -127,6 +127,10 @@ goal; `0.1.0` is the first end-to-end, shippable cut.
 - **An MP4 with AV1 or VP9 video is ready to cut without reading the whole file.** Its keyframes are now taken from the
   file's own index, as for H.264 and HEVC, and checked at both ends. A file the app cannot vouch for is read from end to
   end as before.
+- **An MKV or WebM is ready to cut without reading the whole file.** Its keyframes are now taken from the file's own index
+  (its cue list), checked at both ends, for files written by FFmpeg (OBS records through it) or MKVToolNix. A file written
+  by something else, one with no index (a live or unfinished recording) or one the app cannot vouch for is read from end to
+  end as before.
 - **An Exact cut now works on `.mkv` and `.webm` files.** Every one of them used to be cut on the nearest keyframe instead.
   A file is still cut that way, and its row says why, when its seek index does not match its video, when its video has
   transparency or is lossless or 4:4:4 H.264, when it has two video tracks or no video, or when its name does not match what

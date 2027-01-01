@@ -124,7 +124,9 @@ public class IsoBmffKeyframeIndexParityTests
         _output.WriteLine($"{shape}: declined - {reason}");
 
         var viaProbe = await probe.GetKeyframesAsync(path);
-        probe.LastScanPath.Should().Be(KeyframeScanPath.Packets);
+        // T-369: a Matroska file, declined by the sample-table reader, is read from its own Cues.
+        var fromCues = shape is nameof(SampleTableFixtures.Matroska) or nameof(SampleTableFixtures.MatroskaNamedMp4);
+        probe.LastScanPath.Should().Be(fromCues ? KeyframeScanPath.Cues : KeyframeScanPath.Packets);
         viaProbe.Should().Equal(scanned);
     }
 

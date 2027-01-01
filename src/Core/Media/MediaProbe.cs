@@ -185,15 +185,43 @@ public sealed class MediaProbe : IMediaProbe, IReadLengthProbe, IVideoFrameProbe
     internal Func<string, Stream> OpenKeyframeSource { get; set; } = OpenForKeyframeIndex;
 
     /// <summary>
-    /// Test seam (T-194): the sample-table reader. The default is <see cref="IsoBmffKeyframeIndex.TryRead(Func{Stream}, out string?, CancellationToken)"/>.
+    /// Test seam (T-194): the reader of the container's own index. The default is <see cref="ReadKeyframeIndex"/>: the Matroska
+    /// Cues reader (T-369) for a file that starts as one, else the sample-table reader.
     /// A test substitutes one that returns a list the file does not hold, to see the anchor refuse it.
     /// </summary>
-    internal Func<Func<Stream>, CancellationToken, SampleTableAnswer> KeyframeIndexReader { get; set; } =
-        (open, ct) =>
+    internal Func<Func<Stream>, CancellationToken, SampleTableAnswer> KeyframeIndexReader { get; set; } = ReadKeyframeIndex;
+
+    /// <summary>
+    /// The keyframes from the container's own index, by the file's first bytes and never its name: a Matroska or WebM file's from its
+    /// <c>Cues</c> (<see cref="MatroskaKeyframeIndex"/>), every other file's from an ISO base media sample table
+    /// (<see cref="IsoBmffKeyframeIndex"/>). The file is opened once.
+    /// </summary>
+    private static SampleTableAnswer ReadKeyframeIndex(Func<Stream> open, CancellationToken ct)
+    {
+        Stream? stream = null;
+        try
         {
-            var read = IsoBmffKeyframeIndex.TryRead(open, out var declined, ct);
-            return new SampleTableAnswer(read, declined);
-        };
+            var opened = stream = open();
+            if (MatroskaKeyframeIndex.Starts(opened))
+            {
+                var cues = MatroskaKeyframeIndex.TryRead(() => opened, out var whyNot, ct);
+                return new SampleTableAnswer(cues, whyNot);
+            }
+
+            var table = IsoBmffKeyframeIndex.TryRead(() => opened, out var declined, ct);
+            return new SampleTableAnswer(table, declined);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException
+                                       or ObjectDisposedException or ArgumentException)
+        {
+            // A file that cannot be opened or started on: the kind of the error only, as the readers say it (T-367).
+            return new SampleTableAnswer(null, ex.GetType().Name);
+        }
+        finally
+        {
+            stream?.Dispose();
+        }
+    }
 
     /// <summary>
     /// Create a probe over an existing ffprobe runner. With a <paramref name="store"/> the keyframe scans are also kept
@@ -565,16 +593,16 @@ public sealed class MediaProbe : IMediaProbe, IReadLengthProbe, IVideoFrameProbe
             return stored;
         }
 
-        // First (T-194): an MP4/MOV file lists its keyframes in its own sample table, which is read in a few
-        // milliseconds without touching the media data; two short ffprobe packet windows at the ends of the file then
-        // check the list against the demuxer. Anything the reader cannot prove, and any disagreement, leaves this null
-        // and the whole-file scan below runs exactly as it always did.
+        // First (T-194, T-369): an MP4/MOV file lists its keyframes in its own sample table, and a Matroska or WebM file in its
+        // Cues, which are read in a few milliseconds without touching the media data; two short ffprobe packet windows at the
+        // ends of the file then check the list against the demuxer. Anything the reader cannot prove, and any disagreement,
+        // leaves this null and the whole-file scan below runs exactly as it always did.
         var started = Stopwatch.GetTimestamp();
-        var (result, whyNot) = await TryKeyframesFromSampleTableAsync(path, abandoned).ConfigureAwait(false);
-        var fromSampleTable = result is not null;
-        if (fromSampleTable)
+        var (indexed, whyNot) = await TryKeyframesFromIndexAsync(path, abandoned).ConfigureAwait(false);
+        var result = indexed?.Keyframes;
+        if (indexed is not null)
         {
-            LastScanPath = KeyframeScanPath.Index;
+            LastScanPath = indexed.FromCues ? KeyframeScanPath.Cues : KeyframeScanPath.Index;
         }
 
         IReadOnlyList<KeyframeSeekPoint> seekPoints = Array.Empty<KeyframeSeekPoint>();
@@ -640,11 +668,11 @@ public sealed class MediaProbe : IMediaProbe, IReadLengthProbe, IVideoFrameProbe
         var scan = new KeyframeScan(result, seekPoints, copyStart, longSteps);
         _keyframeCache.Set(cacheKey, scan);
 
-        // T-200: keep it for the next run, when it is worth keeping. A sample-table list already costs milliseconds. A packet
-        // query that failed may work next time, with its seek points. And a list that cannot be shown to reach the end (a
-        // read error can end a scan early with no error) stays in memory.
+        // T-200: keep it for the next run, when it is worth keeping. A list from the container's index already costs
+        // milliseconds. A packet query that failed may work next time, with its seek points. And a list that cannot be shown to
+        // reach the end (a read error can end a scan early with no error) stays in memory.
         if (_store is not null
-            && !fromSampleTable
+            && indexed is null
             && !packetQueryFailed
             && _probeCache.TryGetValue(cacheKey, out var probed)
             && ReachesTheEnd(result, probed.Info.Duration, FileStartOf(probed.Info)))
@@ -978,7 +1006,7 @@ public sealed class MediaProbe : IMediaProbe, IReadLengthProbe, IVideoFrameProbe
         return times;
     }
 
-    // ---- The sample-table path (T-194) ----------------------------------------------------------------------------------
+    // ---- The container's index (T-194, T-369) ---------------------------------------------------------------------------
 
     /// <summary>How far past a keyframe the anchor windows reach: a window must hold the packet of the keyframe itself.</summary>
     private static readonly TimeSpan AnchorMargin = TimeSpan.FromMilliseconds(1);
@@ -995,16 +1023,17 @@ public sealed class MediaProbe : IMediaProbe, IReadLengthProbe, IVideoFrameProbe
         new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 4096, FileOptions.RandomAccess);
 
     /// <summary>
-    /// The keyframes of an MP4/MOV file from its sample table, or why not (T-367) when the reader declines the file or ffprobe
-    /// disagrees with the table at either end. Inside the one shared scan of the file, so there is still one scan per file per key (T-093): the
-    /// reader runs here, then two short ffprobe packet windows — one from the start of the file to just past the second keyframe,
-    /// one from just past the last keyframe to the end (for AV1 from just past the one before it, so the last is read in
-    /// sequence, T-368) — and the table is used only when both windows list exactly the keyframes the table puts there
-    /// (<see cref="AnchorAgrees"/>). They cost about a GOP each, AV1's tail two: bounded by the GOP, not by the file.
+    /// The keyframes of a file from its own index (an MP4/MOV sample table, a Matroska file's Cues), or why not (T-367) when the
+    /// reader declines the file or ffprobe disagrees with the index at either end. Inside the one shared scan of the file, so there is
+    /// still one scan per file per key (T-093): the reader runs here, then two short ffprobe packet windows — one from the start of
+    /// the file to just past the second keyframe, one from just past the last keyframe to the end (for AV1 from just past the one
+    /// before it, so the last is read in sequence, T-368) — and the list is used only when both windows list exactly the keyframes
+    /// the index puts there (<see cref="AnchorAgrees"/>). They cost about a GOP each, AV1's tail two: bounded by the GOP, not by
+    /// the file.
     /// A failing window (a non-zero exit, output that is not JSON) is a disagreement; a cancellation or a missing ffprobe is
     /// not, and escapes as it does from the packet scan.
     /// </summary>
-    private async Task<(IReadOnlyList<TimeSpan>? Keyframes, string? WhyNot)> TryKeyframesFromSampleTableAsync(string path, CancellationToken ct)
+    private async Task<(SampleTableKeyframes? Read, string? WhyNot)> TryKeyframesFromIndexAsync(string path, CancellationToken ct)
     {
         // On the thread pool: the shared scan's continuation after `Task.Yield` returns to the caller's context, which is the
         // UI thread for Split and Bulk Cut, and the reader is blocking file I/O (a network share, a cold disk).
@@ -1044,7 +1073,7 @@ public sealed class MediaProbe : IMediaProbe, IReadLengthProbe, IVideoFrameProbe
         var headWindow = await SettleAsync(head).ConfigureAwait(false);
         var tailWindow = await SettleAsync(tail).ConfigureAwait(false);
         return headWindow is not null && tailWindow is not null && AnchorAgrees(index, headWindow, tailWindow)
-            ? (index, null)
+            ? (read, null)
             : (null, "the end windows disagree");
     }
 
@@ -2249,6 +2278,66 @@ public sealed class MediaProbe : IMediaProbe, IReadLengthProbe, IVideoFrameProbe
     }
 
     /// <summary>
+    /// The packets a read must hold before a keyframe for ffprobe's decoding time of it to be the whole file's: a Matroska file
+    /// stores none, and ffmpeg works one out from up to 16 pictures of reorder delay before it (T-369).
+    /// </summary>
+    internal const int LagPacketsBefore = 17;
+
+    /// <inheritdoc />
+    public async Task<TimeSpan?> GetKeyframeLagAsync(string path, TimeSpan keyframe, CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
+        {
+            return null;
+        }
+
+        IReadOnlyList<TimeSpan> keyframes;
+        try
+        {
+            keyframes = await GetKeyframesAsync(path, ct).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is FfprobeException or JsonException or IOException)
+        {
+            return null;
+        }
+
+        var at = 0;
+        while (at < keyframes.Count && (keyframes[at] - keyframe).Duration() > EndTrimLandingTolerance)
+        {
+            at++;
+        }
+
+        if (at >= keyframes.Count)
+        {
+            return null;
+        }
+
+        // One read from the keyframe before it to just past it, and from further back while that holds too few packets before
+        // this one. With no start the read begins at the file's.
+        var end = "%" + FormatInterval(keyframes[at] + AnchorMargin);
+        for (var back = 1; ; back *= 4)
+        {
+            var first = Math.Max(0, at - back);
+            var interval = first == 0 ? end : FormatInterval(keyframes[first]) + end;
+            if (await ReadBoundPacketsAsync(path, interval, ct).ConfigureAwait(false) is not { } packets)
+            {
+                return null;
+            }
+
+            var index = packets.FindIndex(p => p.Key && (p.Pts - keyframe).Duration() <= EndTrimLandingTolerance);
+            if (index < 0)
+            {
+                return null;
+            }
+
+            if (first == 0 || index >= LagPacketsBefore)
+            {
+                return packets[index].HasDts ? packets[index].Pts - packets[index].Dts : null;
+            }
+        }
+    }
+
+    /// <summary>
     /// Where the packet that is the keyframe at <paramref name="keyframe"/> stands in a read of the first video stream (T-371, T-378):
     /// read from where a seek to the keyframe lands (from earlier when that is later than the keyframe) until it is met. Null when it
     /// cannot be said, or it is not met within 16,384 packets.
@@ -2398,16 +2487,19 @@ public sealed class MediaProbe : IMediaProbe, IReadLengthProbe, IVideoFrameProbe
     }
 
     /// <summary>A video packet of a bound read: its presentation and decoding time (each standing in for the other when absent) and its key flag.</summary>
-    private readonly record struct BoundPacket(TimeSpan Pts, TimeSpan Dts, bool Key);
+    private readonly record struct BoundPacket(TimeSpan Pts, TimeSpan Dts, bool Key, bool HasDts);
 
     /// <summary>
     /// The first <paramref name="count"/> video packets ffprobe reads after a seek aimed at <paramref name="from"/> (<c>-read_intervals
     /// FROM%+#COUNT</c>, the seek of <see cref="GetSeekLandingAsync"/>), in decoding order. Null when the read fails, its output is not
     /// JSON, or a packet has no time at all.
     /// </summary>
-    private async Task<List<BoundPacket>?> ReadBoundPacketsAsync(string path, TimeSpan from, int count, CancellationToken ct)
+    private Task<List<BoundPacket>?> ReadBoundPacketsAsync(string path, TimeSpan from, int count, CancellationToken ct) =>
+        ReadBoundPacketsAsync(path, string.Create(CultureInfo.InvariantCulture, $"{from.TotalSeconds:0.######}%+#{count}"), ct);
+
+    /// <summary>The packets of one <c>-read_intervals</c> interval of the picture, with both times and the keyframe flag.</summary>
+    private async Task<List<BoundPacket>?> ReadBoundPacketsAsync(string path, string interval, CancellationToken ct)
     {
-        var interval = string.Create(CultureInfo.InvariantCulture, $"{from.TotalSeconds:0.######}%+#{count}");
         var args = FfmpegArgs.ForFfprobe()
             .Raw(
                 "-v", "error",
@@ -2448,7 +2540,7 @@ public sealed class MediaProbe : IMediaProbe, IReadLengthProbe, IVideoFrameProbe
                 return null;
             }
 
-            packets.Add(new BoundPacket(hasPts ? pts : dts, hasDts ? dts : pts, IsKeyframeFlag(p.Flags)));
+            packets.Add(new BoundPacket(hasPts ? pts : dts, hasDts ? dts : pts, IsKeyframeFlag(p.Flags), hasDts));
         }
 
         return packets;
@@ -2896,4 +2988,9 @@ internal enum KeyframeScanPath
 
     /// <summary>Read from the store of an earlier run (T-200): no ffprobe ran.</summary>
     Stored,
+
+    /// <summary>
+    /// The Matroska Cues read by <see cref="MatroskaKeyframeIndex"/> and checked by the same two ffprobe packet windows (T-369).
+    /// </summary>
+    Cues,
 }

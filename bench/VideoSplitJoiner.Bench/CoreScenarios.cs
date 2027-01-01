@@ -63,13 +63,22 @@ internal static class CoreScenarios
                 $"{kf!.Count} keyframes via {probe.LastScanPath}, read {100.0 * u.ReadBytes / size:0.##}% of the file ({Io.Mb(u.ReadBytes)})");
         }
 
-        // Breakdown (T-194): the sample-table reader alone, the two anchor windows alone, and the ffprobe packet scan
-        // process alone (the shipped whole-file scan: what GetKeyframesAsync did before the sample table, and still does for
-        // a file the reader declines), each with the bytes it read.
+        // Breakdown (T-194, T-369): the index reader alone (the MP4 sample table, or a Matroska file's Cues), the two anchor
+        // windows alone, and the ffprobe packet scan process alone (the shipped whole-file scan: what GetKeyframesAsync did
+        // before the index, and still does for a file the reader declines), each with the bytes it read.
         SampleTableKeyframes? read = null;
         string? declined = null;
-        var (rs, ru) = Meter.RunSync(() => read = IsoBmffKeyframeIndex.TryRead(() => OpenShared(fx.Path), out declined));
-        c.Results.Add("shared", "  sample-table reader alone (IsoBmffKeyframeIndex)", fx.Key, "warm", 1, rs, ru,
+        bool matroska;
+        using (var stream = OpenShared(fx.Path))
+        {
+            matroska = MatroskaKeyframeIndex.Starts(stream);
+        }
+
+        var (rs, ru) = Meter.RunSync(() => read = matroska
+            ? MatroskaKeyframeIndex.TryRead(() => OpenShared(fx.Path), out declined)
+            : IsoBmffKeyframeIndex.TryRead(() => OpenShared(fx.Path), out declined));
+        var reader = matroska ? "  Cues reader alone (MatroskaKeyframeIndex)" : "  sample-table reader alone (IsoBmffKeyframeIndex)";
+        c.Results.Add("shared", reader, fx.Key, "warm", 1, rs, ru,
             read is null ? $"declined: {declined}" : $"{read.Keyframes.Count} keyframes, the reader counted {read.BytesRead:N0} bytes");
 
         if (read is not null)

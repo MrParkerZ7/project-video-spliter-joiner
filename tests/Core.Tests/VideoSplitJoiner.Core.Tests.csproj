@@ -28,4 +28,9 @@
     <ProjectReference Include="..\..\src\Core\VideoSplitJoiner.Core.csproj" />
   </ItemGroup>
 
+  <ItemGroup>
+    <!-- T-369: small mkvmerge-made files; mkvmerge is not part of the build. -->
+    <None Include="Fixtures\Matroska\*" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
 </Project>

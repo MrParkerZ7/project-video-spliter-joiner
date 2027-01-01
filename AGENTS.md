@@ -154,15 +154,17 @@ A .NET 10 WPF app that splits and joins video **without re-encoding**. See [READ
   changed scan rule needs no version bump. Keep the store best-effort (a failure is a scan, never an error), keep the
   "reaches the end of the file" rule before saving, and anything new the scan yields goes into the one `KeyframeScan`
   entry, on disk too, or a restart silently loses it.
-- **The keyframe scan reads the container's sample table first (T-194).** `MediaProbe.GetKeyframesAsync` reads an
+- **The keyframe scan reads the container's own index first (T-194, T-369).** `MediaProbe.GetKeyframesAsync` reads an
   MP4/MOV file's `moov` sample table (`IsoBmffKeyframeIndex`: the `moov` and some box headers, never the media
-  data), checked against two short ffprobe packet windows at the ends of the file (the read runs on the thread pool: the scan starts from
-  the UI thread); then the demux packet-flag
-  scan (`-show_packets`, keeping `K`-flag packets), when the reader declines the file or a window disagrees; then
+  data) or a Matroska/WebM file's `Cues` (`MatroskaKeyframeIndex`: never a cluster; only for a measured writer,
+  ffmpeg's or mkvmerge's, and H.264 only with two or more reference pictures), chosen by the file's first bytes and checked against two short ffprobe packet
+  windows at the ends of the file (the read runs on the thread pool: the scan starts from the UI thread); then the demux
+  packet-flag scan (`-show_packets`, keeping `K`-flag packets), when the reader declines the file or a window disagrees; then
   the decode-based `-skip_frame nokey` frame scan, only when the packet query is empty or throws. Keep all three
-  producing the same sorted-distinct output; don't drop the fallbacks. The reader declines anything it was not
-  checked against (a new shape needs its real-file row in `IsoBmffKeyframeIndexParityTests` first, ADR 0025), and a
-  `-read_intervals` with a start always carries an end (ffprobe's open-ended `start%` is not deterministic).
+  producing the same sorted-distinct output; don't drop the fallbacks. A reader declines anything it was not
+  checked against (a new shape or writer needs its real-file row in its `…KeyframeIndexParityTests` first, ADR 0025), and a
+  `-read_intervals` with a start always carries an end (ffprobe's open-ended `start%` is not deterministic). The Cues hold
+  no decoding times: what needs a Matroska keyframe's lag asks `GetKeyframeLagAsync`, never a second whole-file scan.
 - **The keyframe scan is shared, and stops when its last caller cancels (T-198).** Every wait for it (`GetKeyframesAsync`,
   `GetKeyframeSeekPointsAsync`, `StartKeyframeScan`) passes a token that is cancelled when its file leaves the screen: one wait
   without a token keeps ffprobe reading a large MKV or TS to its end.
