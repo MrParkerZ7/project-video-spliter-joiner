@@ -7,6 +7,10 @@ goal; `0.1.0` is the first end-to-end, shippable cut.
 
 ## [Unreleased]
 
+### Changed
+- **The app now runs on .NET 10**, Microsoft's long-term release, supported to November 2028. The .NET 8 runtime it
+  carried before is out of support and gets no more security fixes. Nothing to install: the runtime still ships inside the app.
+
 ### Fixed
 - **A join no longer stops partway and says it is done.** An `.mp4` or `.mov` file that starts between keyframes and hides
   its start (the tail of a capture), joined after another clip, stopped the join at that clip: it and every clip after it

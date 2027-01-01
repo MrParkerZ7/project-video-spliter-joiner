@@ -585,7 +585,7 @@ public sealed class ProfileThumbnailStoreTests : IDisposable
     // documented best-effort outcome and leaves the destination genuinely unreplaceable.
     //
     // NOTE on the exception type: replacing a locked DESTINATION surfaces as UnauthorizedAccessException
-    // on .NET 8 (the replacing move needs delete access on the target), not the IOException a locked
+    // on .NET 10, as on 8 (the replacing move needs delete access on the target), not the IOException a locked
     // SOURCE gives, and UnauthorizedAccessException does NOT derive from IOException — hence the
     // either/or rather than a narrow pin. SPEC-007#I73 records the same caveat for callers.
     [Fact]

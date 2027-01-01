@@ -9,7 +9,7 @@ Because every operation is a lossless stream copy (`ffmpeg -c copy`), splits and
 seconds instead of minutes and never lose a frame of quality — the deliberate trade-off is that
 cuts land on the nearest **keyframe**, not on an exact frame.
 
-Built as a .NET 8 WPF app with a UI-free Core library that shells out to a bundled FFmpeg. The
+Built as a .NET 10 WPF app with a UI-free Core library that shells out to a bundled FFmpeg. The
 in-app preview decodes through the **same bundled FFmpeg** (via FFME), so it plays exactly what the
 split/join engine can cut. **Loading is snappy** — the preview opens as soon as the file is probed
 and its keyframe index builds in the background (read from the file's own index for an MP4/MOV, otherwise by a fast demux-level scan), so you're never
@@ -208,8 +208,9 @@ exes (via `FfmpegBinaryLocator`) from that folder automatically; see
 
 ## Build from source
 
-The .NET 8 SDK in this environment lives at `D:\_env_storeage\dotnet` and is **not on PATH**, so
-invoke it by full path (or add it to PATH yourself):
+The .NET 10 SDK in this environment lives at `D:\_env_storeage\dotnet` and is **not on PATH**, so
+invoke it by full path (or add it to PATH yourself). `global.json` asks for a .NET 10 SDK, so a newer major version alone is
+not enough:
 
 ```powershell
 # Dev setup: clone the documentation repo into docs/ (a separate, nested repo - see Documentation below).
@@ -278,7 +279,7 @@ root without first checking `docs/` for work that is not pushed.
 - [Feature specs](docs/product/specs/_index.md) — the living-spec layer (numbered invariants, `serves-spec:` test traceability).
 - [Developer guide](docs/operations/DEV.md) — build · test · conventions. [Glossary](docs/product/GLOSSARY.md) — domain terms.
   [Roadmap](docs/product/ROADMAP.md) — shipped + future.
-- [Dev setup / build from source](#build-from-source) — the .NET 8 SDK path, the
+- [Dev setup / build from source](#build-from-source) — the .NET 10 SDK path, the
   `packaging/fetch-ffmpeg-shared.ps1` bootstrap, and `packaging/package.ps1` for the distributable.
 - [Changelog](CHANGELOG.md) — release history.
 - [Third-party notices](THIRD-PARTY-NOTICES.md) — FFmpeg attribution + licensing caveat.

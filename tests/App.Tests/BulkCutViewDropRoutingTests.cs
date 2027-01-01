@@ -315,7 +315,7 @@ public sealed class BulkCutViewDropRoutingTests
             var dragged = new List<object>();
 
             Press(label);
-            view.TryStartDrag(FarAway, leftDown: true, data => dragged.Add(data.GetData(typeof(CutProfile))))
+            view.TryStartDrag(FarAway, leftDown: true, data => dragged.Add(data.GetData(typeof(CutProfile))!))
                 .Should().BeTrue();
 
             dragged.Should().ContainSingle().Which.Should().BeSameAs(vm.Profiles[2]);

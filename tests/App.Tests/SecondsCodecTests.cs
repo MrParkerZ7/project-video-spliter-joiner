@@ -104,7 +104,7 @@ public sealed class SecondsCodecTests
         }
 
         truncatingMisses.Should().BeGreaterThan(0,
-            "the sweep must be able to see the bug: the truncating reader misses some (444,169 measured on .NET 8)");
+            "the sweep must be able to see the bug: the truncating reader misses some (444,169 measured on .NET 8 and .NET 10)");
         codecMisses.Should().Be(0, "every whole millisecond from 0 to 2 hours reads back to the tick");
     }
 }

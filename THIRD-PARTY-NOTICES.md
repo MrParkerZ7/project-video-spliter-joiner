@@ -28,11 +28,11 @@ It is a NuGet dependency of `FFME.Windows`, so it ships inside the published app
 - License: **LGPL-3.0** (GNU Lesser General Public License, version 3), per the package's `LICENSE.txt`.
   Copyright © Ruslan Balanukhin.
 
-## .NET 8 runtime (self-contained publish)
+## .NET 10 runtime (self-contained publish)
 
 The packaged distributable is published **single-file and self-contained** (`packaging/package.ps1`;
 `SelfContained` is set for single-file publishes in `src/App/VideoSplitJoiner.App.csproj`), so it embeds
-the Microsoft **.NET 8 runtime** and the **Windows Desktop runtime** (WPF).
+the Microsoft **.NET 10 runtime** and the **Windows Desktop runtime** (WPF).
 
 - Project: https://dot.net/
 - License: **MIT**, per the runtime packages (`Microsoft.NETCore.App.Runtime.win-x64`,

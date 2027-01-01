@@ -27,7 +27,7 @@ production sample-table reader in Core, `IsoBmffKeyframeIndex`, and the `kf` sce
 
 ```powershell
 D:\_env_storeage\dotnet\dotnet.exe build VideoSplitJoiner.sln -c Release
-$bench = "bench\VideoSplitJoiner.Bench\bin\Release\net8.0\VideoSplitJoiner.Bench.exe"
+$bench = "bench\VideoSplitJoiner.Bench\bin\Release\net10.0\VideoSplitJoiner.Bench.exe"
 
 & $bench fixtures                 # generate + self-check the matrix (about 8 GB; 4k10m alone needs ~5 GB free)
 & $bench selftest                 # the guard, the job accounting, the self-checks, the results file

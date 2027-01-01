@@ -9,7 +9,7 @@ namespace VideoSplitJoiner.App.Io;
 /// (T-122, epic G-041) — so "replace the original" stays undoable after the batch ends and even after
 /// the app exits, which is what makes an otherwise-destructive feature safe to offer.
 ///
-/// <para>Lives in the app (net8.0-windows) rather than Core (net8.0, deliberately OS/UI-free): the
+/// <para>Lives in the app (net10.0-windows) rather than Core (net10.0, deliberately OS/UI-free): the
 /// Recycle Bin is a Windows shell concept. Core defines only the <see cref="IOriginalDisposer"/> seam
 /// and defaults to keeping the backup.</para>
 ///

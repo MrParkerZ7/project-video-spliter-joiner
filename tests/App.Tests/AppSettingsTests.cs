@@ -490,7 +490,7 @@ public sealed class AppSettingsTests : IDisposable
     /// <summary>
     /// SPEC-009 I18, SPEC-007 I12 (T-271) — a profile offset in a file as every earlier version wrote it reads back to
     /// the tick. 0.043 s is 430,000 ticks, but 0.043 * 1e7 is 429,999.99999999994 in double arithmetic, so a reader that
-    /// truncates to whole ticks (<see cref="TimeSpan.FromSeconds(double)"/> on .NET 8) loses one.
+    /// truncates to whole ticks (<see cref="TimeSpan.FromSeconds(double)"/> on .NET 10, as on 8) loses one.
     /// </summary>
     [Trait("serves-spec", "SPEC-009")]
     [Fact]
