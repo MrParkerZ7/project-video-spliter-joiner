@@ -1,0 +1,75 @@
+# The security gates of this repo's pipeline quality tier (Basic): a secret scan and a dependency scan, on every
+# push and pull request, and weekly so an advisory published after the last push is still seen (GitHub stops a
+# public repo's schedule after 60 days without activity). The tier, its score and every gate:
+# docs/quality/QUALITY.md § Pipeline quality tier. Build and tests are not gated here (ADR 0014).
+
+name: Security
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+  schedule:
+    - cron: '17 3 * * 1' # Mondays 03:17 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: security-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  secret-scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0 # the whole history, not only the head
+          persist-credentials: false
+
+      - name: Install gitleaks (pinned version, checksum verified)
+        env:
+          GITLEAKS_VERSION: '8.30.1'
+          GITLEAKS_SHA256: '551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb'
+        run: |
+          set -euo pipefail
+          file="gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          curl -fsSL -o "$RUNNER_TEMP/$file" "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/$file"
+          echo "${GITLEAKS_SHA256}  $RUNNER_TEMP/$file" | sha256sum --check
+          tar -xzf "$RUNNER_TEMP/$file" -C "$RUNNER_TEMP" gitleaks
+
+      # --redact: a secret that is found must not be printed into a public log.
+      - name: Scan the history for secrets
+        run: '"$RUNNER_TEMP/gitleaks" git --redact --verbose --no-banner .'
+
+  dependency-scan:
+    runs-on: windows-latest # the App projects target net8.0-windows
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4.3.1
+        with:
+          dotnet-version: '8.0.x'
+
+      # NuGet's own audit runs here too: TreatWarningsAsErrors turns an advisory on a direct package into an error.
+      - name: Restore
+        run: dotnet restore VideoSplitJoiner.sln
+
+      # Direct and transitive packages. The command exits 0 on a finding, so the text is read and the job fails:
+      # a green run with a warning inside is a report nobody opens.
+      - name: List packages with a known advisory
+        shell: pwsh
+        run: |
+          $report = dotnet list VideoSplitJoiner.sln package --vulnerable --include-transitive
+          $code = $LASTEXITCODE
+          $report
+          if ($code -ne 0) { throw "dotnet list exited $code, so nothing was checked." }
+          if ($report | Select-String -SimpleMatch 'has the following vulnerable packages') {
+            throw 'A package has a known advisory: see the list above.'
+          }

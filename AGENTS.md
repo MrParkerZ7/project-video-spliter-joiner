@@ -289,6 +289,13 @@ powershell -File packaging/package.ps1        # produces dist/VideoSplitJoiner-v
   never read from one session of each (the order of the sessions moved one build's numbers 1.5 to 3 times): run one throwaway
   session, then alternate the builds A B A B on the same root and read them with `bench compare` (T-225, `bench/README.md`).
 
+## Quality Standards
+
+The pipeline quality tier is **Basic**. Its two security gates run on every push and pull request; its format, build,
+test and pre-commit gates do not run there yet. The score, every gate and what is missing:
+[docs/quality/QUALITY.md § Pipeline quality tier](docs/quality/QUALITY.md#pipeline-quality-tier). Keep that record in step
+with any change to `.github/workflows/`.
+
 ## Git
 
 - **Commit with explicit pathspecs** (`git commit -m … -- <paths>`), not `git add -A` — build output must not be
