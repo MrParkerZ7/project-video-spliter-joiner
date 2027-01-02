@@ -51,20 +51,59 @@ public enum ClockStepKind
 
     /// <summary>A <see cref="Damaged"/> time of a sound packet (T-449): ffmpeg does the same at it.</summary>
     DamagedSound,
+
+    /// <summary>
+    /// A long step the limit keeps with no sound at it (T-451): a picture that stands still and a clock that jumped look the
+    /// same there. One picture stays for its length.
+    /// </summary>
+    UntoldStep,
+
+    /// <summary>
+    /// A sound track ffmpeg moves against the picture from here, at the limit the split passes (T-451): no limit it may pass
+    /// keeps the two together.
+    /// </summary>
+    SoundMoved,
+
+    /// <summary>
+    /// ffmpeg lays a later recording's sound among this one's pictures from here (T-451), past a restart or a jump: a part of
+    /// this stretch that ends past here can end with it.
+    /// </summary>
+    SoundTaken,
+
+    /// <summary>
+    /// A sound track stops here, before its picture does, and what it holds next is a later recording's or goes back
+    /// (T-451): a part ended after it by its time alone would be handed the later sound.
+    /// </summary>
+    SoundStops,
+
+    /// <summary>
+    /// A sound track pauses here for over the limit, the picture running on (T-451): a part ended inside the pause by its time
+    /// alone would be handed the sound after it.
+    /// </summary>
+    SoundPauses,
 }
 
 /// <summary>A place where a file's clock is broken, and what a split does there (T-448).</summary>
 /// <param name="From">The decoding time of the last picture before it, in the file's own times.</param>
 /// <param name="Length">
 /// How far the next picture's decoding time is from it: negative where the clock goes back. Of a <see cref="ClockStepKind.Damaged"/>
-/// time, how far it is from where the clock puts it.
+/// time, how far it is from where the clock puts it; of <see cref="ClockStepKind.SoundMoved"/> sound, how far it is moved,
+/// below zero when it comes early; of <see cref="ClockStepKind.SoundStops"/> and <see cref="ClockStepKind.SoundPauses"/>,
+/// how far the track's next time is from its last.
 /// </param>
 /// <param name="Kind">What the split does there.</param>
 /// <param name="Stretch">
-/// Of a jump or a damaged time in a file whose clock starts again (T-449): how often it has started again before the place, in
+/// Of any place but a restart itself, in a file whose clock starts again (T-449): how often it has started again before it, in
 /// the order the file holds it, so that one time two stretches hold is not taken for the wrong one's. Null elsewhere.
 /// </param>
-public sealed record ClockStep(TimeSpan From, TimeSpan Length, ClockStepKind Kind, int? Stretch = null);
+/// <param name="Since">
+/// Of <see cref="ClockStepKind.SoundMoved"/> sound, the track's last time before the move, where that is in the same stretch:
+/// a part sought from past it does not meet the move. Of <see cref="ClockStepKind.SoundStops"/> and
+/// <see cref="ClockStepKind.SoundPauses"/>, the time of the last picture stored before the track's last packet: a part sought
+/// from past it does not meet that packet. Of <see cref="ClockStepKind.SoundTaken"/>, the time of the last of the earlier
+/// pictures: a part that starts past it never meets that sound. Null elsewhere.
+/// </param>
+public sealed record ClockStep(TimeSpan From, TimeSpan Length, ClockStepKind Kind, int? Stretch = null, TimeSpan? Since = null);
 
 /// <summary>Reads a file's clock from all its picture packets (T-445).</summary>
 public interface IClipClockProbe
@@ -89,7 +128,9 @@ public interface IClipClockProbe
     /// T-448: the places of the picture's clock that a split which allows a step of <paramref name="limit"/> does something
     /// at: each clock that starts again (any step back among them), each step ahead over the limit, and each jump the limit
     /// keeps. A step ahead the sound runs through, at or under the limit, is a still picture and is none. Each single damaged
-    /// picture or sound time at most the limit out is one too (T-449). Empty where there is none and where the packets cannot be read.
+    /// picture or sound time at most the limit out is one too (T-449), each kept step with no sound at it, each place from
+    /// which a sound track is moved against the picture and each where one stops early (T-451). Empty where there is none and
+    /// where the packets cannot be read.
     /// Only a caller's cancellation throws.
     /// </summary>
     Task<IReadOnlyList<ClockStep>> GetClockStepsAsync(string path, TimeSpan limit, CancellationToken ct = default);

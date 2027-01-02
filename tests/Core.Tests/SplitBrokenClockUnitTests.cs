@@ -360,6 +360,158 @@ public sealed class SplitBrokenClockUnitTests : IDisposable
         }
     }
 
+    // serves-spec: SPEC-001#I93 - T-451: a long step kept with no sound at it is said of the part that holds it.
+    [Trait("serves-spec", "SPEC-001")]
+    [Fact]
+    public async Task A_step_nothing_tells_from_a_still_is_said_of_its_part()
+    {
+        var one = await SplitAsync("mpegts", new[] { new ClockStep(S(4), S(12), ClockStepKind.UntoldStep) });
+
+        one.Warnings.Should().ContainSingle(w => w.Contains("clock")).Which.Should().Be(
+            "Part 2 holds one picture for about 12 s, about 0:04 in: with no sound there, a still picture and a jump of the "
+            + "video's clock cannot be told apart.");
+
+        var two = await SplitAsync(
+            "mpegts", new[] { new ClockStep(S(7), S(12), ClockStepKind.UntoldStep), new ClockStep(S(8), S(90), ClockStepKind.UntoldStep) });
+
+        two.Warnings.Should().ContainSingle(w => w.Contains("clock")).Which.Should().Be(
+            "Part 3 holds one picture in 2 places, for up to 90 s at each, the first about 0:07 in: with no sound there, still "
+            + "pictures and jumps of the video's clock cannot be told apart.");
+    }
+
+    // serves-spec: SPEC-001#I93 - T-451: a sound ffmpeg moves is said of every part that reads past the place from the
+    // file's start, as the muxer's do where the clock starts again, and of no part that ends before it.
+    [Trait("serves-spec", "SPEC-001")]
+    [Theory]
+    [InlineData(-14.0, "14 s early")]
+    [InlineData(14.0, "14 s late")]
+    [InlineData(-3962.0, "1:06:02 early")]
+    public async Task A_moved_sound_is_said_of_the_parts_that_reach_it(double by, string how)
+    {
+        var result = await SplitAsync(
+            "mpegts", new[] { Back(8, 0.6, ClockStepKind.Restart), new ClockStep(S(4), S(by), ClockStepKind.SoundMoved) });
+
+        result.Warnings.Where(w => w.Contains("sound may be")).Should().Equal(
+            $"Part 2's sound may be about {how} from about 0:04 in: it cannot be kept in step with the picture there.",
+            $"Part 3's sound may be about {how} from about 0:04 in: it cannot be kept in step with the picture there.");
+        _runner.Runs.Should().ContainSingle().Which.Tokens.Should().Contain("-segment_times");
+    }
+
+    // serves-spec: SPEC-001#I93 - T-451: with one clock through the file a split into all parts writes one run a part, so
+    // that a part that starts past the move does not have it.
+    [Trait("serves-spec", "SPEC-001")]
+    [Fact]
+    public async Task A_moved_sound_with_one_clock_is_written_one_run_a_part()
+    {
+        var result = await SplitAsync(
+            "mpegts", new[] { new ClockStep(S(4), S(-0.6), ClockStepKind.SoundMoved, Since: S(3.4)) });
+
+        _runner.Runs.Should().HaveCount(3);
+        _runner.Runs.Should().OnlyContain(r => !r.Tokens.Contains("-segment_times"));
+        result.Warnings.Should().ContainSingle(w => w.Contains("sound may be")).Which.Should().StartWith("Part 2's sound");
+    }
+
+    // serves-spec: SPEC-001#I93 - T-451: a sought part that starts inside the pause holds no sound from before it, so its
+    // sound is not moved.
+    [Trait("serves-spec", "SPEC-001")]
+    [Fact]
+    public async Task A_sought_part_that_starts_inside_the_pause_is_not_told_of_the_move()
+    {
+        var result = await SplitAsync("mpegts", new[] { new ClockStep(S(8), S(-5), ClockStepKind.SoundMoved, Since: S(3)) });
+
+        result.Warnings.Should().NotContain(w => w.Contains("sound may be"), "the pause began 3 s in, before part 3");
+    }
+
+    // serves-spec: SPEC-001#I94 - T-451: a part ended by its time alone, its sound stopped before it, is read from the file's
+    // start, where the packets lie as they are; the first part is the muxer's first file.
+    [Trait("serves-spec", "SPEC-001")]
+    [Theory]
+    [InlineData(1, 2.0, "3")]
+    [InlineData(2, 4.0, "3,6")]
+    public async Task A_part_whose_sound_stops_inside_it_is_read_from_the_start(int number, double stops, string cuts)
+    {
+        var step = new ClockStep(S(stops), S(600), ClockStepKind.SoundStops);
+
+        var result = await SplitAsync("mpegts", new[] { step }, selected: new[] { number });
+
+        _runner.Runs.Should().ContainSingle().Which.Tokens.Should().ContainInOrder("-segment_times", cuts);
+        result.Segments.Should().ContainSingle();
+        result.Warnings.Should().NotContain(w => w.Contains("sound from later"));
+    }
+
+    // serves-spec: SPEC-001#I94 - T-451: a sound that stops outside the part leaves it sought, and so does one that runs on to
+    // the part's end.
+    [Trait("serves-spec", "SPEC-001")]
+    [Theory]
+    [InlineData(1.0)]
+    [InlineData(5.8)]
+    [InlineData(8.0)]
+    public async Task A_part_whose_sound_runs_through_it_is_sought(double stops)
+    {
+        await SplitAsync("mpegts", new[] { new ClockStep(S(stops), S(600), ClockStepKind.SoundStops) }, selected: new[] { 2 });
+
+        _runner.Runs.Should().ContainSingle().Which.Tokens.Should().NotContain("-segment_times");
+    }
+
+    // serves-spec: SPEC-001#I94 - T-451: a pause ends where the sound comes back: a part that holds that place is sought,
+    // one that ends inside the pause is read from the start.
+    [Trait("serves-spec", "SPEC-001")]
+    [Theory]
+    [InlineData(1.0, false)]
+    [InlineData(600.0, true)]
+    public async Task A_part_that_holds_the_end_of_a_pause_is_sought(double length, bool read)
+    {
+        var step = new ClockStep(S(4), S(length), ClockStepKind.SoundPauses);
+
+        await SplitAsync("mpegts", new[] { step }, selected: new[] { 2 });
+
+        var run = _runner.Runs.Should().ContainSingle().Which.Tokens;
+        run.Contains("-segment_times").Should().Be(read);
+    }
+
+    // serves-spec: SPEC-001#I94 - T-451: a later stretch's part cannot be read from the start, so it is said.
+    [Trait("serves-spec", "SPEC-001")]
+    [Fact]
+    public async Task A_later_stretchs_part_whose_sound_stops_inside_it_is_said()
+    {
+        var steps = new[] { Back(2, 1, ClockStepKind.Restart), new ClockStep(S(4), S(-3), ClockStepKind.SoundStops, Stretch: 1) };
+
+        var result = await SplitAsync("mpegts", steps, selected: new[] { 2 });
+
+        result.Warnings.Should().Contain(
+            "Part 2 may end with sound from later in the video: its sound stops about 0:04 in, before the part does.");
+    }
+
+    // serves-spec: SPEC-001#I93 - T-451: several places make one warning, by the furthest.
+    [Trait("serves-spec", "SPEC-001")]
+    [Fact]
+    public async Task Sound_moved_in_several_places_is_said_once_of_a_part()
+    {
+        // With a restart the muxer writes the parts, so each is read from the file's start.
+        var steps = new[]
+        {
+            Back(9.5, 0.6, ClockStepKind.Restart),
+            new ClockStep(S(7), S(-14), ClockStepKind.SoundMoved), new ClockStep(S(8), S(20), ClockStepKind.SoundMoved),
+        };
+
+        var result = await SplitAsync("mpegts", steps);
+
+        result.Warnings.Should().ContainSingle(w => w.Contains("sound may be")).Which.Should().Be(
+            "Part 3's sound may be up to about 20 s out, from about 0:07 in: it cannot be kept in step with the picture in 2 "
+            + "places.");
+    }
+
+    // serves-spec: SPEC-001#I93 - T-451: a part written on its own is sought, and a move before it does not reach it.
+    [Trait("serves-spec", "SPEC-001")]
+    [Fact]
+    public async Task A_sought_part_past_a_moved_sound_is_not_told_of_it()
+    {
+        var result = await SplitAsync(
+            "mpegts", new[] { new ClockStep(S(4), S(-14), ClockStepKind.SoundMoved) }, selected: new[] { 3 });
+
+        result.Warnings.Should().NotContain(w => w.Contains("sound may be"));
+    }
+
     private async Task<SplitResult> SplitAsync(
         string container, ClockStep[] steps, bool literal = false, int[]? selected = null, double startsAt = 0)
     {

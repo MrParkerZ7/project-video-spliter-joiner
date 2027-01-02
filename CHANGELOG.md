@@ -12,6 +12,16 @@ goal; `0.1.0` is the first end-to-end, shippable cut.
   carried before is out of support and gets no more security fixes. Nothing to install: the runtime still ships inside the app.
 
 ### Fixed
+- **A split of a `.ts`, `.mpg` or `.vob` no longer moves sound that pauses where the clock breaks, and says what it cannot
+  keep.** Where a recording's sound started late or stopped early beside a point where the clock starts again or jumps by
+  over an hour, what followed came out 14 to 16 seconds early; it now stays in place. Where it cannot be kept (a sound
+  that pauses for over an hour, or a late second sound track in some `.ts` files), the result now names the parts whose
+  sound may be out of step. A file with no sound keeps a jump of its clock as one still picture, as before, and the split
+  now says so. Where two recordings in a file share a time and the first has no cut point at a cut, a split into all parts
+  now says that the cut moved, or stops before writing a part that would hold nothing of its range; a part that ends late
+  says so too. A part whose sound stops before the part does no longer takes sound from later in the file into its end, and
+  a part of such a file with B-pictures is no longer said to be cut late when it is not. A file with a broken clock takes a
+  little longer to split, since it is read once more.
 - **A split of a `.ts`, `.mpg` or `.vob` no longer reports done with the sound out of step or a part from the wrong place,
   where the picture shows no break.** Where the sound paused for over 10 seconds while the picture ran on, or a second sound
   track paused or came back late, everything after came out 15 to 20 seconds early; it now stays in place. A part cut at a

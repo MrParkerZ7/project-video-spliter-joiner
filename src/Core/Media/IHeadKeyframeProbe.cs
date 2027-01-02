@@ -36,7 +36,9 @@ public interface IHeadKeyframeProbe
     /// picture's long steps of the same scan, each from one picture packet's decoding time to the next one's.
     /// <paramref name="withSound"/> for a file with an audio track: then a step counts where the sound does not jump with it
     /// (a picture that stands still, kept with whatever gap the sound has across it), and a jump only where ffmpeg would not
-    /// mend the picture's and the sound's gap alike at its own limit: the difference, or both. That reads the sound's times
+    /// mend the picture's and the sound's gap alike at its own limit: the difference, or both. Where the picture's clock starts
+    /// again or jumps over an hour, or a sound track's does or pauses for over an hour, ffmpeg's rule is also followed over
+    /// every packet, and a longer step that keeps each track with its picture is taken (T-451). That reads the sound's times
     /// once, and only when there is such a step. Without sound it is the longest step. Zero where ffmpeg's own limit serves,
     /// null when it cannot be said.
     /// </summary>

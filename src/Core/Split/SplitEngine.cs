@@ -196,7 +196,7 @@ public sealed class SplitEngine : ISplitEngine
 
         // --- T-448: refuse a part that cannot be cut across a broken clock, before anything is written, and say what a part keeps of one. ---
         var clockStep = await ClockStepAsync(_keyframeTimes, req.InputPath, ok.Info, ct).ConfigureAwait(false);
-        var clockPlan = await CheckClockAsync(req, ok.Info, keyframes, selected, clockStep, ct).ConfigureAwait(false);
+        var clockPlan = await CheckClockAsync(req, ok.Info, keyframes, selected, plan.Segments.Count, clockStep, ct).ConfigureAwait(false);
 
         // --- Refuse to clobber existing outputs unless Overwrite (only the SELECTED outputs). ---
         if (!req.Overwrite)
@@ -266,7 +266,9 @@ public sealed class SplitEngine : ISplitEngine
             // cut that lags is written one run a part, when every part's seek can be settled first. T-372: so is a set with a cut whose
             // keyframe has leading pictures, which the muxer puts in the next part, where they cannot be decoded.
             var settled = new Dictionary<TimeSpan, SettledAim>();
+            // T-451: nor where one clock's pause moves the sound of all that is read past it: a sought part starts after it.
             var muxer = isFullSet && (keyframes.Count == 0 || !SplitArgsBuilder.IsAsfContainer(ok.Info.Container))
+                && !clockPlan.OneRunAPart
                 && !await ReroutesFullSetAsync(req, ok.Info, keyframes, plan, settled, warnings, ct).ConfigureAwait(false)
                 && !await CutsAfterALongStillAsync(req.InputPath, ok.Info, plan.InteriorSnappedCuts, ct).ConfigureAwait(false);
             // T-375: an AVI that cannot be sought is read from its start by the muxer; a part not selected stays in the temp folder.
@@ -309,7 +311,7 @@ public sealed class SplitEngine : ISplitEngine
             {
                 produced.AddRange(await ExtractViaSegmentMuxer(
                     req, plan, selected, ok.Info, copyStart, hidden, duration, clockStep, clockPlan.StrayPast, tempDir, null,
-                    progress, partProgress, ct).ConfigureAwait(false));
+                    clockPlan.FromStart.Count > 0 ? warnings : null, progress, partProgress, ct).ConfigureAwait(false));
             }
 
             for (var i = 0; i < read.Count; i++)
@@ -318,7 +320,7 @@ public sealed class SplitEngine : ISplitEngine
                 var folder = Directory.CreateDirectory(Path.Combine(tempDir, $"read{i}")).FullName;
                 produced.AddRange(await ExtractViaSegmentMuxer(
                     req, plan, new[] { read[i] }, ok.Info, copyStart, hidden, duration, clockStep, clockPlan.StrayPast, folder,
-                    warnings, Portion(progress, (double)i / selected.Count, (double)(i + 1) / selected.Count), partProgress, ct)
+                    warnings, null, Portion(progress, (double)i / selected.Count, (double)(i + 1) / selected.Count), partProgress, ct)
                     .ConfigureAwait(false));
             }
 
@@ -590,7 +592,9 @@ public sealed class SplitEngine : ISplitEngine
     /// <paramref name="tempDir"/> as part000, part001, … which are then mapped in plan order onto the planned
     /// destinations. T-375: it also writes the subset of an AVI that cannot be sought: every part is written, and only the
     /// <paramref name="selected"/> ones are handed on and reported. T-449: with <paramref name="aloneWarnings"/> it writes one
-    /// part of a time two stretches of a restarted clock hold, cut at that part's own cuts, and says there what it has to. T-219: the boundaries are handed to the muxer in its own time base
+    /// part of a time two stretches of a restarted clock hold, cut at that part's own cuts, and says there what it has to.
+    /// T-451: with <paramref name="restartedWarnings"/>, a split into all parts with a cut at a time two stretches hold, each
+    /// part is held against its cut the same way. T-219: the boundaries are handed to the muxer in its own time base
     /// (<see cref="ToMuxerSegmentTimes"/>) with a half-frame tolerance (<see cref="HalfFrameDelta"/>), so on a
     /// B-frame source or one whose video does not start at 0 every part starts on its planned keyframe. (A cut on
     /// the first keyframe would convert to 0, which the muxer does not cut at; the planner
@@ -609,6 +613,7 @@ public sealed class SplitEngine : ISplitEngine
         TimeSpan? strayPast,
         string tempDir,
         List<string>? aloneWarnings,
+        List<string>? restartedWarnings,
         IProgress<double>? progress,
         IProgress<PartProgress>? partProgress,
         CancellationToken ct)
@@ -628,10 +633,13 @@ public sealed class SplitEngine : ISplitEngine
         // cuts only: it takes one keyframe a cut, so a cut before it that the first stretch has no keyframe at would push this
         // one on. The part is then the second file, and the muxer lists where it starts.
         var alone = aloneWarnings is null ? (SelectedSegment?)null : selected[0];
+        // T-451: the first part has no cut to start at, so it is the muxer's first file and its end is the one cut.
+        var wanted = alone is { OneBasedIndex: 1 } ? 0 : 1;
         IReadOnlyList<TimeSpan> cuts = alone is not { } only ? plan.InteriorSnappedCuts
+            : only.OneBasedIndex == 1 ? new[] { only.Planned.SnappedEnd }
             : only.IsFinalPart ? new[] { only.Planned.SnappedStart }
             : new[] { only.Planned.SnappedStart, only.Planned.SnappedEnd };
-        var segmentList = alone is null ? null : Path.Combine(tempDir, "list.csv");
+        var segmentList = alone is null && restartedWarnings is null ? null : Path.Combine(tempDir, "list.csv");
         var segmentTimes = ToMuxerSegmentTimes(cuts, origin);
         var delta = HalfFrameDelta(video?.FrameRate);
 
@@ -686,6 +694,18 @@ public sealed class SplitEngine : ISplitEngine
         // The muxer numbers its files from 0 in the order it cuts them, so a cut it missed would hand on another part's file under this
         // part's number: every planned file is there, or none is moved.
         var files = Enumerable.Range(0, cuts.Count + 1).Select(i => Path.Combine(tempDir, $"part{i:000}{ext}")).ToList();
+
+        // T-451: where the muxer's list counts from, asked only where the list is read.
+        var listFrom = segmentList is null
+            ? TimeSpan.Zero
+            : await ListStartAsync(req.InputPath, info, copyStart, ct).ConfigureAwait(false);
+
+        // T-451: before a file is missed, since a cut that slipped on to a later keyframe can be why there are too few.
+        if (restartedWarnings is not null)
+        {
+            CheckTheirStarts(req, listFrom, ReadSegmentList(segmentList!), selected, restartedWarnings);
+        }
+
         if (files.FirstOrDefault(file => !File.Exists(file)) is { } missing)
         {
             throw alone is { } none ? NothingOfTheFirst(req, none) : MissingSegment(missing);
@@ -696,44 +716,135 @@ public sealed class SplitEngine : ISplitEngine
             return selected.Select(s => (s.Planned, files[s.OneBasedIndex - 1])).ToList();
         }
 
-        CheckItsStart(req, info, segmentList!, part, aloneWarnings!);
-        return new[] { (part.Planned, files[1]) };
+        CheckItsCuts(req, listFrom, ReadSegmentList(segmentList!), part, wanted, aloneWarnings!);
+        return new[] { (part.Planned, files[wanted]) };
     }
 
     /// <summary>
-    /// A part the muxer starts no more than this many seconds after its cut started on it: the times are rounded.
+    /// A part the muxer starts or ends no more than this many seconds after its cut did so on it: the times are rounded.
     /// </summary>
     private const double LateStart = 0.1;
 
     /// <summary>
-    /// T-449: holds a part the muxer wrote alone against its cut. At a time two stretches hold, the first can have no keyframe
-    /// where only the later one has: its part then starts at the first's next one, which is said, and one that would start at or
-    /// past its own end holds nothing of its range, so the split fails. The muxer's list states each file's start, a line a
-    /// file: its name, its start and its end, counted from the format's start.
+    /// T-451: the source time the muxer's list counts from: the format's start, or the first picture's decoding time where that
+    /// is earlier (B-pictures, with sound that starts after it), since no time is written below zero.
     /// </summary>
-    private static void CheckItsStart(SplitRequest req, MediaInfo info, string segmentList, SelectedSegment part, List<string> warnings)
+    private async Task<TimeSpan> ListStartAsync(string path, MediaInfo info, TimeSpan? copyStart, CancellationToken ct)
     {
-        var line = File.Exists(segmentList) ? File.ReadLines(segmentList).Skip(1).FirstOrDefault() : null;
-        var fields = line?.Split(',') ?? Array.Empty<string>();
-        if (fields.Length < 3 || !double.TryParse(fields[^2], NumberStyles.Float, CultureInfo.InvariantCulture, out var start))
+        if (_keyframeTimes is null || copyStart is not { } first)
+        {
+            return info.StartTime;
+        }
+
+        var points = await _keyframeTimes.GetKeyframeSeekPointsAsync(path, ct).ConfigureAwait(false);
+        foreach (var point in points ?? Array.Empty<KeyframeSeekPoint>())
+        {
+            if ((point.Presentation - first).Duration() <= SeekAim.LandingTolerance)
+            {
+                return point.Decoding < info.StartTime ? point.Decoding : info.StartTime;
+            }
+        }
+
+        return info.StartTime;
+    }
+
+    /// <summary>
+    /// The start and end of each file the muxer wrote, from its list: a line a file, its name, its start and its end, counted
+    /// from <see cref="ListStartAsync"/>. It stops at a line it cannot read.
+    /// </summary>
+    private static IReadOnlyList<(double Start, double End)> ReadSegmentList(string segmentList)
+    {
+        var times = new List<(double, double)>();
+        foreach (var line in File.Exists(segmentList) ? File.ReadLines(segmentList) : Enumerable.Empty<string>())
+        {
+            var fields = line.Split(',');
+            if (fields.Length < 3 || !double.TryParse(fields[^2], NumberStyles.Float, CultureInfo.InvariantCulture, out var start)
+                || !double.TryParse(fields[^1], NumberStyles.Float, CultureInfo.InvariantCulture, out var end))
+            {
+                break;
+            }
+
+            times.Add((start, end));
+        }
+
+        return times;
+    }
+
+    /// <summary>
+    /// T-449: holds a part the muxer wrote alone, the file numbered <paramref name="wanted"/> of its list, against its cuts. At a time two stretches hold,
+    /// the first can have no keyframe where only the later one has: its part then starts or ends at the first's next one,
+    /// which is said (T-451: the end too), and one that would start at or past its own end holds nothing of its range, so the
+    /// split fails.
+    /// </summary>
+    private static void CheckItsCuts(
+        SplitRequest req, TimeSpan listFrom, IReadOnlyList<(double Start, double End)> written, SelectedSegment part, int wanted,
+        List<string> warnings)
+    {
+        if (written.Count <= wanted)
         {
             return;
         }
 
-        var from = info.StartTime.TotalSeconds + start;
+        var from = listFrom.TotalSeconds + written[wanted].Start;
+        RefuseIfNothingOfIt(req, part, from);
+
+        // The next file starts where this one ended; with none, its own stated end.
+        var to = listFrom.TotalSeconds + (written.Count > wanted + 1 ? written[wanted + 1].Start : written[wanted].End);
+        var startsLate = wanted == 0 ? 0 : from - part.Planned.SnappedStart.TotalSeconds; // the file's start is no cut
+        var endsLate = part.IsFinalPart ? 0 : to - part.Planned.SnappedEnd.TotalSeconds;
+        var late = new List<string>();
+        if (startsLate > LateStart)
+        {
+            late.Add($"starts {LateBy(startsLate)} after its cut");
+        }
+
+        if (endsLate > LateStart)
+        {
+            late.Add($"ends {LateBy(endsLate)} after its cut");
+        }
+
+        if (late.Count > 0)
+        {
+            warnings.Add($"{NameOf(req, part)} {string.Join(" and ", late)}: {NoCutPointThere}");
+        }
+    }
+
+    /// <summary>
+    /// T-451: holds each part of a split into all parts against its cut, where a cut is at a time two stretches hold. The muxer takes one
+    /// keyframe a cut: where the first stretch has none at a cut it cuts at its next one, which is said, and a following cut
+    /// on that one slips on by another, which leaves a part with nothing of its range, so the split fails.
+    /// </summary>
+    private static void CheckTheirStarts(
+        SplitRequest req, TimeSpan listFrom, IReadOnlyList<(double Start, double End)> written, IReadOnlyList<SelectedSegment> parts,
+        List<string> warnings)
+    {
+        for (var i = 1; i < Math.Min(written.Count, parts.Count); i++)
+        {
+            var from = listFrom.TotalSeconds + written[i].Start;
+            RefuseIfNothingOfIt(req, parts[i], from);
+            var late = from - parts[i].Planned.SnappedStart.TotalSeconds;
+            if (late > LateStart)
+            {
+                warnings.Add($"Part {parts[i - 1].OneBasedIndex.ToString(CultureInfo.InvariantCulture)} ends and part "
+                    + $"{parts[i].OneBasedIndex.ToString(CultureInfo.InvariantCulture)} starts {LateBy(late)} after their cut: "
+                    + NoCutPointThere);
+            }
+        }
+    }
+
+    private const string NoCutPointThere =
+        "this video holds two recordings at that time, and the first has no cut point there.";
+
+    private static void RefuseIfNothingOfIt(SplitRequest req, SelectedSegment part, double from)
+    {
         if (!part.IsFinalPart && from >= part.Planned.SnappedEnd.TotalSeconds - LateStart)
         {
             throw NothingOfTheFirst(req, part);
         }
-
-        var late = from - part.Planned.SnappedStart.TotalSeconds;
-        if (late > LateStart)
-        {
-            var by = late < 1 ? "under a second" : $"about {WholeSeconds(TimeSpan.FromSeconds(late))} s";
-            warnings.Add($"{NameOf(req, part)} starts {by} after its cut: this video holds two recordings at that time, and the "
-                + "first has no cut point there.");
-        }
     }
+
+    private static string LateBy(double seconds) =>
+        seconds < 1 ? "under a second" : $"about {WholeSeconds(TimeSpan.FromSeconds(seconds))} s";
 
     private static SplitException NothingOfTheFirst(SplitRequest req, SelectedSegment part) =>
         new($"{NameOf(req, part)} cannot be written: this video holds two recordings at that time, and the first has no cut "
@@ -1051,17 +1162,19 @@ public sealed class SplitEngine : ISplitEngine
     /// that starts after it, or runs to the file's end, is written right. A part that holds a place where the clock goes back and
     /// what follows is moved twice, or a jump that is kept, shows one picture with no sound there: those are warnings. So is one
     /// damaged time (T-449), which also moves the cuts after it. A part that starts at a time two stretches hold (T-449)
-    /// is read from the file's start when it is the first stretch's, and refused when it is a later one's.
+    /// is read from the file's start when it is the first stretch's, and refused when it is a later one's. T-451: a long step
+    /// kept with no sound at it, and a sound track no limit keeps with its picture, are warnings too.
     /// </summary>
     private async Task<ClockPlan> CheckClockAsync(
         SplitRequest req,
         MediaInfo info,
         IReadOnlyList<TimeSpan> keyframes,
         IReadOnlyList<SelectedSegment> selected,
+        int partCount,
         TimeSpan? clockStep,
         CancellationToken ct)
     {
-        var none = new ClockPlan(Array.Empty<string>(), new HashSet<int>(), null);
+        var none = new ClockPlan(Array.Empty<string>(), new HashSet<int>(), null, false);
         if (_clocks is null
             || !(SplitArgsBuilder.IsTransportStreamContainer(info.Container) || ProgramStream.Is(req.InputPath, info.Container)))
         {
@@ -1078,6 +1191,10 @@ public sealed class SplitEngine : ISplitEngine
         var restarts = startsAgain.Where(s => (drift += s.Length.Duration()) >= SmallestStep).ToList();
         var jumps = steps.Where(s => s.Kind == ClockStepKind.Jump).OrderBy(s => s.From).ToList();
         var kept = steps.Where(s => s.Kind == ClockStepKind.KeptJump).ToList();
+        var untold = steps.Where(s => s.Kind == ClockStepKind.UntoldStep).OrderBy(s => s.From).ToList();
+        var soundMoves = steps.Where(s => s.Kind == ClockStepKind.SoundMoved).OrderBy(s => s.Stretch).ThenBy(s => s.From).ToList();
+        var soundStops = steps.Where(s => s.Kind is ClockStepKind.SoundStops or ClockStepKind.SoundPauses).ToList();
+        var soundTaken = steps.Where(s => s.Kind == ClockStepKind.SoundTaken).ToList();
         // T-449: damaged times add up, since each moves all that comes after it: under half a second together there is nothing to see.
         var damaged = steps.Where(s => s.Kind is ClockStepKind.Damaged or ClockStepKind.DamagedSound).OrderBy(s => s.From).ToList();
         if (damaged.Sum(s => s.Length.Duration().Ticks) < SmallestStep.Ticks)
@@ -1090,7 +1207,8 @@ public sealed class SplitEngine : ISplitEngine
             && steps.Any(s => s.Kind is ClockStepKind.Restart or ClockStepKind.RestartMovedTwice or ClockStepKind.Jump)
                 ? limit
                 : (TimeSpan?)null;
-        if (restarts.Count == 0 && jumps.Count == 0 && kept.Count == 0 && damaged.Count == 0)
+        if (restarts.Count == 0 && jumps.Count == 0 && kept.Count == 0 && damaged.Count == 0 && untold.Count == 0 && soundMoves.Count == 0
+            && soundStops.Count == 0 && soundTaken.Count == 0)
         {
             return none with { StrayPast = strayPast };
         }
@@ -1148,7 +1266,15 @@ public sealed class SplitEngine : ISplitEngine
             Placed(part.Planned.SnappedStart) <= step.From + exact
             && (part.IsFinalPart || Placed(part.Planned.SnappedEnd) > step.From + exact);
 
-        string Into(ClockStep step) => RoundedTime(step.From > info.StartTime ? step.From - info.StartTime : TimeSpan.Zero);
+        // A clock that starts again below the file's start reads as one a day ahead (T-451): such a stretch's places are named
+        // by where it begins.
+        string Into(ClockStep step)
+        {
+            var from = step.Stretch is not null && StretchOfStep(step) is var k && k > 0 && restarts[k - 1].Length > HalfWrap
+                ? restarts[k - 1].From
+                : step.From;
+            return RoundedTime(from > info.StartTime ? from - info.StartTime : TimeSpan.Zero);
+        }
 
         foreach (var part in selected.Where(s => !s.IsFinalPart))
         {
@@ -1215,7 +1341,64 @@ public sealed class SplitEngine : ISplitEngine
                 + $"{Into(restarts[stretch - 1])} first, then cut the last part.");
         }
 
+        // T-451: with one clock through the file, a sought part starts past a moved sound, which the muxer would carry on to it.
+        var oneRunAPart = soundMoves.Count > 0 && restarts.Count == 0;
+
+        // The muxer writes a split into all parts, but for a cut at the end of a long still (T-376).
+        var muxed = selected.Count == partCount && !oneRunAPart
+            && !await CutsAfterALongStillAsync(req.InputPath, info, selected.Skip(1).Select(s => s.Planned.SnappedStart).ToList(), ct)
+                .ConfigureAwait(false);
+
         var warnings = new List<string>();
+
+        // T-451: a part ended by its time alone, its sound stopped before it, is handed the sound the file holds later, which
+        // ffmpeg moves back into it: it is read from the file's start, which takes each packet where it lies.
+        foreach (var part in selected.Where(s => !s.IsFinalPart && !muxed))
+        {
+            var first = part.OneBasedIndex == 1;
+            var start = Placed(part.Planned.SnappedStart);
+            var end = Placed(part.Planned.SnappedEnd);
+            var stretch = StretchOf(end);
+            // A part that holds the end of a pause is not handed anything: the sound it goes on to is its own.
+            var stops = soundStops.Where(s => StretchOfStep(s) == stretch && s.From < end - SmallestStep
+                && (s.Kind == ClockStepKind.SoundStops || s.From + s.Length >= end - SmallestStep)
+                && (first || (s.Since ?? s.From) >= start - TimeSpan.FromSeconds(1))).OrderBy(s => s.From).ToList();
+            if (stops.Count == 0 || fromStart.Contains(part.OneBasedIndex))
+            {
+                continue;
+            }
+
+            // Read from the start, a part of a later stretch, or one a jump or damaged time before it moves, cannot be cut by
+            // its time; and the muxer hands the part after a long still the still's sound.
+            var movedBefore = !first && jumps.Concat(damaged).Any(s => StretchOfStep(s) == 0 && s.From < start);
+            var still = await CutsAfterALongStillAsync(
+                req.InputPath, info, new[] { part.Planned.SnappedStart, part.Planned.SnappedEnd }, ct).ConfigureAwait(false);
+            if (stretch == 0 && !movedBefore && !still)
+            {
+                fromStart.Add(part.OneBasedIndex);
+                continue;
+            }
+
+            warnings.Add($"{NameOf(req, part)} may end with sound from later in the video: its sound stops about {Into(stops[0])} "
+                + "in, before the part does.");
+        }
+
+        // T-451: a later recording's sound that leads its picture is mended onto the end of the sound before it, and the
+        // muxer, which takes packets as they come, writes it into a part that ends past there.
+        foreach (var part in selected.Where(s => !s.IsFinalPart))
+        {
+            var end = Placed(part.Planned.SnappedEnd);
+            var stretch = StretchOf(end);
+            // A part that starts past the pictures that sound is laid among never meets it, as after a jump.
+            var taken = soundTaken.Where(s => StretchOfStep(s) == stretch && s.From < end - SmallestStep
+                && (part.OneBasedIndex == 1 || !(Placed(part.Planned.SnappedStart) > s.Since))).OrderBy(s => s.From).ToList();
+            if (taken.Count > 0)
+            {
+                warnings.Add($"{NameOf(req, part)} may end with sound from later in the video: sound of a later recording "
+                    + $"reaches back to about {Into(taken[0])} in.");
+            }
+        }
+
         foreach (var part in selected)
         {
             // Only the final part can still hold a restart: it holds every one from its own stretch on.
@@ -1226,8 +1409,47 @@ public sealed class SplitEngine : ISplitEngine
                 .Concat(kept.Where(Holding))
                 .ToList();
             var struck = damaged.Where(Holding).ToList();
+            var still = untold.Where(Holding).ToList();
+
+            // T-451: a part read from the file's start meets every move before its end; one that is sought, only those it holds.
+            var readFromStart = muxed || part.OneBasedIndex == 1 || fromStart.Contains(part.OneBasedIndex);
+            bool Reaching(ClockStep s)
+            {
+                var ends = part.IsFinalPart ? restarts.Count : StretchOf(Placed(part.Planned.SnappedEnd));
+                return part.IsFinalPart || StretchOfStep(s) < ends
+                    || (StretchOfStep(s) == ends && s.From < Placed(part.Planned.SnappedEnd));
+            }
+
+            // A sought part meets a move only when it also holds sound from before it: early sound lands where that left off.
+            var shifted = soundMoves.Where(s => readFromStart ? Reaching(s) : Holding(s)
+                && (first < StretchOfStep(s) || (s.Since is { } since && Placed(part.Planned.SnappedStart) < since))).ToList();
 
             var name = NameOf(req, part);
+            if (shifted.Count > 0)
+            {
+                var most = shifted.Max(s => s.Length.Duration());
+                var by = most < TimeSpan.FromMinutes(2) ? $"{WholeSeconds(most)} s" : RoundedTime(most);
+                var way = shifted.All(s => s.Length < TimeSpan.Zero) ? " early"
+                    : shifted.All(s => s.Length > TimeSpan.Zero) ? " late"
+                    : " out";
+                warnings.Add(shifted.Count == 1
+                    ? $"{name}'s sound may be about {by}{way} from about {Into(shifted[0])} in: it cannot be kept in step "
+                        + "with the picture there."
+                    : $"{name}'s sound may be up to about {by}{way}, from about {Into(shifted[0])} in: it cannot be kept in "
+                        + $"step with the picture in {shifted.Count.ToString(CultureInfo.InvariantCulture)} places.");
+            }
+
+            if (still.Count > 0)
+            {
+                var most = WholeSeconds(still.Max(s => s.Length));
+                warnings.Add(still.Count == 1
+                    ? $"{name} holds one picture for about {most} s, about {Into(still[0])} in: with no sound there, a still "
+                        + "picture and a jump of the video's clock cannot be told apart."
+                    : $"{name} holds one picture in {still.Count.ToString(CultureInfo.InvariantCulture)} places, for up to "
+                        + $"{most} s at each, the first about {Into(still[0])} in: with no sound there, still pictures and jumps "
+                        + "of the video's clock cannot be told apart.");
+            }
+
             if (struck.Count > 0)
             {
                 var most = WholeSeconds(struck.Max(s => s.Length.Duration()));
@@ -1266,16 +1488,18 @@ public sealed class SplitEngine : ISplitEngine
                 : $"The cuts after the damaged {Of(early)}times, the first about {Into(early[0])} in, may fall up to {by} s early.");
         }
 
-        return new ClockPlan(warnings, fromStart, strayPast);
+        return new ClockPlan(warnings, fromStart, strayPast, oneRunAPart);
     }
 
     /// <summary>What a split's look at the file's clock asks of the run (T-448, T-449).</summary>
     /// <param name="Warnings">What the parts keep of a broken clock.</param>
     /// <param name="FromStart">The parts, by number, that must be read from the file's start rather than sought.</param>
+    /// <param name="OneRunAPart">True where a split into all parts writes each in a run of its own (T-451).</param>
     /// <param name="StrayPast">
     /// How far a picture's presentation time may be from its decoding time before it is mended, or null: nothing to mend.
     /// </param>
-    private readonly record struct ClockPlan(IReadOnlyList<string> Warnings, IReadOnlySet<int> FromStart, TimeSpan? StrayPast);
+    private readonly record struct ClockPlan(
+        IReadOnlyList<string> Warnings, IReadOnlySet<int> FromStart, TimeSpan? StrayPast, bool OneRunAPart);
 
     /// <summary>What damaged times are of, for the warnings: "picture ", "sound ", or nothing where they are of both.</summary>
     private static string Of(IReadOnlyList<ClockStep> damaged) =>
@@ -1285,6 +1509,9 @@ public sealed class SplitEngine : ISplitEngine
 
     private static string WholeSeconds(TimeSpan time) =>
         Math.Max(1, Math.Round(time.TotalSeconds)).ToString(CultureInfo.InvariantCulture);
+
+    /// <summary>A step ahead longer than this is the 33-bit clock read as wrapped round: half of its 95,444 s.</summary>
+    private static readonly TimeSpan HalfWrap = TimeSpan.FromSeconds(47_722);
 
     /// <summary>Breaks of the clock that add up to less than this move no cut to speak of, and leave no stretch to see.</summary>
     private static readonly TimeSpan SmallestStep = TimeSpan.FromSeconds(0.5);

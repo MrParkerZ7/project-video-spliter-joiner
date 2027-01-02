@@ -459,6 +459,103 @@ public sealed class MediaProbeKeyframeStoreTests : IDisposable
         (await probe.GetLongestStillAsync(file, withSound: true)).Should().Be(Seconds(allowed));
     }
 
+    // T-451: a longer limit is weighed by what it costs. Here the second track comes 15 s into a later stretch, 3 s of it,
+    // and a limit that keeps it also keeps a jump of 14 s as a still picture: the shorter limit stands.
+    [Trait("serves-spec", "SPEC-004")]
+    [Fact]
+    public async Task A_longer_limit_that_freezes_more_than_it_saves_is_not_taken()
+    {
+        static string Seconds1(int from, int to) => string.Join(" ", Enumerable.Range(from, to - from + 1));
+        var picture = $"{Seconds1(0, 10)} {Seconds1(0, 20)} {Seconds1(34, 44)}";
+        var second = $"{Seconds1(0, 10)} 15 16 17";
+        static IEnumerable<string> Track(int index, string times) => Numbers(times).Select(t =>
+            string.Create(System.Globalization.CultureInfo.InvariantCulture, $"{{\"stream_index\":{index},\"dts_time\":\"{t}\"}}"));
+
+        var stored = new List<string>();
+        var first = true;
+        var before = -1.0;
+        foreach (var t in Numbers(picture))
+        {
+            first &= t > before;
+            before = t;
+            stored.Add(string.Create(System.Globalization.CultureInfo.InvariantCulture, $"video,0,{t},1,N/A"));
+            stored.Add(string.Create(System.Globalization.CultureInfo.InvariantCulture, $"audio,1,{t},1,N/A"));
+            if (first || t is >= 15 and <= 17)
+            {
+                stored.Add(string.Create(System.Globalization.CultureInfo.InvariantCulture, $"audio,2,{t},1,N/A"));
+            }
+        }
+
+        var runner = new ScanRunner
+        {
+            Container = "mpegts",
+            Duration = 1,
+            Packets = Packets(Numbers(picture)),
+            Sound = "{\"packets\":[" + string.Join(",", Track(1, picture).Concat(Track(2, second))) + "]}",
+            Stored = string.Join("\n", stored),
+        };
+        var file = NewFile("a.ts");
+        var probe = new MediaProbe(runner, Store());
+        await probe.ProbeAsync(file);
+
+        (await probe.GetLongestStillAsync(file, withSound: true)).Should().Be(TimeSpan.Zero);
+        (await probe.GetClockStepsAsync(file, Seconds(10))).Should().Contain(s => s.Kind == ClockStepKind.SoundMoved);
+    }
+
+    // T-451: a long step like four others is the file's own pace only where such steps are most of it: five jumps of a
+    // recording an hour long are told.
+    [Trait("serves-spec", "SPEC-004")]
+    [Theory]
+    [InlineData(3600, 5)]
+    [InlineData(70, 0)]
+    public async Task A_few_steps_alike_in_a_long_file_are_no_pace_of_it(double duration, int told)
+    {
+        var runner = new ScanRunner
+        {
+            Container = "mpegts",
+            Duration = duration,
+            Packets = Packets(Numbers("0 1 13 14 26 27 39 40 52 53 65 66")),
+        };
+        var file = NewFile("a.ts");
+        var probe = new MediaProbe(runner, Store());
+        await probe.ProbeAsync(file);
+
+        (await probe.GetClockStepsAsync(file, Seconds(13))).Count(s => s.Kind == ClockStepKind.UntoldStep).Should().Be(told);
+    }
+
+    // T-451: sound that runs on where the picture's clock starts again has not stopped, though what it holds next is a later
+    // stretch's; one that stops there, short of its picture, has.
+    [Trait("serves-spec", "SPEC-004")]
+    [Theory]
+    [InlineData(8.5, 0)]
+    [InlineData(3.0, 1)]
+    public async Task Sound_that_runs_on_across_a_restart_is_no_stop(double next, int stops)
+    {
+        var picture = Numbers("0 1 2 3 4 5 6 7 8 9 10");
+        var sound = new List<double>(Enumerable.Range(0, 17).Select(i => i / 2.0)); // to 8 s, while the picture runs to 10 s
+        sound.AddRange(Enumerable.Range(0, 20).Select(i => next + (i / 2.0)));
+
+        var culture = System.Globalization.CultureInfo.InvariantCulture;
+        var stored = picture.Select(t => string.Create(culture, $"video,0,{t},1,N/A"))
+            .Concat(sound.Take(17).Select(t => string.Create(culture, $"audio,1,{t},0.5,N/A")))
+            .Concat(picture.Select(t => string.Create(culture, $"video,0,{t},1,N/A")))
+            .Concat(sound.Skip(17).Select(t => string.Create(culture, $"audio,1,{t},0.5,N/A")));
+        var runner = new ScanRunner
+        {
+            Container = "mpegts",
+            Duration = 1,
+            Packets = Packets(picture.Concat(picture).ToArray()),
+            Sound = "{\"packets\":[" + string.Join(",", sound.Select(t =>
+                string.Create(culture, $"{{\"stream_index\":1,\"dts_time\":\"{t}\"}}"))) + "]}",
+            Stored = string.Join("\n", stored),
+        };
+        var file = NewFile("a.ts");
+        var probe = new MediaProbe(runner, Store());
+        await probe.ProbeAsync(file);
+
+        (await probe.GetClockStepsAsync(file, Seconds(10))).Count(s => s.Kind == ClockStepKind.SoundStops).Should().Be(stops);
+    }
+
     // T-449: the sound is read once for a file, whoever asks.
     [Trait("serves-spec", "SPEC-004")]
     [Fact]
@@ -581,9 +678,8 @@ public sealed class MediaProbeKeyframeStoreTests : IDisposable
             Container = "mpegts",
             Duration = 1,
             Packets = Packets(Numbers("5 6 0 1")),
-            Stored = "{\"packets\":[" + string.Join(",", stored.Split(' ').Select(w =>
-                $"{{\"codec_type\":\"{(w[0] == 'v' ? "video" : "audio")}\",\"stream_index\":{(w[0] == 'v' ? 0 : 1)},"
-                + $"\"dts_time\":\"{w[1..]}\",\"duration_time\":\"1\"}}")) + "]}",
+            Stored = string.Join("\n", stored.Split(' ').Select(w =>
+                $"{(w[0] == 'v' ? "video" : "audio")},{(w[0] == 'v' ? 0 : 1)},{w[1..]},1,N/A")),
         };
         var file = NewFile("a.ts");
         var probe = new MediaProbe(runner, Store());
@@ -1201,7 +1297,7 @@ public sealed class MediaProbeKeyframeStoreTests : IDisposable
                 return Task.FromResult(ProbeCountingFfprobeRunner.MetadataJson(Duration).Replace("mov,mp4,m4a,3gp,3g2,mj2", format));
             }
 
-            if (list.Contains("packet=codec_type,stream_index,dts_time,duration_time"))
+            if (list.Contains("packet=codec_type,stream_index,dts_time,duration_time,pos"))
             {
                 Interlocked.Increment(ref _packets);
                 return Task.FromResult(Stored);
