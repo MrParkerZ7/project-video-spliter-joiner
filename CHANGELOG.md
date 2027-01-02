@@ -12,6 +12,9 @@ goal; `0.1.0` is the first end-to-end, shippable cut.
   carried before is out of support and gets no more security fixes. Nothing to install: the runtime still ships inside the app.
 
 ### Fixed
+- **Join's compatibility line no longer shows the answer for an earlier list.** After clips were added, removed or
+  reordered in quick succession, a check of the earlier list could finish last and overwrite the newer one, leaving
+  the line, and with it the Join button, wrong.
 - **A join no longer loses subtitles without a word.** An `.mkv` or `.mp4` with subtitles (VobSub, SubRip and other kinds),
   joined into a `.ts`, was reported done with no subtitles in it; so were some joins into `.mpg`, `.vob` and `.wmv`. Such a
   join is now refused before it starts and names the kind of file that keeps them.

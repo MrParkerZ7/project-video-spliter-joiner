@@ -40,6 +40,11 @@ public sealed class JoinViewModel : ObservableObject
     // T-303: the listed clips as of the list's last change, for a join that asks from its own thread. Replaced, never edited.
     private volatile string[] _listedNow = Array.Empty<string>();
 
+    // T-215: the compatibility verdict is latest-wins. The count goes up with each pass and each change to the list, and a
+    // pass may set the verdict only while the count is still the one it started with.
+    private int _compatPass;
+    private CancellationTokenSource? _compatCts; // the pass in flight, or null
+
     /// <summary>
     /// Create the join VM over the join engine + media probe (real or fake). <paramref name="settings"/>
     /// is the cross-session folder memory (T-038); when omitted a real file-backed store is used so
@@ -417,9 +422,12 @@ public sealed class JoinViewModel : ObservableObject
     /// Re-run the compatibility check over the current item order and update
     /// <see cref="Compat"/> / <see cref="CompatSummary"/> / <see cref="IsCompatible"/>. With fewer
     /// than 2 items the check is skipped: the summary invites more files and the set is not runnable.
+    /// A later call, or a change to the list, supersedes this one, which then sets nothing (T-215).
     /// </summary>
     public async Task RefreshCompatAsync(CancellationToken ct = default)
     {
+        SupersedeCompatCheck();
+
         if (Items.Count < 2)
         {
             Compat = null;
@@ -429,19 +437,39 @@ public sealed class JoinViewModel : ObservableObject
         }
 
         var paths = Items.Select(i => i.Path).ToList();
+        var pass = _compatPass;
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        _compatCts = cts;
 
         CompatReport report;
         try
         {
-            report = await _joinEngine.CheckCompatibilityAsync(paths, ct).ConfigureAwait(true);
+            report = await _joinEngine.CheckCompatibilityAsync(paths, cts.Token).ConfigureAwait(true);
         }
         catch (Exception ex)
         {
+            if (pass != _compatPass)
+            {
+                return; // superseded: what stopped it says nothing of the list as it now is
+            }
+
             // A thrown check is unexpected (the engine reports mismatches as data, not throws) —
             // treat it defensively as "not compatible" so Run stays gated.
             Compat = null;
             IsCompatible = false;
             CompatSummary = $"Could not verify compatibility: {ex.Message}";
+            return;
+        }
+        finally
+        {
+            if (ReferenceEquals(_compatCts, cts))
+            {
+                _compatCts = null; // disposed on the way out, so no later pass may cancel it
+            }
+        }
+
+        if (pass != _compatPass)
+        {
             return;
         }
 
@@ -450,6 +478,18 @@ public sealed class JoinViewModel : ObservableObject
         CompatSummary = report.Compatible
             ? $"{Items.Count} clips ready to join."
             : FormatMismatches(report);
+    }
+
+    /// <summary>
+    /// T-215: make every pass started before now too old to set the verdict, and tell the one in flight to stop. The
+    /// count goes up first, since <c>Cancel</c> can run that pass's continuation before it returns.
+    /// </summary>
+    private void SupersedeCompatCheck()
+    {
+        _compatPass++;
+        var inFlight = _compatCts;
+        _compatCts = null;
+        inFlight?.Cancel();
     }
 
     private static string FormatMismatches(CompatReport report)
@@ -708,6 +748,10 @@ public sealed class JoinViewModel : ObservableObject
 
     private void OnItemsChanged(object? sender, NotifyCollectionChangedEventArgs e)
     {
+        // T-215: an answer asked for the list as it was is not shown. An added clip is probed before its own pass starts,
+        // and Clear asks nothing, so a new pass alone would not cover either.
+        SupersedeCompatCheck();
+
         _listedNow = Items.Select(i => i.Path).ToArray();
         OnPropertyChanged(nameof(CanRunJoin));
         OnPropertyChanged(nameof(CanClear));
