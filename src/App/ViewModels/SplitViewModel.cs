@@ -959,13 +959,19 @@ public sealed class SplitViewModel : ObservableObject
 
                 return probeResult;
             },
-            failureSelector: r => r is ProbeResult.ProbeFailed f
-                ? new UserFacingError(
+            failureSelector: r => r switch
+            {
+                ProbeResult.ProbeFailed f => new UserFacingError(
                     ErrorCategory.CorruptInput,
                     $"Could not read '{Path.GetFileName(path)}'.",
                     f.Reason,
-                    "Choose a different file, or check that it is a valid media file.")
-                : null,
+                    "Choose a different file, or check that it is a valid media file."),
+
+                // T-346: a video no part of its name can hold is refused here, before a cut is placed or Run.
+                ProbeResult.ProbeSucceeded ok when SplitEngine.TrackRefusal(ok.Info, path) is { } why =>
+                    new UserFacingError(ErrorCategory.UnsupportedCodec, why, path),
+                _ => null,
+            },
             runningStatus: "Loading…").ConfigureAwait(true);
 
         if (Operation.State != OperationState.Completed || loadedInfo is null)

@@ -61,6 +61,10 @@ public static class SplitArgsBuilder
     /// </param>
     /// <param name="leftOut">The data tracks the part's name cannot be written with (<see cref="LeftOutTracks"/>, T-391).</param>
     /// <param name="unheard">The sounds the part is written without (<see cref="LeftOutSounds"/>, T-441).</param>
+    /// <param name="segmentFormat">
+    /// T-346: the muxer of each part, where the one its name picks cannot hold the source's tracks, or null;
+    /// <paramref name="experimental"/> when it takes one only with <c>-strict -2</c> (<c>PartMuxer</c>).
+    /// </param>
     public static FfmpegArgs SegmentMuxer(
         string inputPath,
         IReadOnlyList<TimeSpan> interiorSnappedCuts,
@@ -74,7 +78,9 @@ public static class SplitArgsBuilder
         IReadOnlyList<int>? leftOut = null,
         IReadOnlyList<int>? unheard = null,
         TimeSpan? strayPast = null,
-        string? segmentList = null)
+        string? segmentList = null,
+        string? segmentFormat = null,
+        bool experimental = false)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(inputPath);
         ArgumentNullException.ThrowIfNull(interiorSnappedCuts);
@@ -98,9 +104,28 @@ public static class SplitArgsBuilder
         LeaveOut(args, unheard);
         args.Raw("-c", "copy")
             .Raw("-f", "segment");
-        if (NeedsNoTimecodeTrack(leftOut, outputPattern))
+
+        // T-346: the muxer of each part, where the one its name picks cannot hold the tracks, and what it needs to take them.
+        if (segmentFormat is not null)
         {
-            args.Raw("-segment_format_options", "write_tmcd=0");
+            args.Raw("-segment_format", segmentFormat);
+        }
+
+        var formatOptions = new List<string>(2);
+        // T-346: by the muxer that writes the parts, which is not the name's where one is forced.
+        if (NeedsNoTimecodeTrack(leftOut, segmentFormat is null ? outputPattern : "part." + segmentFormat))
+        {
+            formatOptions.Add("write_tmcd=0");
+        }
+
+        if (experimental)
+        {
+            formatOptions.Add("strict=-2");
+        }
+
+        if (formatOptions.Count > 0)
+        {
+            args.Raw("-segment_format_options", string.Join(":", formatOptions));
         }
 
         if (segmentFrames is not null)

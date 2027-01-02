@@ -545,15 +545,16 @@ public sealed class ExactFallbackRowTests : IDisposable
     [Theory]
     [InlineData("mpeg4", "frame-exact cutting is not supported for MPEG-4 Part 2 video such as Xvid or DivX yet")]
     [InlineData("mpeg2video", "frame-exact cutting is not supported for MPEG-2 video yet")]
-    [InlineData("vp8", "frame-exact cutting is not supported for VP8 video yet")]
+    [InlineData("vp8", "frame-exact cutting is not supported for VP8 video yet", "clip.webm")] // no MP4 muxer writes VP8 (T-346)
     [InlineData("vp9", null)]
     [InlineData("av1", null)]
-    public async Task ARowOfACodecWhoseJointBreaks_InExact_StatesTheReason_BeforeRun(string codec, string? expectedReason)
+    public async Task ARowOfACodecWhoseJointBreaks_InExact_StatesTheReason_BeforeRun(
+        string codec, string? expectedReason, string name = "clip.mp4")
     {
         var (vm, probe, _, _) = Build();
         vm.ExactCut = true;
 
-        var row = await AddAsync(vm, probe, MakeVideo("clip.mp4"), codec);
+        var row = await AddAsync(vm, probe, MakeVideo(name), codec);
 
         row.ExactUnavailableReason.Should().Be(expectedReason);
         row.ExactCutApplies.Should().Be(expectedReason is null);

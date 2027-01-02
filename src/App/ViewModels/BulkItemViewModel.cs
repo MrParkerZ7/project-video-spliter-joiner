@@ -118,6 +118,7 @@ public sealed class BulkItemViewModel : ObservableObject
     private IReadOnlyList<TimeSpan> _keyframes = Array.Empty<TimeSpan>();
     private bool _isIndexingKeyframes = true;
     private bool _loadFailed;
+    private string? _refusal; // T-346: why no cut of this file can be written; said in place of "can't read this file"
     private TimeSpan? _duration;
     private long _sizeBefore;
     private long? _sizeAfter;
@@ -1120,7 +1121,7 @@ public sealed class BulkItemViewModel : ObservableObject
 
             if (_loadFailed)
             {
-                return "can't read this file";
+                return _refusal ?? "can't read this file";
             }
 
             // A row that is still scanning is not excluded at all — IsAutoDisabled is false while
@@ -1474,9 +1475,13 @@ public sealed class BulkItemViewModel : ObservableObject
         RecomputeAll();
     }
 
-    /// <summary>Mark the row as failed-to-probe (excluded from the batch).</summary>
-    internal void MarkLoadFailed()
+    /// <summary>
+    /// Mark the row as failed-to-probe (excluded from the batch), or with <paramref name="refusal"/> as one no cut can be made
+    /// of (T-346), which the row then says.
+    /// </summary>
+    internal void MarkLoadFailed(string? refusal = null)
     {
+        _refusal = refusal;
         _loadFailed = true;
         IsIndexingKeyframes = false;
         RecomputeAll();

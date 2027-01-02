@@ -64,6 +64,16 @@ public sealed class FfmpegArgs
         return this;
     }
 
+    /// <summary>
+    /// Put <paramref name="options"/> just ahead of the output, the last token (T-346): options of the output are added to a
+    /// command already built.
+    /// </summary>
+    internal FfmpegArgs BeforeOutput(IReadOnlyList<string> options)
+    {
+        _args.InsertRange(_args.Count - 1, options);
+        return this;
+    }
+
     /// <summary>The accumulated argument tokens, in order, for <c>ProcessStartInfo.ArgumentList</c>.</summary>
     public IReadOnlyList<string> ToList() => _args.AsReadOnly();
 }

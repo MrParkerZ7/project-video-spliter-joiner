@@ -252,11 +252,11 @@ public sealed class SmartCutJointTimingIntegrationTests : IDisposable
         File.Exists(cut.Dest).Should().BeFalse("nothing is written for a cut handed back to the lossless path");
     }
 
-    // serves-spec: SPEC-001#I46 — a file type whose muxer cannot hold one of the source's sound tracks (E-AC-3 in an .m4v, TrueHD
-    // or Opus elsewhere) is handed back with a reason, never a half-made head's error.
+    // serves-spec: SPEC-001#I95 — a file type whose own muxer cannot hold one of the source's sound tracks (E-AC-3 in an .m4v)
+    // is cut with one that can (T-346). It was handed back with a reason (T-331), and the lossless cut of it failed.
     [Trait("serves-spec", "SPEC-001")]
     [SkippableFact]
-    public async Task AnExactCut_IntoAFileTypeThatCannotHoldASoundTrack_FallsBackWithTheReason()
+    public async Task AnExactCut_IntoAFileTypeWhoseOwnMuxerCannotHoldASoundTrack_KeepsBothTracks()
     {
         RequireBinaries();
         var tracks = new[] { new Track("aac", 2, 48000), new Track("eac3", 2, 48000) };
@@ -268,9 +268,10 @@ public sealed class SmartCutJointTimingIntegrationTests : IDisposable
 
         var cut = await CutAsync(src, 3.3, null, "exact.m4v");
 
-        cut.Result.FellBack.Should().BeTrue("the .m4v muxer has no tag for E-AC-3");
-        cut.Result.FallbackReason.Should().Be(SmartCutEngine.TrackNotHeldReason);
-        File.Exists(cut.Dest).Should().BeFalse("nothing is written for a cut handed back to the lossless path");
+        cut.Result.FellBack.Should().BeFalse($"the .m4v is written by the MP4 muxer (reason: {cut.Result.FallbackReason})");
+        (await AudioShapesAsync(cut.Dest)).Should().Equal(await AudioShapesAsync(src), "each track keeps its codec, channels and rate");
+        await AssertSoundIsTheSourcesAsync(cut, track: 0);
+        await AssertSoundIsTheSourcesAsync(cut, track: 1);
     }
 
     // ---- T-344: every sound codec whose copy is proven -------------------------------------------------------

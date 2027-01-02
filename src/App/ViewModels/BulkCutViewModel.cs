@@ -2055,6 +2055,13 @@ public sealed class BulkCutViewModel : ObservableObject
 
         if (probe is ProbeResult.ProbeSucceeded ok)
         {
+            // T-346: a video no output of its name can hold is refused on the row, which is then never run.
+            if (SplitEngine.TrackRefusal(ok.Info, item.Path) is { } why)
+            {
+                item.MarkLoadFailed(why);
+                return;
+            }
+
             // T-189: the row learns whether Exact can cut its source from the same gate the engine falls back on, before
             // its duration makes it judgeable — so an Exact row of an HEVC file never shows a Requested cut, even briefly.
             item.SetSourceMedia(ok.Info);

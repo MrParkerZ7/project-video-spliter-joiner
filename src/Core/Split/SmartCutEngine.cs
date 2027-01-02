@@ -198,6 +198,13 @@ public sealed class SmartCutEngine : ISmartCutEngine
             return new SmartCutResult(null, plan.Strategy, FellBack: true, why, TimeSpan.Zero, EndSnapped: endTrim);
         }
 
+        // T-346 (SPEC-001 I95): the muxer the output's name cannot do without. Where none holds the tracks, the lossless cut names
+        // the one that is in the way and writes nothing either.
+        if (PartMuxer.For(ok.Info, Path.GetExtension(outputPath)).Refusal is not null)
+        {
+            return new SmartCutResult(null, plan.Strategy, FellBack: true, TrackNotHeldReason, TimeSpan.Zero, EndSnapped: endTrim);
+        }
+
         // T-352: a Matroska file is found by its seek index, which can point past its keyframes. Asked of the demuxer before
         // anything is read through it (the frame snap below is such a read), so the row names the index, not what it broke.
         var indexed = SplitArgsBuilder.IsMatroskaContainer(ok.Info.Container) ? _landing : null;
@@ -334,8 +341,9 @@ public sealed class SmartCutEngine : ISmartCutEngine
                 && string.Equals(ok.Info.VideoStreams[0].Profile, SmartCutArgsBuilder.LosslessCapableProfile, StringComparison.OrdinalIgnoreCase);
             var lossless = mayBeLossless ? await ReadTransformBypassAsync(inputPath, ct).ConfigureAwait(false) : false;
 
-            var headArgs = SmartCutArgsBuilder.HeadReencode(
-                inputPath, plan.Start, headEnd, ok.Info, vEnc!, headPath, lossless == true);
+            var writer = PartMuxer.For(ok.Info, ext);
+            var headArgs = writer.Apply(SmartCutArgsBuilder.HeadReencode(
+                inputPath, plan.Start, headEnd, ok.Info, vEnc!, headPath, lossless == true));
 
             // ffmpeg's time= counts the head's OUTPUT time, 0 .. HeadEnd - Start.
             var headRun = await _runner.RunAsync(
@@ -419,6 +427,7 @@ public sealed class SmartCutEngine : ISmartCutEngine
                 : ok.Info.HasAudio
                     ? SmartCutArgsBuilder.JointCopy(listPath, inputPath, plan.Start, plan.End - plan.Start, ok.Info, finalTemp, drop)
                     : SmartCutArgsBuilder.SilentJointCopy(listPath, plan.Start, finalTemp, drop);
+            writer.Apply(concatArgs);
             if (!JoinArgsBuilder.SatisfiesCopyInvariant(concatArgs.ToList()))
             {
                 throw new SplitException(
@@ -672,6 +681,7 @@ public sealed class SmartCutEngine : ISmartCutEngine
         var end = plan.End!.Value;
         var finalTemp = Path.Combine(tempDir, "final" + Path.GetExtension(outputPath));
         var rowProgress = new RowProgress(progress);
+        var writer = PartMuxer.For(info, Path.GetExtension(outputPath)); // T-346
 
         var bound = landsOnKeyframe ? await AskEndTrimBoundAsync(inputPath, info, inpoint, keyframes, end, ct).ConfigureAwait(false) : null;
 
@@ -683,8 +693,8 @@ public sealed class SmartCutEngine : ISmartCutEngine
             // T-280: -ss the keyframe minus the format start (I16), 2 ms early and floored to the microsecond (the builder's lead, review
             // rounds 1 and 2), -t to the same end (I17), the latch from the probe. The progress total and the reported start stay the keyframe's.
             var next = matroska && KeyframeAtOrAfter(end, keyframes) is { } following ? info.ToSeekOffset(following) : (TimeSpan?)null;
-            var seek = SmartCutArgsBuilder.EndTrimSeek(
-                inputPath, info.ToSeekOffset(inpoint), end - inpoint, bound?.DropFrom, finalTemp, next);
+            var seek = writer.Apply(SmartCutArgsBuilder.EndTrimSeek(
+                inputPath, info.ToSeekOffset(inpoint), end - inpoint, bound?.DropFrom, finalTemp, next));
             if (!SplitArgsBuilder.SatisfiesCopyInvariant(seek.ToList()))
             {
                 throw new SplitException(
@@ -727,6 +737,7 @@ public sealed class SmartCutEngine : ISmartCutEngine
         var concat = info.HasAudio
             ? SmartCutArgsBuilder.EndTrimConcat(listPath, end - listInpoint, finalTemp)
             : JoinArgsBuilder.ConcatCopy(listPath, finalTemp);
+        writer.Apply(concat);
         if (!JoinArgsBuilder.SatisfiesCopyInvariant(concat.ToList()))
         {
             throw new SplitException(

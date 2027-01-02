@@ -12,6 +12,11 @@ goal; `0.1.0` is the first end-to-end, shippable cut.
   carried before is out of support and gets no more security fixes. Nothing to install: the runtime still ships inside the app.
 
 ### Fixed
+- **A video whose sound, picture or chapters its file name's ending does not usually hold can be cut.** Splitting an
+  `.m4v` with E-AC-3, MP3 or Opus sound or an HEVC picture, a `.3gp` or `.f4v` with AC-3 sound, an `.mp4` with TrueHD, or an
+  `.m4v` or `.mov` with chapters stopped with *Could not write header*. The parts of a split, a Bulk Cut and an exact cut now
+  keep every track under the same name. A video no MP4 can hold (a Matroska file renamed `.mp4`) is refused as it is loaded,
+  before Run, and the message names the track.
 - **A split of a `.ts`, `.mpg` or `.vob` no longer moves sound that pauses where the clock breaks, and says what it cannot
   keep.** Where a recording's sound started late or stopped early beside a point where the clock starts again or jumps by
   over an hour, what followed came out 14 to 16 seconds early; it now stays in place. Where it cannot be kept (a sound

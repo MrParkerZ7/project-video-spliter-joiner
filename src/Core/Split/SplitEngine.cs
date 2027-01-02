@@ -118,6 +118,12 @@ public sealed class SplitEngine : ISplitEngine
         _originalDisposer = originalDisposer ?? throw new ArgumentNullException(nameof(originalDisposer));
     }
 
+    /// <summary>
+    /// T-346 (SPEC-001 I95): why no cut of <paramref name="inputPath"/> can be written under its own name, naming the track, or
+    /// null. The screens ask it as a file is loaded, so the refusal is made before Run; <see cref="SplitAsync"/> asks it too.
+    /// </summary>
+    public static string? TrackRefusal(MediaInfo info, string inputPath) => PartMuxer.For(info, OutputExtensionOf(inputPath)).Refusal;
+
     /// <summary>True when the probe this engine was built over can say where a seek lands (<see cref="ISeekLandingProbe"/>), so an MP4 or QuickTime part's seek is aimed where it lands on its keyframe (T-237); pinned for the production graph, because false is silent.</summary>
     internal bool SeekLandingActive => _landing is not null;
 
@@ -150,6 +156,14 @@ public sealed class SplitEngine : ISplitEngine
         }
 
         var duration = ok.Info.Duration;
+
+        // T-346 (SPEC-001 I95): the muxer the parts are written with; a source no muxer of their name can hold is refused here,
+        // before anything is read or written.
+        var writer = PartMuxer.For(ok.Info, GetOutputExtension(req));
+        if (writer.Refusal is { } refusal)
+        {
+            throw new SplitException(refusal);
+        }
 
         // T-093: the heavy keyframe scan. With MediaProbe's in-flight dedup + shared cache (see
         // MediaProbe.GetKeyframesAsync), the load-time background scan the UI already kicked off is
@@ -241,8 +255,8 @@ public sealed class SplitEngine : ISplitEngine
             // delay (Windows' own encoder writes one) has none, so it came out as one file. Without a keyframe list (sound only, a cover
             // stored before the video) a part cannot be cut at one, and the muxer is still the better of the two.
             var warnings = new List<string>(plan.Warnings.Concat(pieceWarnings).Concat(clockPlan.Warnings));
-            // T-391 (SPEC-001 I88): said once, whichever path writes the parts.
-            var extension = GetOutputExtension(req);
+            // T-391 (SPEC-001 I88): said once, whichever path writes the parts. T-346: by the muxer that writes them.
+            var extension = writer.WrittenAs;
             // T-444 (SPEC-001 I92): a DVD's navigation track is among them, and is said in its own words.
             var navigation = SplitArgsBuilder.LeftOutNavigation(ok.Info, extension).Count;
             if (SplitArgsBuilder.LeftOutTracks(ok.Info, extension).Count > navigation)
@@ -261,20 +275,27 @@ public sealed class SplitEngine : ISplitEngine
                 warnings.Add(UnreadSoundWarning);
             }
 
+            if (writer.LosesCover)
+            {
+                warnings.Add(CoverPictureWarning);
+            }
+
             var hidden = HiddenIn(req, ok.Info, copyStart, edges, selected, plan.Segments.Count, warnings);
             // T-371: the muxer starts a part at its keyframe's place in the file, after sound shown up to one lag later, so a set with a
             // cut that lags is written one run a part, when every part's seek can be settled first. T-372: so is a set with a cut whose
             // keyframe has leading pictures, which the muxer puts in the next part, where they cannot be decoded.
             var settled = new Dictionary<TimeSpan, SettledAim>();
             // T-451: nor where one clock's pause moves the sound of all that is read past it: a sought part starts after it.
-            var muxer = isFullSet && (keyframes.Count == 0 || !SplitArgsBuilder.IsAsfContainer(ok.Info.Container))
+            // T-346: nor where a chapter track is left out: the segment muxer writes no chapters, a part written on its own does.
+            var muxer = isFullSet && writer.ChapterTracks.Count == 0
+                && (keyframes.Count == 0 || !SplitArgsBuilder.IsAsfContainer(ok.Info.Container))
                 && !clockPlan.OneRunAPart
                 && !await ReroutesFullSetAsync(req, ok.Info, keyframes, plan, settled, warnings, ct).ConfigureAwait(false)
                 && !await CutsAfterALongStillAsync(req.InputPath, ok.Info, plan.InteriorSnappedCuts, ct).ConfigureAwait(false);
             // T-375: an AVI that cannot be sought is read from its start by the muxer; a part not selected stays in the temp folder.
             muxer = muxer || await CannotSeekAviAsync(req.InputPath, ok.Info, keyframes, selected, ct).ConfigureAwait(false);
             // T-391: the muxer puts a QuickTime timecode track, which is one sample at the start, into the first part alone.
-            if (muxer && selected.Count > 1 && SplitArgsBuilder.IsQuickTimeName(extension)
+            if (muxer && selected.Count > 1 && SplitArgsBuilder.IsQuickTimeName(writer.WrittenAs)
                 && ok.Info.UnreadableExtras?.Any(SplitArgsBuilder.IsTimecodeTrack) == true)
             {
                 warnings.Add(FirstPartTimecodeWarning);
@@ -649,10 +670,12 @@ public sealed class SplitEngine : ISplitEngine
             ? await _packets.GetKeyframePacketNumbersAsync(req.InputPath, cuts, ct).ConfigureAwait(false)
             : null;
 
+        var writer = PartMuxer.For(info, ext);
         var args = SplitArgsBuilder.SegmentMuxer(
             FfmpegInputPath(req), segmentTimes, tempPattern, delta, hidden.KeepStart, segmentFrames,
             hidden.Until is { } until ? until - info.StartTime : null, info.PictureOrdinal, clockStep,
-            SplitArgsBuilder.LeftOutTracks(info, ext), SplitArgsBuilder.LeftOutSounds(info, ext), strayPast, segmentList);
+            SplitArgsBuilder.LeftOutTracks(info, writer.WrittenAs), SplitArgsBuilder.LeftOutSounds(info, writer.WrittenAs), strayPast,
+            segmentList, writer.Forced, writer.Experimental);
         AssertCopyInvariant(args);
 
         // T-069: the muxer stays a SINGLE ffmpeg pass. The runner reports one monotonic overall
@@ -940,9 +963,11 @@ public sealed class SplitEngine : ISplitEngine
         // parts that end before it, those tracks are read once for the split into a side file instead.
         // Only when picture and sound come first: a part takes them, then the side file's tracks, and keeps the source's order.
         var pictureAndSound = info.VideoStreams.Where(v => !v.IsCoverPicture).Concat(info.AudioStreams).Select(s => s.Index).Order().ToList();
-        var leftOut = SplitArgsBuilder.LeftOutTracks(info, ext); // T-391: they are no reason for a side file
-        var unheard = SplitArgsBuilder.LeftOutSounds(info, ext); // T-441: a part takes no such sound, from either input
-        var side = info.ExtraStreams > leftOut.Count && TakesSeekRoute(req, info, keyframes) && selected.Count(s => !s.IsFinalPart) >= 2
+        var writer = PartMuxer.For(info, ext); // T-346: every part, and its side file, is written with this muxer
+        var leftOut = SplitArgsBuilder.LeftOutTracks(info, writer.WrittenAs); // T-391: they are no reason for a side file
+        var unheard = SplitArgsBuilder.LeftOutSounds(info, writer.WrittenAs); // T-441: a part takes no such sound, from either input
+        var side = info.ExtraStreams > leftOut.Count + writer.ChapterTracks.Count
+            && TakesSeekRoute(req, info, keyframes) && selected.Count(s => !s.IsFinalPart) >= 2
             && pictureAndSound.Count > 0 && pictureAndSound[^1] == pictureAndSound.Count - 1
             ? await WriteSideStreamsAsync(req, info, pictureAndSound.Except(unheard).ToList(), tempDir, ext, ct).ConfigureAwait(false)
             : null;
@@ -1010,6 +1035,7 @@ public sealed class SplitEngine : ISplitEngine
                     FfmpegInputPath(req), planned.SnappedStart, end, sourceStartTime, tempFile, seekFrom, unheard);
             }
 
+            writer.Apply(args);
             AssertCopyInvariant(args);
 
             // T-069: per-part progress is NATURAL here — one ffmpeg run == one part. Wrap this run's
@@ -1045,6 +1071,7 @@ public sealed class SplitEngine : ISplitEngine
                 args = SplitArgsBuilder.PerSegment(
                     FfmpegInputPath(req), planned.SnappedStart, end, sourceStartTime, tempFile, until: until, pictureOrdinal: info.PictureOrdinal,
                     clockStep: clockStep, leftOut: leftOut, unheard: unheard, strayPast: strayPast);
+                writer.Apply(args);
                 AssertCopyInvariant(args);
                 result = await _runner.RunAsync(args, reportedDuration, runProgress, ct).ConfigureAwait(false);
                 ThrowIfFailed(result, args);
@@ -1554,6 +1581,9 @@ public sealed class SplitEngine : ISplitEngine
     private const string UnreadSoundWarning =
         "A sound track that cannot be read (such as an iPhone's Spatial Audio) was not copied.";
 
+    /// <summary>T-346: the muxer that holds the tracks writes no cover picture, where the one the name picks would have.</summary>
+    internal const string CoverPictureWarning = "The cover picture was not copied: a file that holds these tracks does not keep it.";
+
     private const string UncheckedSetWarning = "Some pictures or sound beside a cut may be missing: the video could not be checked.";
 
     private const string LostPictureWarning = "Some pictures beside a cut may be missing: they need pictures from the other side of it.";
@@ -1726,11 +1756,12 @@ public sealed class SplitEngine : ISplitEngine
             keepEnd = edge is null || edge.HasLeadingPictures; // unknown: one frame too many, never one too few
         }
 
+        var writtenAs = PartMuxer.For(info, GetOutputExtension(req)).WrittenAs; // T-346: the caller adds the muxer itself
         return SplitArgsBuilder.PerSegmentSeek(
             FfmpegInputPath(req), start, aim, end, keepEnd, info.StartTime, tempFile, info.VideoStreams[0].TimeBase, until,
             clampEarlyCues: info.ExtraStreams > 0, side, info.PictureOrdinal,
-            SplitArgsBuilder.LeftOutTracks(info, GetOutputExtension(req)),
-            SplitArgsBuilder.LeftOutSounds(info, GetOutputExtension(req)));
+            SplitArgsBuilder.LeftOutTracks(info, writtenAs),
+            SplitArgsBuilder.LeftOutSounds(info, writtenAs));
     }
 
     /// <summary>
@@ -1743,7 +1774,14 @@ public sealed class SplitEngine : ISplitEngine
         // A Matroska source's tracks and attachments go into a Matroska file, whatever the parts are named.
         var matroska = SplitArgsBuilder.IsMatroskaContainer(info.Container);
         var path = Path.Combine(tempDir, "side" + (matroska ? ".mkv" : ext));
-        var args = SplitArgsBuilder.SideStreamsFile(FfmpegInputPath(req), path, matroska, SplitArgsBuilder.LeftOutTracks(info, ext));
+        var writer = PartMuxer.For(info, ext);
+        var args = SplitArgsBuilder.SideStreamsFile(
+            FfmpegInputPath(req), path, matroska, SplitArgsBuilder.LeftOutTracks(info, writer.WrittenAs));
+        if (!matroska)
+        {
+            writer.Apply(args); // T-346: a Matroska side file is ffmpeg's Matroska muxer's, which holds what its source held
+        }
+
         AssertCopyInvariant(args);
         var result = await _runner.RunAsync(args, null, null, ct).ConfigureAwait(false);
         if (result.ExitCode != 0
@@ -2199,9 +2237,12 @@ public sealed class SplitEngine : ISplitEngine
         return Path.GetFullPath(Path.Combine(req.OutputDir, fileName));
     }
 
-    private static string GetOutputExtension(SplitRequest req)
+    private static string GetOutputExtension(SplitRequest req) => OutputExtensionOf(req.InputPath);
+
+    /// <summary>The extension a part of <paramref name="inputPath"/> takes: the source's own, or <c>.mp4</c> for none.</summary>
+    private static string OutputExtensionOf(string inputPath)
     {
-        var ext = Path.GetExtension(req.InputPath);
+        var ext = Path.GetExtension(inputPath);
         return string.IsNullOrEmpty(ext) ? ".mp4" : ext;
     }
 
