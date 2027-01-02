@@ -31,6 +31,9 @@ goal; `0.1.0` is the first end-to-end, shippable cut.
   when the run ends. A playing preview is paused on Split, where it is. The waveform is now drawn after the cut points are
   known, so those come sooner on large `.ts` and `.mpg` files, and Bulk Cut reads such files on one hard disk one after
   another, which is faster than three at once.
+- **A join onto a drive without room is refused at once.** A join of large files could copy for minutes, fail at the end
+  and say to fix or remove a clip. The join now asks the output's drive for room before it writes anything and names how
+  much it needs and how much is free; one that still runs out of space says so.
 - **A join no longer loses subtitles without a word.** An `.mkv` or `.mp4` with subtitles (VobSub, SubRip and other kinds),
   joined into a `.ts`, was reported done with no subtitles in it; so were some joins into `.mpg`, `.vob` and `.wmv`. Such a
   join is now refused before it starts and names the kind of file that keeps them.

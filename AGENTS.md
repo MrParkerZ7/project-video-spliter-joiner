@@ -84,7 +84,8 @@ A .NET 10 WPF app that splits and joins video **without re-encoding**. See [READ
   the disk-full category on the exit code (`-28` == `AVERROR(ENOSPC)`) as well as the stderr phrase,
   because an out-of-space write often leaves only a benign mpegts warning in the tail. `SplitEngine`
   runs a best-effort `DriveInfo` free-space pre-flight (`EnsureEnoughFreeSpace`) that fails early with
-  the friendly message; keep both. Don't surface a raw stderr warning as the headline.
+  the friendly message, and `JoinEngine` asks the same of the output's drive (SPEC-003 I60); keep them. Don't surface a
+  raw stderr warning as the headline.
 - **Errors are copyable and a full log is saved.** `UserFacingError` carries `FullText` + `LogFilePath`
   (with computed `CopyText`/`DetailText`); `ErrorLogWriter` writes the complete stderr + command +
   exit + UTC timestamp to `%LOCALAPPDATA%/VideoSplitJoiner/logs/<op>-<timestamp>.log`, best-effort

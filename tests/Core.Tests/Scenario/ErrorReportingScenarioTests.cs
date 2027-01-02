@@ -149,6 +149,24 @@ public sealed class ErrorReportingScenarioTests : IDisposable
         row.Error.FullText.Should().Be(BenignTail);
     }
 
+    [Trait("case", "SC-errors-R12-S2")]
+    [Trait("serves-spec", "SPEC-016")]
+    [Fact]
+    public async Task SC_errors_R12_S2_Exit28_WithABenignTail_IsShortOfSpace_ThroughTheJoinPath()
+    {
+        var engine = new JoinEngine(
+            new FailingFakeRunner(-28, BenignTail), new FixedInfoProbe(Clip5s, Array.Empty<TimeSpan>()), new ErrorLogWriter(P("logs")),
+            new FakeDiskSpaceProbe(long.MaxValue));
+
+        var result = await engine.JoinAsync(new JoinRequest(new[] { Src("a.mp4"), Src("b.mp4") }, P("joined.mp4")));
+
+        result.Success.Should().BeFalse();
+        result.Refusal!.Mismatches.Should().ContainSingle().Which.Field.Should().Be("disk_space", "exit code -28 classifies on its own");
+        result.FullStdErr.Should().Be(BenignTail);
+        LogFiles(P("logs")).Should().ContainSingle();
+        File.Exists(P("joined.mp4")).Should().BeFalse();
+    }
+
     // ---- R44: a failed log write is a normal outcome ----------------------------------------------------------------------------------
 
     [Trait("case", "SC-errors-R44-F1")]

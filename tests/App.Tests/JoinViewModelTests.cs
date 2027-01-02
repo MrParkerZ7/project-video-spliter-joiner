@@ -6,6 +6,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using FluentAssertions;
 using VideoSplitJoiner.App.ViewModels;
+using VideoSplitJoiner.Core.Errors;
 using VideoSplitJoiner.Core.Join;
 using VideoSplitJoiner.Core.Media;
 using Xunit;
@@ -498,6 +499,52 @@ public sealed class JoinViewModelTests
         await vm.RunJoinAsync();
 
         vm.Operation.Error!.Hint.Should().Be("Fix or remove the offending clip, then try again.");
+    }
+
+    // serves-spec: SPEC-012#I26 - T-209: a join the drive cannot hold is a disk-space error, not a clip to fix.
+    [Trait("serves-spec", "SPEC-012")]
+    [Fact]
+    public async Task RunJoin_DiskSpaceRefusal_IsDiskFull_WithTheFreeSpaceHint()
+    {
+        var (vm, engine, _) = Build();
+        engine.CompatToReturn = CompatReport.Ok();
+        await vm.AddFilesAsync(new[] { Clip1, Clip2 });
+        vm.OutputPath = Output;
+        const string detail = @"Not enough space on 'D:\' for the joined file: it needs about 900 MB, and 100 MB is free.";
+        engine.JoinHandler = _ => JoinResult.Refused(Incompatible("disk_space", detail));
+
+        await vm.RunJoinAsync();
+
+        vm.Operation.State.Should().Be(OperationState.Failed);
+        var err = vm.Operation.Error!;
+        err.Category.Should().Be(ErrorCategory.DiskFull);
+        err.Message.Should().Be("Not enough space to write the output — free up space or choose another output folder.");
+        err.Hint.Should().Be("Free up space on the output drive, or choose a different output folder.");
+        err.DetailText.Should().Be("[disk_space] " + detail);
+        err.HasLogFile.Should().BeFalse();
+        vm.LastResult.Should().BeNull();
+    }
+
+    // serves-spec: SPEC-012#I26 - T-209: a run that filled the drive keeps its full output and log on the disk-space error.
+    [Trait("serves-spec", "SPEC-012")]
+    [Fact]
+    public async Task RunJoin_RunThatFilledTheDrive_IsDiskFull_AndKeepsFullTextAndLog()
+    {
+        var (vm, engine, _) = Build();
+        engine.CompatToReturn = CompatReport.Ok();
+        await vm.AddFilesAsync(new[] { Clip1, Clip2 });
+        vm.OutputPath = Output;
+        const string fullStdErr = "line 1\nError writing trailer: No space left on device";
+        const string logPath = @"C:\logs\join-20270103-000000.log";
+        engine.JoinHandler = _ => JoinResult.RefusedWithLog(
+            Incompatible("disk_space", "ffmpeg concat failed (exit -28)."), logPath, fullStdErr);
+
+        await vm.RunJoinAsync();
+
+        var err = vm.Operation.Error!;
+        err.Category.Should().Be(ErrorCategory.DiskFull);
+        err.FullText.Should().Be(fullStdErr);
+        err.LogFilePath.Should().Be(logPath);
     }
 
     [Fact]

@@ -55,6 +55,12 @@ public sealed class JoinEngine : IJoinEngine
     private readonly IClipClockProbe? _clocks;
     private readonly ErrorLogWriter _logWriter;
 
+    /// <summary>What measures the output drive's free space; pinned by a test to be the real drive for the app's engine.</summary>
+    internal IDiskSpaceProbe DiskProbe { get; }
+
+    /// <summary>What a join asks the drive for beyond its clips' sizes (T-209): the margin of Split's and Bulk Cut's pre-flights.</summary>
+    private const long PreflightMarginBytes = 16L * 1024 * 1024;
+
     /// <summary>How the temp sweep and a refused last step wait between tries (T-295, T-304); a test replaces it.</summary>
     internal Func<TimeSpan, Task> SweepDelay { get; set; } = Task.Delay;
 
@@ -78,7 +84,17 @@ public sealed class JoinEngine : IJoinEngine
     /// full-error log to a temp directory).
     /// </summary>
     public JoinEngine(IFfmpegRunner runner, IMediaProbe probe, ErrorLogWriter logWriter)
+        : this(runner, probe, logWriter, new DriveInfoDiskSpaceProbe())
     {
+    }
+
+    /// <summary>
+    /// Full ctor with an explicit <see cref="IDiskSpaceProbe"/> (T-209, SPEC-003 I60): tests inject a fake to drive the disk
+    /// pre-flight deterministically.
+    /// </summary>
+    public JoinEngine(IFfmpegRunner runner, IMediaProbe probe, ErrorLogWriter logWriter, IDiskSpaceProbe diskProbe)
+    {
+        DiskProbe = diskProbe ?? throw new ArgumentNullException(nameof(diskProbe));
         _runner = runner ?? throw new ArgumentNullException(nameof(runner));
         _probe = probe ?? throw new ArgumentNullException(nameof(probe));
         _heads = probe as IClipHeadProbe; // MediaProbe is one; a probe that is not leaves the list without inpoints
@@ -207,6 +223,13 @@ public sealed class JoinEngine : IJoinEngine
                     "output_exists",
                     $"Output '{outFull}' already exists. Pass Overwrite=true to replace it."),
             }));
+        }
+
+        // T-209 (SPEC-003 I60): a stream copy writes about the clips' bytes again, so a drive that knowably cannot hold them
+        // refuses here, before the output's folder or any working file is made.
+        if (SpaceRefusal(req.InputPaths, outFull) is { } full)
+        {
+            return JoinResult.Refused(CompatReport.Incompatible(new[] { new Mismatch("disk_space", full) }));
         }
 
         var outDir = Path.GetDirectoryName(outFull);
@@ -371,11 +394,14 @@ public sealed class JoinEngine : IJoinEngine
                     + (inFile ? Environment.NewLine + "the file it read its filter from held: " + filter : string.Empty);
                 var logPath = _logWriter.TryWrite("join", command, result.ExitCode, fullStdErr);
 
+                // T-209: a run that filled the drive is told apart, so the screen says to free space, not to drop a clip.
+                var field = FfmpegErrorMapper.Map(result).Category == ErrorCategory.DiskFull ? "disk_space" : "ffmpeg";
+
                 return JoinResult.RefusedWithLog(
                     CompatReport.Incompatible(new[]
                     {
                         new Mismatch(
-                            "ffmpeg",
+                            field,
                             (stoppedPartway
                                 ? StoppedPartway(result.ReachedTime)
                                 : $"ffmpeg concat failed (exit {result.ExitCode}).")
@@ -438,6 +464,37 @@ public sealed class JoinEngine : IJoinEngine
 
             await TempSweep.DeleteAsync(listFile, SweepDelay).ConfigureAwait(false);
             await TempSweep.DeleteAsync(filterFile, SweepDelay).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>
+    /// T-209: why the output's drive knowably cannot hold the joined file, or null. The clips' summed sizes (a clip listed twice
+    /// counts twice) and a margin must be free. The working file lies beside the output, so both are on one drive, and a file
+    /// being overwritten gives no room: it stays until the result is whole. Best-effort, as SPEC-001 I31: a drive that cannot be
+    /// measured, or a clip whose size cannot be read, blocks nothing.
+    /// </summary>
+    private string? SpaceRefusal(IReadOnlyList<string> inputPaths, string outFull)
+    {
+        const long MegaByte = 1024 * 1024;
+        try
+        {
+            var root = Path.GetPathRoot(outFull);
+            if (string.IsNullOrEmpty(root) || DiskProbe.GetAvailableFreeBytes(root) is not { } free)
+            {
+                return null;
+            }
+
+            var needed = inputPaths.Sum(path => new FileInfo(path).Length) + PreflightMarginBytes;
+
+            // What is needed is rounded up and what is free down, so the two never read as enough.
+            return free >= needed
+                ? null
+                : $"Not enough space on '{root}' for the joined file: it needs about {(needed + MegaByte - 1) / MegaByte} MB, "
+                    + $"and {free / MegaByte} MB is free.";
+        }
+        catch
+        {
+            return null; // what cannot be measured blocks nothing
         }
     }
 

@@ -545,6 +545,14 @@ public sealed class JoinViewModel : ObservableObject
             // error that names each mismatch (never surface a broken/half-written file).
             failureSelector: r => r.Success
                 ? null
+                // T-209: short of space is answered by room, not by touching a clip; the words are the mapper's own for -28.
+                : r.Refusal?.Mismatches.FirstOrDefault()?.Field == "disk_space"
+                ? FfmpegErrorMapper.Map(Array.Empty<string>(), -28) with
+                {
+                    RawTail = RefusalDetail(r.Refusal),
+                    LogFilePath = r.LogFilePath,
+                    FullText = r.FullStdErr,
+                }
                 : new UserFacingError(
                     ErrorCategory.IncompatibleJoin,
                     "The clips could not be joined.",
