@@ -546,7 +546,7 @@ public sealed class BulkItemViewModel : ObservableObject
         }
     }
 
-    /// <summary>True when the net result keeps the whole file (intro ≈ 0 AND no outro / outro ≈ EOF) — auto-excluded.</summary>
+    /// <summary>True when the net result keeps the whole file (intro at its start AND no outro / outro ≈ EOF) — auto-excluded.</summary>
     public bool IsNoOpTrim
     {
         get
@@ -556,11 +556,22 @@ public sealed class BulkItemViewModel : ObservableObject
                 return false;
             }
 
-            var introAtStart = EffectiveIntroEnd <= BoundaryEpsilon;
+            var introAtStart = IsAtFileStart(EffectiveIntroEnd);
             var outroAtEof = HasOutro && d - EffectiveOutroStart!.Value <= BoundaryEpsilon;
             return introAtStart && (!HasOutro || outroAtEof);
         }
     }
+
+    /// <summary>
+    /// Whether a cut at <paramref name="time"/> is a cut at the start of the file: within <see cref="BoundaryEpsilon"/> of 0, or at
+    /// or before the first keyframe, which the run's plan takes as the start (<see cref="SplitPlanner.SnapsToFileStart"/>, T-241:
+    /// a picture that starts after its sound has its first keyframe there). Exact takes a request within its on-keyframe
+    /// tolerance as on that keyframe and hands the row to the lossless cut, hence the subtraction on a row Exact cuts; a
+    /// snapped time is a keyframe itself and takes none.
+    /// </summary>
+    private bool IsAtFileStart(TimeSpan time) =>
+        time <= BoundaryEpsilon
+        || SplitPlanner.SnapsToFileStart(ExactCutApplies ? time - SmartCutPlanner.OnKeyframeTolerance : time, Keyframes);
 
     /// <summary>The row's lifecycle state (batch phase when running/finished, else the computed pre-batch state).</summary>
     public RowState RowState => _batchState ?? ComputeBaseRowState();
@@ -1037,7 +1048,7 @@ public sealed class BulkItemViewModel : ObservableObject
                     notes.Add(string.Create(CultureInfo.InvariantCulture, $"cut moved {worstSnap.TotalSeconds:0.0}s to the nearest keyframe"));
                 }
 
-                if (HasOutro && d - OutroStartSnapped!.Value <= BoundaryEpsilon && IntroEndSnapped > BoundaryEpsilon)
+                if (HasOutro && d - OutroStartSnapped!.Value <= BoundaryEpsilon && IntroEndSnapped > BoundaryEpsilon && !IsNoOpTrim)
                 {
                     notes.Add("nothing trimmed from the tail");
                 }

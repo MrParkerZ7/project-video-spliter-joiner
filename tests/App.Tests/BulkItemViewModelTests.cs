@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using FluentAssertions;
@@ -89,6 +90,95 @@ public sealed class BulkItemViewModelTests
         row.IsNoOpTrim.Should().BeTrue();
         row.RowState.Should().Be(RowState.NoOpTrim);
         row.IsEnabled.Should().BeFalse();
+    }
+
+    // ---- A file whose picture starts after 0 (T-241) ------------------------------------------
+
+    // The first keyframe is 1.47 s into the file, then one every 2 s up to 59.47 (the sound starts before the picture, as in a
+    // capture that begins between two keyframes). The run's plan takes that keyframe as the start of the file (T-233).
+    private static async Task<BulkItemViewModel> BuildLatePictureRowAsync(double introSeconds, double durationSeconds = 60)
+    {
+        var probe = new BulkFakeProbe();
+        var duration = TimeSpan.FromSeconds(durationSeconds);
+        probe.ByPath[Path60] = (duration, Enumerable.Range(0, 30).Select(i => TimeSpan.FromSeconds(1.47 + (2 * i))).ToArray());
+        var row = new BulkItemViewModel(Path60, probe, Gate()) { Duration = duration };
+        row.IntroEnd.Requested = TimeSpan.FromSeconds(introSeconds);
+        await row.StartKeyframeScanAsync();
+        return row;
+    }
+
+    [Theory]
+    [InlineData(0.0)] // a video just added
+    [InlineData(1.0)]
+    [InlineData(1.47)]
+    [InlineData(2.4)] // still nearer to the first keyframe than to the second
+    public async Task NoOpTrim_WhenTheIntroSnapsToAFirstKeyframeAfterZero(double introSeconds)
+    {
+        var row = await BuildLatePictureRowAsync(introSeconds);
+
+        row.IntroEnd.Snapped.Should().Be(TimeSpan.FromSeconds(1.47));
+        row.IsNoOpTrim.Should().BeTrue("the first keyframe is the start of the file, as the run's plan has it");
+        row.RowState.Should().Be(RowState.NoOpTrim);
+        row.IsEnabled.Should().BeFalse();
+        row.ExclusionReason.Should().Be("nothing to trim yet — set an intro or outro");
+        row.Invoking(r => r.BuildRequest()).Should().Throw<SplitException>("the run finds no cut to make and skips the row");
+    }
+
+    [Fact]
+    public async Task NotANoOp_WhenTheIntroSnapsToTheSecondKeyframe_OrTheRowHasAnOutro()
+    {
+        var row = await BuildLatePictureRowAsync(2.5); // nearer to 3.47 than to 1.47
+
+        row.IsNoOpTrim.Should().BeFalse();
+        row.RowState.Should().Be(RowState.Ready);
+        row.BuildRequest().SelectedSegmentIndices.Should().Equal(2);
+
+        row.IntroEnd.Requested = TimeSpan.FromSeconds(1.0);
+        row.AddOutro(TimeSpan.FromSeconds(30));
+
+        row.IsNoOpTrim.Should().BeFalse("what follows the outro is removed");
+        row.RowState.Should().Be(RowState.Ready);
+        row.BuildRequest().SelectedSegmentIndices.Should().Equal(1);
+    }
+
+    [Fact]
+    public async Task NoOpTrim_WhenTheIntroSnapsToALateFirstKeyframe_AndTheOutroIsAtTheEnd_WithNoTailNote()
+    {
+        var row = await BuildLatePictureRowAsync(1.0, durationSeconds: 59.9);
+
+        row.AddOutro(TimeSpan.FromSeconds(59.9)); // snaps to 59.47, 0.43 s before the end
+
+        row.RowState.Should().Be(RowState.NoOpTrim);
+        row.Warning.Should().BeNull("a row that trims nothing at all is not told its tail is untouched");
+    }
+
+    [Theory]
+    [InlineData(1.0, true)]
+    [InlineData(1.475, true)] // within Exact's 10 ms of the keyframe: Exact hands the row to the lossless cut
+    [InlineData(2.0, false)] // Exact cuts at 2.0 s, a real trim, though the nearest keyframe is the first
+    public async Task NoOpTrim_UnderExactCut_FollowsTheRequestedIntro(double introSeconds, bool noOp)
+    {
+        var row = await BuildLatePictureRowAsync(introSeconds);
+
+        row.SetExactCut(true);
+
+        row.IsNoOpTrim.Should().Be(noOp);
+        row.RowState.Should().Be(noOp ? RowState.NoOpTrim : RowState.Ready);
+    }
+
+    [Fact]
+    public async Task NotANoOp_WhenALosslessIntroSnapsToASecondKeyframeWithinExactsTolerance()
+    {
+        var probe = new BulkFakeProbe();
+        var duration = TimeSpan.FromSeconds(60);
+        var second = TimeSpan.FromSeconds(1.478); // 8 ms on: every frame a keyframe at 120 fps
+        probe.ByPath[Path60] = (duration, new[] { TimeSpan.FromSeconds(1.47), second, TimeSpan.FromSeconds(3.47) });
+        var row = new BulkItemViewModel(Path60, probe, Gate()) { Duration = duration };
+        row.IntroEnd.Requested = second;
+        await row.StartKeyframeScanAsync();
+
+        row.IsNoOpTrim.Should().BeFalse("the run's plan keeps a cut on the second keyframe");
+        row.BuildRequest().SelectedSegmentIndices.Should().Equal(2);
     }
 
     [Fact]

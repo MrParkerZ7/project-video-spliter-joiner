@@ -12,6 +12,10 @@ goal; `0.1.0` is the first end-to-end, shippable cut.
   carried before is out of support and gets no more security fixes. Nothing to install: the runtime still ships inside the app.
 
 ### Fixed
+- **Bulk Cut no longer calls a video *Ready* and then skips it when its picture starts late.** Where the first keyframe
+  is more than half a second into the file (sound that starts before the picture, or a recording that starts between two
+  keyframes), a row with no intro, or with one that snapped to that keyframe, was counted and then skipped by the run. It
+  now reads *no-op* and is left out before Run, as a row with its intro at 0 is.
 - **Join's compatibility line no longer shows the answer for an earlier list.** After clips were added, removed or
   reordered in quick succession, a check of the earlier list could finish last and overwrite the newer one, leaving
   the line, and with it the Join button, wrong.

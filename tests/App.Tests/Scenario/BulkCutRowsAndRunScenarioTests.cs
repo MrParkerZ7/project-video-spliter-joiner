@@ -598,6 +598,32 @@ public sealed class BulkCutRowsAndRunScenarioTests : IDisposable
         a.KeptDuration!.Value.Should().BeCloseTo(Sec(59.4), TimeSpan.FromMilliseconds(1));
     }
 
+    [Fact]
+    [Trait("case", "SC-bulk-cut-R10-H1")]
+    [Trait("serves-spec", "SPEC-011")]
+    public async Task SC_bulk_cut_R10_H1_APictureThatStartsLate_IsANoOpUntilItsIntroPassesTheFirstKeyframe_AndTheRunLeavesItOut()
+    {
+        var r = Build();
+        var path = P("late");
+        r.Probe.ByPath[path] = (Sec(60), Enumerable.Range(0, 28).Select(i => Sec(3 + (2 * i))).ToArray()); // the picture starts at 3 s
+        await r.Vm.AddFilesAsync(new[] { path });
+        var late = r.Vm.Items.Single(i => i.Path == path);
+        await late.CurrentScanTask;
+        var plain = await RowAsync(r, P("a"));
+        plain.IntroEnd.Requested = Sec(10);
+
+        late.RowState.Should().Be(RowState.NoOpTrim, "nothing is set, and the snap onto 3 s is the start of the file");
+        late.IsExcludedDespiteBeingChecked.Should().BeTrue();
+
+        await RunAsync(r);
+
+        r.Engine.ReceivedItems!.Select(i => i.InputPath).Should().Equal(P("a"));
+
+        late.IntroEnd.Requested = Sec(8);
+
+        late.RowState.Should().Be(RowState.Ready);
+    }
+
     // ---- SPEC-011 I11: the batch overlay outranks the computed state -----------------------------
 
     [Fact]
