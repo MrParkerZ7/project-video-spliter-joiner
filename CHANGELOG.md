@@ -12,6 +12,9 @@ goal; `0.1.0` is the first end-to-end, shippable cut.
   carried before is out of support and gets no more security fixes. Nothing to install: the runtime still ships inside the app.
 
 ### Fixed
+- **A join no longer loses subtitles without a word.** An `.mkv` or `.mp4` with subtitles (VobSub, SubRip and other kinds),
+  joined into a `.ts`, was reported done with no subtitles in it; so were some joins into `.mpg`, `.vob` and `.wmv`. Such a
+  join is now refused before it starts and names the kind of file that keeps them.
 - **A video whose sound, picture or chapters its file name's ending does not usually hold can be cut.** Splitting an
   `.m4v` with E-AC-3, MP3 or Opus sound or an HEVC picture, a `.3gp` or `.f4v` with AC-3 sound, an `.mp4` with TrueHD, or an
   `.m4v` or `.mov` with chapters stopped with *Could not write header*. The parts of a split, a Bulk Cut and an exact cut now

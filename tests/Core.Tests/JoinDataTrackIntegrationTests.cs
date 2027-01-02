@@ -724,6 +724,252 @@ public sealed class JoinDataTrackIntegrationTests : IDisposable
         run.Args.Where((_, i) => i > 0 && run.Args[i - 1] == "-map").Should().Equal(maps.Split(' '));
     }
 
+    /// <summary>Two short lines of a PGS subtitle stream, 320x240, as a <c>.sup</c> file: ffmpeg turns it into the bitmap kinds.</summary>
+    private string PgsFile()
+    {
+        static byte[] Segment(uint time, byte kind, params byte[] data)
+        {
+            var segment = new byte[13 + data.Length];
+            "PG"u8.CopyTo(segment);
+            BinaryPrimitives.WriteUInt32BigEndian(segment.AsSpan(2), time);
+            segment[10] = kind;
+            BinaryPrimitives.WriteUInt16BigEndian(segment.AsSpan(11), (ushort)data.Length);
+            data.CopyTo(segment, 13);
+            return segment;
+        }
+
+        // 320x240; one window of 64x16 at 100,180, drawn in one white colour.
+        byte[] window = { 1, 0, 0, 100, 0, 180, 0, 64, 0, 16 };
+        var line = new byte[] { 0, 0xC0, 64, 1, 0, 0 };
+        var pixels = Enumerable.Range(0, 16).SelectMany(_ => line).ToArray();
+        var picture = new byte[] { 0, 0, 0, 0xC0, 0, 0, (byte)(pixels.Length + 4), 0, 64, 0, 16 }.Concat(pixels).ToArray();
+
+        var bytes = new List<byte>();
+        var number = 0;
+        foreach (var (from, to) in new[] { (45000u, 135000u), (180000u, 225000u) })
+        {
+            bytes.AddRange(Segment(from, 0x16, 1, 64, 0, 240, 0x10, 0, (byte)number++, 0x80, 0, 0, 1, 0, 0, 0, 0, 0, 100, 0, 180));
+            bytes.AddRange(Segment(from, 0x17, window));
+            bytes.AddRange(Segment(from, 0x14, 0, 0, 1, 235, 128, 128, 255));
+            bytes.AddRange(Segment(from, 0x15, picture));
+            bytes.AddRange(Segment(from, 0x80));
+            bytes.AddRange(Segment(to, 0x16, 1, 64, 0, 240, 0x10, 0, (byte)number++, 0, 0, 0, 0));
+            bytes.AddRange(Segment(to, 0x17, window));
+            bytes.AddRange(Segment(to, 0x80));
+        }
+
+        var path = In("lines.sup");
+        File.WriteAllBytes(path, bytes.ToArray());
+        return path;
+    }
+
+    /// <summary>
+    /// 3 s of picture and sound with one subtitle track of <paramref name="codec"/> (ffmpeg's encoder name; <c>copy</c> keeps the
+    /// PGS); <paramref name="broadcast"/> gives the picture and sound a DVD or a broadcast has, which a program stream takes.
+    /// </summary>
+    private async Task<string> SubtitledAsync(
+        string codec, string extension = ".mkv", bool broadcast = false, string? sound = null)
+    {
+        var path = In($"subtitled-{codec}{extension}");
+        var bitmap = codec is "dvdsub" or "dvbsub" or "copy";
+        var subtitles = bitmap ? PgsFile() : In("lines.srt");
+        if (!bitmap)
+        {
+            File.WriteAllText(subtitles, "1\n00:00:00,500 --> 00:00:01,500\nfirst\n\n2\n00:00:02,000 --> 00:00:02,500\nsecond\n");
+        }
+
+        var args = FfmpegArgs.ForFfmpeg().Raw("-y", "-loglevel", "error")
+            .Raw("-f", "lavfi", "-i", "testsrc=duration=3:size=320x240:rate=25")
+            .Raw("-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=3");
+        if (bitmap)
+        {
+            args.Raw("-fix_sub_duration"); // a PGS line has no length until the next one clears it
+        }
+
+        args.Raw("-i", subtitles).Raw("-map", "0:v", "-map", "1:a", "-map", "2:s");
+        args = broadcast
+            ? args.Raw("-c:v", "mpeg2video", "-bf", "2", "-g", "15", "-c:a", "ac3")
+            : args.Raw("-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", sound ?? "aac");
+        if (sound == "pcm_bluray")
+        {
+            args.Raw("-ac", "2");
+        }
+
+        await MakeAsync(args.Raw("-c:s", codec).Output(path));
+        (await PacketCountAsync(path, "s:0")).Should().BePositive("precondition: the clip has subtitles");
+        return path;
+    }
+
+    /// <summary>The join is refused for <paramref name="output"/> with nothing written, and <paramref name="named"/> holds them.</summary>
+    private async Task RefusedAndTheNamedOutputKeepsAsync(string clip, string output, string detail, string named)
+    {
+        var clips = new[] { clip, clip };
+
+        var refused = await JoinAsync(clips, "joined" + output);
+
+        refused.Success.Should().BeFalse("the subtitle would be lost in " + output);
+        var mismatch = refused.Refusal!.Mismatches.Should().ContainSingle().Subject;
+        mismatch.Field.Should().Be("subtitle_track", mismatch.Detail);
+        mismatch.Detail.Should().Be(detail);
+        Directory.GetFiles(_dir, "joined*").Should().BeEmpty("nothing is written");
+
+        var result = await JoinAsync(clips, "joined" + named);
+
+        result.Success.Should().BeTrue(string.Join("; ", result.Refusal?.Mismatches.Select(m => m.Detail) ?? Array.Empty<string>()));
+        (await SubtitleLineCountAsync(result.OutputPath!)).Should().Be(2 * await SubtitleLineCountAsync(clip));
+    }
+
+    /// <summary>The subtitle packets that hold something: an MP4's text track fills each pause with an empty one of 2 bytes.</summary>
+    private static async Task<int> SubtitleLineCountAsync(string path)
+    {
+        var args = FfmpegArgs.ForFfprobe().Raw("-v", "error", "-select_streams", "s:0")
+            .Raw("-show_entries", "packet=size", "-print_format", "json").Input(path);
+        using var json = System.Text.Json.JsonDocument.Parse(await new FfprobeRunner(Locator()).RunJsonAsync(args));
+        return json.RootElement.GetProperty("packets").EnumerateArray()
+            .Count(p => int.Parse(p.GetProperty("size").GetString()!, System.Globalization.CultureInfo.InvariantCulture) > 2);
+    }
+
+    // serves-spec: SPEC-003#I59 - T-446, the repro, written first: two .mkv clips with a VobSub track joined into a .ts, .mts or
+    // .m2t were reported done with the subtitle written as data nothing reads, and into .m2ts ffmpeg stopped.
+    [Trait("serves-spec", "SPEC-003")]
+    [SkippableTheory]
+    [InlineData(".ts")]
+    [InlineData(".mts")]
+    [InlineData(".m2t")]
+    [InlineData(".M2TS")]
+    public async Task A_vobsub_subtitle_of_an_mkv_is_not_lost_in_a_transport_stream(string output)
+    {
+        RequireBinaries();
+        var clip = await SubtitledAsync("dvdsub");
+
+        await RefusedAndTheNamedOutputKeepsAsync(clip, output,
+            $"Clip 1 has a VobSub subtitle, which a file ending in {output.ToLowerInvariant()} cannot hold. To join: give the "
+            + "output a name ending in .mkv, which keeps it.", ".mkv");
+    }
+
+    // serves-spec: SPEC-003#I59 - T-446: a transport stream's writer takes a text or PGS subtitle as data too.
+    [Trait("serves-spec", "SPEC-003")]
+    [SkippableTheory]
+    [InlineData("srt", "a SubRip subtitle", ".mkv")]
+    [InlineData("ass", "an ASS subtitle", ".mkv")]
+    [InlineData("webvtt", "a WebVTT subtitle", ".mkv")]
+    [InlineData("copy", "a PGS subtitle", ".mkv")]
+    public async Task A_subtitle_a_transport_stream_takes_as_data_is_refused(string codec, string held, string names)
+    {
+        RequireBinaries();
+        var clip = await SubtitledAsync(codec);
+
+        await RefusedAndTheNamedOutputKeepsAsync(clip, ".ts",
+            $"Clip 1 has {held}, which a file ending in .ts cannot hold. To join: give the output a name ending in {names}, "
+            + "which keeps it.", names);
+    }
+
+    // serves-spec: SPEC-003#I59 - T-446, from the review: the name offered keeps the sound too. A transport stream takes FLAC
+    // sound as data, so an .mkv is never sent to one; a Blu-ray's LPCM goes into no Matroska file, so its clip goes to .m2ts.
+    [Trait("serves-spec", "SPEC-003")]
+    [SkippableTheory]
+    [InlineData(".mkv", "flac", ".ts", ".mkv")]
+    [InlineData(".mkv", "flac", ".mpg", ".mkv")]
+    [InlineData(".m2ts", "pcm_bluray", ".ts", ".m2ts")]
+    public async Task The_name_offered_keeps_the_sound_as_well(string source, string sound, string output, string named)
+    {
+        RequireBinaries();
+        var clip = await SubtitledAsync("copy", source, sound: sound);
+        var clips = new[] { clip, clip };
+
+        var refused = await JoinAsync(clips, "joined" + output);
+
+        refused.Refusal!.Mismatches.Should().ContainSingle().Which.Detail.Should()
+            .Contain($"ending in {named}, which keeps it.");
+        var result = await JoinAsync(clips, "joined" + named);
+        result.Success.Should().BeTrue(string.Join("; ", result.Refusal?.Mismatches.Select(m => m.Detail) ?? Array.Empty<string>()));
+        var info = ((ProbeResult.ProbeSucceeded)await new MediaProbe(new FfprobeRunner(Locator())).ProbeAsync(result.OutputPath!)).Info;
+        info.AudioStreams.Select(a => a.CodecName).Should().Equal(sound);
+        (await SubtitleLineCountAsync(result.OutputPath!)).Should().Be(2 * await SubtitleLineCountAsync(clip));
+    }
+
+    // serves-spec: SPEC-003#I59 - T-446: an .mp4's VobSub track was written as data the same way, and .mp4 is what keeps it.
+    [Trait("serves-spec", "SPEC-003")]
+    [SkippableFact]
+    public async Task A_vobsub_subtitle_of_an_mp4_is_not_lost_in_a_transport_stream()
+    {
+        RequireBinaries();
+        var clip = await SubtitledAsync("dvdsub", ".mp4");
+
+        await RefusedAndTheNamedOutputKeepsAsync(clip, ".ts",
+            "Clip 1 has a VobSub subtitle, which a file ending in .ts cannot hold. To join: give the output a name ending in "
+            + ".mp4, which keeps it.", ".mp4");
+    }
+
+    // serves-spec: SPEC-003#I59 - T-446: an MP4's text subtitle was left out of a .wmv with no word, and written as data in .ts.
+    [Trait("serves-spec", "SPEC-003")]
+    [SkippableTheory]
+    [InlineData(".mp4", ".ts")]
+    [InlineData(".mp4", ".wmv")]
+    [InlineData(".mp4", ".vob")]
+    [InlineData(".mov", ".ts")]
+    [InlineData(".3gp", ".ts")]
+    [InlineData(".mp4", ".wma")]
+    public async Task An_mp4_text_subtitle_is_not_lost_in_a_transport_stream_or_wmv(string source, string output)
+    {
+        RequireBinaries();
+        var clip = await SubtitledAsync("mov_text", source, broadcast: output == ".vob");
+
+        await RefusedAndTheNamedOutputKeepsAsync(clip, output,
+            $"Clip 1 has an MP4 text subtitle, which a file ending in {output} cannot hold. To join: give the output a name "
+            + $"ending in {source}, which keeps it.", source);
+    }
+
+    // serves-spec: SPEC-003#I59 - T-446, from the review: an .mp4's TTML subtitle was lost the same way.
+    [Trait("serves-spec", "SPEC-003")]
+    [SkippableTheory]
+    [InlineData(".ts")]
+    [InlineData(".wmv")]
+    public async Task A_ttml_subtitle_is_not_lost_in_a_transport_stream_or_wmv(string output)
+    {
+        RequireBinaries();
+        var clip = await SubtitledAsync("ttml", ".mp4");
+
+        await RefusedAndTheNamedOutputKeepsAsync(clip, output,
+            $"Clip 1 has a TTML subtitle, which a file ending in {output} cannot hold. To join: give the output a name ending "
+            + "in .mp4, which keeps it.", ".mp4");
+    }
+
+    // serves-spec: SPEC-003#I59 - T-446: a program stream takes only a DVD's kind of subtitle: a broadcast's DVB subtitle joined
+    // into .mpg was reported done with none in it.
+    [Trait("serves-spec", "SPEC-003")]
+    [SkippableTheory]
+    [InlineData(".mpg")]
+    [InlineData(".vob")]
+    public async Task A_dvb_subtitle_is_not_lost_in_a_program_stream(string output)
+    {
+        RequireBinaries();
+        var clip = await SubtitledAsync("dvbsub", ".ts", broadcast: true);
+
+        await RefusedAndTheNamedOutputKeepsAsync(clip, output,
+            $"Clip 1 has a DVB subtitle, which a file ending in {output} cannot hold. To join: give the output a name ending in "
+            + ".ts, which keeps it.", ".ts");
+    }
+
+    // serves-spec: SPEC-003#I59 - T-446: not refused where the output holds the subtitle.
+    [Trait("serves-spec", "SPEC-003")]
+    [SkippableTheory]
+    [InlineData("dvdsub", ".mp4", false, ".mov")]
+    [InlineData("dvdsub", ".mkv", false, ".mp4")]
+    [InlineData("dvdsub", ".mkv", true, ".vob")]
+    [InlineData("dvbsub", ".ts", true, ".ts")]
+    [InlineData("copy", ".mkv", false, ".m2ts")]
+    public async Task A_subtitle_the_output_holds_is_joined(string codec, string source, bool broadcast, string output)
+    {
+        RequireBinaries();
+        var clip = await SubtitledAsync(codec, source, broadcast);
+
+        var result = await JoinAsync(new[] { clip, clip }, "joined" + output);
+
+        result.Success.Should().BeTrue(string.Join("; ", result.Refusal?.Mismatches.Select(m => m.Detail) ?? Array.Empty<string>()));
+        (await PacketCountAsync(result.OutputPath!, "s:0")).Should().Be(2 * await PacketCountAsync(clip, "s:0"));
+    }
+
     // serves-spec: SPEC-003#I54 - T-444: a program stream without a navigation track gave its pictures the same trouble: into
     // .mp4 some were written at another picture's time, and into .mkv ffmpeg stopped with "Can't write packet with unknown
     // timestamp".
@@ -1182,6 +1428,58 @@ public sealed class JoinDataTrackIntegrationTests : IDisposable
         mismatch.Field.Should().Be("mp4_subtitle");
         mismatch.Detail.Should().Contain(named).And.Contain("ending in .mp4").And.Contain("without its subtitle");
         run.Args.Should().BeEmpty("nothing is launched");
+    }
+
+    // serves-spec: SPEC-003#I59 - T-446, what is said and what is named, on scripted tracks: b VobSub, t SubRip, x ASS, w WebVTT,
+    // q PGS, e DVB, z teletext, m MP4 text; T first says the clips are transport streams.
+    [Trait("serves-spec", "SPEC-003")]
+    [Theory]
+    [InlineData("v a b b", "joined.ts", "VobSub subtitles", ".mkv, which keeps them.")]
+    [InlineData("v a t q", "joined.ts", "SubRip and PGS subtitles", ".mkv, which keeps them.")]
+    [InlineData("v a t x w", "joined.mpg", "SubRip, ASS and WebVTT subtitles", ".mkv, which keeps them.")]
+    [InlineData("v a e t", "joined.ts", "a SubRip subtitle", ".mkv, which keeps them.")]
+    [InlineData("v a q q", "joined.mpeg", "PGS subtitles", ".mkv, which keeps them.")]
+    [InlineData("v a e", "joined.m2ts", "a DVB subtitle", ".mkv, which keeps it.")]
+    [InlineData("T v a q q", "joined.ts", "PGS subtitles", ".m2ts, which keeps them.")]
+    [InlineData("T v a e", "joined.asf", "a DVB subtitle", ".ts, which keeps it.")]
+    [InlineData("T v a z", "joined.vob", "a teletext subtitle", ".ts, which keeps it.")]
+    [InlineData("T v a e z", "joined.mpg", "DVB and teletext subtitles", ".ts, which keeps them.")]
+    [InlineData("T v a z", "joined.wma", "a teletext subtitle", ".ts, which keeps it.")]
+    [InlineData("T v a e q", "joined.mpg", "DVB and PGS subtitles", ".mkv, which keeps them.")]
+    [InlineData("v a t", "joined.dvd", "a SubRip subtitle", ".mkv, which keeps it.")]
+    [InlineData("v a m", "joined.vob", "an MP4 text subtitle", ".mp4, which keeps it.")]
+    public async Task A_lost_subtitle_is_named_with_an_output_that_keeps_every_one(
+        string tracks, string output, string held, string names)
+    {
+        var (result, run) = await JoinLayoutsAsync(output, tracks, tracks);
+
+        result.Success.Should().BeFalse();
+        var mismatch = result.Refusal!.Mismatches.Should().ContainSingle().Subject;
+        mismatch.Field.Should().Be("subtitle_track", mismatch.Detail);
+        mismatch.Detail.Should().Be($"Clip 1 has {held}, which a file ending in {Path.GetExtension(output)} cannot hold. "
+            + $"To join: give the output a name ending in {names}");
+        run.Args.Should().BeEmpty("nothing is launched");
+    }
+
+    // serves-spec: SPEC-003#I59 - not asked: an output that holds the subtitle, one ffmpeg answers for itself, a codec that was
+    // not measured, and a subtitle only a later clip has, which is left out and said (I51).
+    [Trait("serves-spec", "SPEC-003")]
+    [Theory]
+    [InlineData("v a e", "v a e", "joined.TS")]
+    [InlineData("T v a e z", "T v a e z", "joined.ts")]
+    [InlineData("v a q", "v a q", "joined.m2ts")]
+    [InlineData("v a b", "v a b", "joined.vob")]
+    [InlineData("v a t", "v a t", "joined.mkv")]
+    [InlineData("v a t", "v a t", "joined.mp4")]
+    [InlineData("v a b", "v a b", "joined.mov")]
+    [InlineData("v a s", "v a s", "joined.ts")]
+    [InlineData("v a", "v a t", "joined.ts")]
+    public async Task A_subtitle_that_is_held_or_not_asked_about_is_launched(string first, string second, string output)
+    {
+        var (result, run) = await JoinLayoutsAsync(output, first, second);
+
+        result.Success.Should().BeTrue(string.Join("; ", result.Refusal?.Mismatches.Select(m => m.Detail) ?? Array.Empty<string>()));
+        run.Args.Should().NotBeEmpty();
     }
 
     private async Task<(JoinResult Result, ArgsRecorder Run)> JoinLayoutsAsync(string output, params string[] layouts)
@@ -1739,7 +2037,9 @@ public sealed class JoinDataTrackIntegrationTests : IDisposable
     /// <summary>
     /// One letter a track: v picture, a sound, p a cover picture, d data of no known codec, s such a subtitle, u such a sound;
     /// t a subtitle, m an MP4's subtitle, g and k data tracks of two kinds and c a chapter track that ffmpeg knows; h is g counting
-    /// its time in other steps, j a second video in MJPEG that runs as a video, f an attached font.
+    /// its time in other steps, j a second video in MJPEG that runs as a video, f an attached font; n a DVD's navigation track,
+    /// l its LPCM sound, b its subtitle (VobSub); x an ASS, w a WebVTT, q a PGS, e a DVB and z a teletext subtitle. A first
+    /// letter T makes the clip a transport stream.
     /// </summary>
     private static MediaInfo Layout(string tracks)
     {
@@ -1748,6 +2048,8 @@ public sealed class JoinDataTrackIntegrationTests : IDisposable
         var unreadable = new List<StreamInfo>();
         var others = new List<StreamInfo>();
         var kinds = tracks.Split(' ');
+        var transport = kinds[0] == "T";
+        kinds = transport ? kinds[1..] : kinds;
         for (var i = 0; i < kinds.Length; i++)
         {
             switch (kinds[i])
@@ -1776,6 +2078,21 @@ public sealed class JoinDataTrackIntegrationTests : IDisposable
                 case "f":
                     others.Add(new StreamInfo(i, "ttf", "attachment", null, null, null, null, null, null));
                     break;
+                case "x":
+                    others.Add(new StreamInfo(i, "ass", "subtitle", null, null, null, null, null, null));
+                    break;
+                case "w":
+                    others.Add(new StreamInfo(i, "webvtt", "subtitle", null, null, null, null, null, null));
+                    break;
+                case "q":
+                    others.Add(new StreamInfo(i, "hdmv_pgs_subtitle", "subtitle", null, null, null, null, null, null));
+                    break;
+                case "e":
+                    others.Add(new StreamInfo(i, "dvb_subtitle", "subtitle", null, null, null, null, null, null));
+                    break;
+                case "z":
+                    others.Add(new StreamInfo(i, "dvb_teletext", "subtitle", null, null, null, null, null, null));
+                    break;
                 case "h":
                     others.Add(new StreamInfo(i, "bin_data", "data", null, null, null, null, null, "1/1000", CodecTag: "gpmd"));
                     break;
@@ -1802,7 +2119,8 @@ public sealed class JoinDataTrackIntegrationTests : IDisposable
         }
 
         var extras = others.Count + video.Count(v => v.IsCoverPicture);
-        var container = kinds.Contains("n") ? "mpeg" : "matroska,webm"; // a navigation track is a DVD's program stream
+        // a navigation track is a DVD's program stream
+        var container = transport ? "mpegts" : kinds.Contains("n") ? "mpeg" : "matroska,webm";
         return new MediaInfo(TimeSpan.FromSeconds(3), container, video, audio, default, extras, unreadable, others);
     }
 

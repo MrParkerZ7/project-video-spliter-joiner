@@ -259,6 +259,16 @@ public sealed class JoinEngine : IJoinEngine
                 }));
             }
 
+            // T-446: a subtitle the output's writer does not hold is written as data nothing reads, or left out, and the join
+            // reported done. Behind the two above, whose names keep the DVD sound and the data as well.
+            if (data.Refusal is null && LostSubtitleRefusal(clips[0], req.InputPaths[0], data.OwnTracks, outFull) is { } lost)
+            {
+                return JoinResult.Refused(CompatReport.Incompatible(new[]
+                {
+                    new Mismatch("subtitle_track", lost),
+                }));
+            }
+
             if (data.Refusal is not null)
             {
                 return JoinResult.Refused(CompatReport.Incompatible(new[]
@@ -1073,8 +1083,9 @@ public sealed class JoinEngine : IJoinEngine
     /// <summary>
     /// T-444 (SPEC-003 I55): why a DVD's LPCM sound or subtitles that the join would copy are refused for this output, and the
     /// names that keep them; null where nothing is in the way. LPCM (<c>pcm_dvd</c>) is read back only from a program stream:
-    /// a transport stream's writer takes it as data, and the others fail. Subtitles are asked about for a program stream
+    /// a transport stream's writer takes it as data, and the others fail. Subtitles are asked about here for a program stream
     /// source only: it keeps them into <c>.mp4</c>, Matroska and NUT too, and a transport stream takes them as data.
+    /// <see cref="LostSubtitleRefusal"/> asks of any other source.
     /// </summary>
     private static string? DvdTrackRefusal(MediaInfo first, IReadOnlyList<int>? mapped, string outFull)
     {
@@ -1093,6 +1104,93 @@ public sealed class JoinEngine : IJoinEngine
         return $"Clip 1 has {held}, which a file ending in {extension} cannot hold. To join: give the output a name ending in "
             + (sound ? ".vob or .mpg." : ".mp4, .mkv or .vob.");
     }
+
+    /// <summary>
+    /// T-446 (SPEC-003 I59): why a subtitle the join would copy is refused for this output, and the names that keep it; null where
+    /// nothing is in the way. Only the outputs of <see cref="SubtitlesHeld"/> and the codecs of <see cref="SubtitleName"/> are
+    /// asked about.
+    /// </summary>
+    private static string? LostSubtitleRefusal(MediaInfo first, string firstPath, IReadOnlyList<int>? mapped, string outFull)
+    {
+        var extension = Path.GetExtension(outFull).ToLowerInvariant();
+        if (SubtitlesHeld(extension) is not { } held)
+        {
+            return null;
+        }
+
+        var copied = (first.OtherTracks ?? Array.Empty<StreamInfo>())
+            .Where(t => SubtitleName(t.CodecName) is not null && (mapped is null || mapped.Contains(t.Index)))
+            .ToList();
+        var lost = copied.Where(t => !held.Contains(t.CodecName)).ToList();
+        if (lost.Count == 0)
+        {
+            return null;
+        }
+
+        var kinds = lost.Select(t => SubtitleName(t.CodecName)!).Distinct().ToList();
+        var said = lost.Count > 1
+            ? (kinds.Count == 1 ? kinds[0] : $"{string.Join(", ", kinds.Take(kinds.Count - 1))} and {kinds[^1]}") + " subtitles"
+            : $"{(kinds[0] is "ASS" or "MP4 text" ? "an" : "a")} {kinds[0]} subtitle";
+
+        // The name holds every subtitle of clip 1's, and what else such a clip has.
+        var keeps = OutputThatKeeps(first, firstPath, copied);
+        return $"Clip 1 has {said}, which a file ending in {extension} cannot hold. To join: give the output a name ending in "
+            + $"{keeps}, which keeps {(copied.Count > 1 ? "them" : "it")}.";
+    }
+
+    /// <summary>
+    /// T-446: the output named for a clip whose subtitles would be lost. The clip's own kind of file decides, since a name its
+    /// subtitles alone would allow can lose its sound or picture: a transport stream's writer takes FLAC, PCM and Vorbis sound
+    /// as data. An MP4 or QuickTime clip keeps to its family (a <c>.mov</c> takes what an <c>.mp4</c> does not, and so may a
+    /// <c>.3gp</c>); a transport stream to one, by the subtitles it has (Matroska takes neither a Blu-ray's LPCM sound nor
+    /// teletext); any other clip goes to <c>.mkv</c>.
+    /// </summary>
+    private static string OutputThatKeeps(MediaInfo first, string firstPath, IReadOnlyList<StreamInfo> copied)
+    {
+        bool All(params string[] codecs) => copied.All(t => codecs.Contains(t.CodecName));
+
+        if (first.Container.Contains("mp4", StringComparison.OrdinalIgnoreCase) || copied.Any(t => t.CodecName == "mov_text"))
+        {
+            var own = Path.GetExtension(firstPath).ToLowerInvariant();
+            return own == ".mov" || (own is ".m4v" or ".3gp" or ".3g2" && All("mov_text")) ? own : ".mp4";
+        }
+
+        if (first.Container != "mpegts")
+        {
+            return ".mkv";
+        }
+
+        return All("hdmv_pgs_subtitle") ? ".m2ts" : All("dvb_subtitle", "dvb_teletext") ? ".ts" : ".mkv";
+    }
+
+    /// <summary>
+    /// T-446: the subtitle codecs an output of this name holds (measured with the bundled build); null for a name that is not
+    /// asked about, where ffmpeg takes the subtitle or stops by itself. A transport stream holds DVB's two kinds, an
+    /// <c>.m2ts</c> the PGS kind only, a program stream a DVD's, and <c>.wmv</c>, <c>.asf</c> and <c>.wma</c> none.
+    /// </summary>
+    private static string[]? SubtitlesHeld(string extension) => extension switch
+    {
+        ".ts" or ".mts" or ".m2t" => new[] { "dvb_subtitle", "dvb_teletext" },
+        ".m2ts" => new[] { "hdmv_pgs_subtitle" },
+        ".vob" or ".mpg" or ".mpeg" or ".dvd" => new[] { "dvd_subtitle" },
+        ".wmv" or ".asf" or ".wma" => Array.Empty<string>(),
+        _ => null,
+    };
+
+    /// <summary>What a subtitle of a measured codec is called; null for a codec that was not measured, which is left as it is.</summary>
+    private static string? SubtitleName(string codec) => codec switch
+    {
+        "dvd_subtitle" => "VobSub",
+        "subrip" => "SubRip",
+        "ass" => "ASS",
+        "webvtt" => "WebVTT",
+        "hdmv_pgs_subtitle" => "PGS",
+        "dvb_subtitle" => "DVB",
+        "dvb_teletext" => "teletext",
+        "mov_text" => "MP4 text",
+        "ttml" => "TTML",
+        _ => null,
+    };
 
     /// <summary>
     /// T-443: how many data tracks ffmpeg knows the join would copy: those of clip 1's that <paramref name="mapped"/> holds (null

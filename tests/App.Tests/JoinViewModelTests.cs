@@ -444,6 +444,7 @@ public sealed class JoinViewModelTests
     [InlineData("mp4_subtitle", "Clip 1 has an MP4 text subtitle")]
     [InlineData("data_track", "Clip 1 has a data track")]
     [InlineData("dvd_track", "Clip 1 has DVD subtitles")]
+    [InlineData("subtitle_track", "Clip 1 has a SubRip subtitle")]
     [InlineData("clock_restart", "Clip 1 ('a.vob') holds a clock that starts again")]
     [InlineData("clock_jump", "Clip 1 ('a.ts') holds a clock that jumps 9:57 ahead")]
     [InlineData("untimed_pictures", "Clip 1 holds H.264 pictures with no time")]
