@@ -331,11 +331,11 @@ public sealed class ThumbnailTransportStreamSeekTests : IDisposable
         var early = FfmpegThumbnailService.BuildArgs("in.ts", S(5), 160, "out.jpg", earlySeekStart: S(Start)).ToList().ToList();
 
         today.Skip(today.IndexOf("-ss")).Should().Equal(
-            "-ss", "5", "-i", "in.ts", "-frames:v", "1", "-vf", "scale=160:-1", "-y", "out.jpg");
+            "-ss", "5", "-i", "in.ts", "-frames:v", "1", "-update", "1", "-vf", "scale=160:-1", "-y", "out.jpg");
         skipping.Skip(skipping.IndexOf("-ss")).Should().Equal(
-            "-ss", "5", "-nofind_stream_info", "-i", "in.mp4", "-frames:v", "1", "-vf", "scale=160:-1", "-y", "out.jpg");
+            "-ss", "5", "-nofind_stream_info", "-i", "in.mp4", "-frames:v", "1", "-update", "1", "-vf", "scale=160:-1", "-y", "out.jpg");
         early.Skip(early.IndexOf("-copyts")).Should().Equal(
-            "-copyts", "-ss", "2", "-i", "in.ts", "-ss", "6.443444", "-frames:v", "1", "-vf", "scale=160:-1", "-y", "out.jpg");
+            "-copyts", "-ss", "2", "-i", "in.ts", "-ss", "6.443444", "-frames:v", "1", "-update", "1", "-vf", "scale=160:-1", "-y", "out.jpg");
     }
 
     // serves-spec: SPEC-005#I34 - the seconds on the new tokens are culture-invariant: a comma-decimal machine writes 1.443444, never 1,443444

@@ -12,7 +12,7 @@ namespace VideoSplitJoiner.Core.Thumbnails;
 /// the ffmpeg CLI, with a bounded (LRU) time-bucket cache and best-effort (never-throws) semantics.
 ///
 /// <para><b>ffmpeg args (fast, frame-accurate seek):</b> <c>-ss &lt;t&gt;</c> BEFORE <c>-i &lt;input&gt;</c>,
-/// then <c>-frames:v 1 -vf scale=&lt;width&gt;:-1 -y &lt;temp.jpg&gt;</c>. The input seek jumps to the keyframe
+/// then <c>-frames:v 1 -update 1 -vf scale=&lt;width&gt;:-1 -y &lt;temp.jpg&gt;</c>. The input seek jumps to the keyframe
 /// before <c>t</c> and decodes from there to <c>t</c> itself, so the picture is the frame at the (bucketed) time,
 /// not the keyframe (measured on MP4, MOV and MKV).</para>
 ///
@@ -479,8 +479,12 @@ public sealed class FfmpegThumbnailService : IThumbnailService
             args.Input(inputPath);
         }
 
+        // T-242, SPEC-005 I41: one picture under the name as it is. Without -update 1 the image2 muxer reads the name as a sequence
+        // template, so a %d-style sequence in the cache folder's path got no picture. Doubling each % does not do it: a name with no
+        // sequence in it is not unescaped, so 50%% would be a folder that is not there.
         return args
             .Raw("-frames:v", "1")
+            .Raw("-update", "1")
             .Raw("-vf", $"scale={width.ToString(CultureInfo.InvariantCulture)}:-1")
             .Raw("-y")
             .Output(tempPath);

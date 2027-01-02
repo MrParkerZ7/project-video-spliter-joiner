@@ -144,7 +144,7 @@ public sealed class StreamInfoSkipTests : IDisposable
 
         tokens.Should().Equal(
             "-hide_banner", "-nostdin", "-ss", "5", "-i", input,
-            "-frames:v", "1", "-vf", "scale=160:-1", "-y", temp);
+            "-frames:v", "1", "-update", "1", "-vf", "scale=160:-1", "-y", temp);
     }
 
     // SPEC-006#I3 — the waveform's MP4/MOV args carry the flag immediately before -i.

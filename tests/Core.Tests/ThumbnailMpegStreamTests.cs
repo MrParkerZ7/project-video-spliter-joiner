@@ -88,7 +88,7 @@ public sealed class ThumbnailMpegStreamTests : IDisposable
         (await NewService(runner).GetThumbnailAsync(input, S(5), 160, CancellationToken.None)).Should().NotBeNull();
 
         FromSeek(runner.Commands.Should().ContainSingle().Which).Should().Equal(
-            "-copyts", "-ss", "2", "-i", input, "-ss", "5.522422", "-frames:v", "1", "-vf", "scale=160:-1", "-y");
+            "-copyts", "-ss", "2", "-i", input, "-ss", "5.522422", "-frames:v", "1", "-update", "1", "-vf", "scale=160:-1", "-y");
     }
 
     // serves-spec: SPEC-005#I39 - with no start to trim by, today's command.
@@ -102,7 +102,7 @@ public sealed class ThumbnailMpegStreamTests : IDisposable
         await NewService(runner, start: null).GetThumbnailAsync(input, S(5), 160, CancellationToken.None);
 
         FromSeek(runner.Commands.Should().ContainSingle().Which).Should().Equal(
-            "-ss", "5", "-i", input, "-frames:v", "1", "-vf", "scale=160:-1", "-y");
+            "-ss", "5", "-i", input, "-frames:v", "1", "-update", "1", "-vf", "scale=160:-1", "-y");
     }
 
     // serves-spec: SPEC-005#I39 - an early-seek run that yields nothing is run once more with today's command (I34's rule).
@@ -116,7 +116,7 @@ public sealed class ThumbnailMpegStreamTests : IDisposable
         (await NewService(runner).GetThumbnailAsync(input, S(5), 160, CancellationToken.None)).Should().NotBeNull();
 
         runner.Commands.Should().HaveCount(2);
-        FromSeek(runner.Commands[1]).Should().Equal("-ss", "5", "-i", input, "-frames:v", "1", "-vf", "scale=160:-1", "-y");
+        FromSeek(runner.Commands[1]).Should().Equal("-ss", "5", "-i", input, "-frames:v", "1", "-update", "1", "-vf", "scale=160:-1", "-y");
     }
 
     // serves-spec: SPEC-005#I39 - under ffmpeg's seek offset a program stream is read from the start; from the offset on, an exact request
@@ -132,7 +132,7 @@ public sealed class ThumbnailMpegStreamTests : IDisposable
         await service.GetExactThumbnailAsync(input, S(0.05), 160, CancellationToken.None);
         await service.GetExactThumbnailAsync(input, SplitArgsBuilder.FfmpegSeekOffset, 160, CancellationToken.None);
 
-        FromSeek(runner.Commands[0]).Should().Equal("-i", input, "-ss", "0.05", "-frames:v", "1", "-vf", "scale=160:-1", "-y");
+        FromSeek(runner.Commands[0]).Should().Equal("-i", input, "-ss", "0.05", "-frames:v", "1", "-update", "1", "-vf", "scale=160:-1", "-y");
         runner.Commands[1].Should().ContainInConsecutiveOrder("-copyts", "-ss", "0", "-i", input, "-ss", "0.652856");
     }
 
@@ -153,9 +153,9 @@ public sealed class ThumbnailMpegStreamTests : IDisposable
         await service.GetExactThumbnailAsync(input, S(7.25), 160, CancellationToken.None);
 
         runner.Commands.Should().HaveCount(3);
-        FromSeek(runner.Commands[0]).Should().Equal("-i", input, "-ss", "90", "-frames:v", "1", "-vf", "scale=160:-1", "-y");
-        FromSeek(runner.Commands[1]).Should().Equal("-i", input, "-frames:v", "1", "-vf", "scale=160:-1", "-y");
-        FromSeek(runner.Commands[2]).Should().Equal("-i", input, "-ss", "7.25", "-frames:v", "1", "-vf", "scale=160:-1", "-y");
+        FromSeek(runner.Commands[0]).Should().Equal("-i", input, "-ss", "90", "-frames:v", "1", "-update", "1", "-vf", "scale=160:-1", "-y");
+        FromSeek(runner.Commands[1]).Should().Equal("-i", input, "-frames:v", "1", "-update", "1", "-vf", "scale=160:-1", "-y");
+        FromSeek(runner.Commands[2]).Should().Equal("-i", input, "-ss", "7.25", "-frames:v", "1", "-update", "1", "-vf", "scale=160:-1", "-y");
     }
 
     // serves-spec: SPEC-005#I39 - a file named like MPEG video that does not start like it keeps today's command.
@@ -172,7 +172,7 @@ public sealed class ThumbnailMpegStreamTests : IDisposable
         await NewService(runner).GetThumbnailAsync(input, S(5), 160, CancellationToken.None);
 
         FromSeek(runner.Commands.Should().ContainSingle().Which).Should().Equal(
-            "-ss", "5", "-i", input, "-frames:v", "1", "-vf", "scale=160:-1", "-y");
+            "-ss", "5", "-i", input, "-frames:v", "1", "-update", "1", "-vf", "scale=160:-1", "-y");
     }
 
     // serves-spec: SPEC-005#I39 - the sniff: the four bytes, and nothing for a file that is shorter, missing or a folder.
