@@ -128,7 +128,7 @@ public sealed class ExactThumbnailRowTests : IDisposable
         thumbs.BucketedRequests.Should().BeEmpty();
     }
 
-    // serves-spec: SPEC-011#I61 / SPEC-011#I164 - a row whose Exact cut falls back (HEVC), in Exact mode, grabs its chip exactly at the
+    // serves-spec: SPEC-011#I61 / SPEC-011#I164 - a row whose Exact cut falls back (MPEG-2), in Exact mode, grabs its chip exactly at the
     // SNAPPED cut: the run cuts at the keyframe, and so does the picture.
     [Trait("serves-spec", "SPEC-011")]
     [Fact]
@@ -136,12 +136,12 @@ public sealed class ExactThumbnailRowTests : IDisposable
     {
         var (vm, probe, thumbs) = Build(exact: true);
         var path = MakeVideo("phone.mp4");
-        var row = await AddAsync(vm, probe, path, videoCodec: "hevc");
+        var row = await AddAsync(vm, probe, path, videoCodec: "mpeg2video");
 
         row.IntroEnd.Requested = S(11);
         await SettleAsync(row);
 
-        row.ExactCutApplies.Should().BeFalse("precondition: Exact cannot cut HEVC");
+        row.ExactCutApplies.Should().BeFalse("precondition: Exact cannot cut MPEG-2");
         ExactTimes(thumbs, path).Last().Should().Be(S(10));
         ExactTimes(thumbs, path).Should().NotContain(S(11));
         thumbs.BucketedRequests.Should().BeEmpty();

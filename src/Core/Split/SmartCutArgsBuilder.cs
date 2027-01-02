@@ -16,7 +16,9 @@ namespace VideoSplitJoiner.Core.Split;
 /// <para>Sound is never re-encoded (T-331): every track of the result is the source's own packets of the kept range
 /// (<see cref="JointCopy"/>), so each keeps its codec, channels and rate, and none is written twice at the joint.</para>
 ///
-/// <para>The kept part is never written to a file of its own (T-190): the concat reads the source itself from the
+/// <para>HEVC takes one run more (T-201): <see cref="HevcHead"/>, <see cref="HevcTailCopy"/>, <see cref="HevcJointCopy"/>.</para>
+///
+/// <para>For every other codec the kept part is never written to a file of its own (T-190): the concat reads the source itself from the
 /// boundary keyframe (<see cref="RenderJointList"/>), so the kept bytes are written once and the joint lands on time.</para>
 /// </summary>
 public static class SmartCutArgsBuilder
@@ -31,7 +33,9 @@ public static class SmartCutArgsBuilder
         {
             ["h264"] = "libx264",
             ["avc1"] = "libx264",
-            // hevc/h265, vp8, mpeg4 and mpeg2video are deliberately absent: see UnsupportedVideoCodecs.
+            ["hevc"] = HevcEncoder, // T-201: joined by three runs of its own
+            ["h265"] = HevcEncoder,
+            // vp8, mpeg4 and mpeg2video are deliberately absent: see UnsupportedVideoCodecs.
             ["vp9"] = "libvpx-vp9",
             ["av1"] = "libsvtav1",
         };
@@ -58,16 +62,10 @@ public static class SmartCutArgsBuilder
         $"frame-exact cutting is not supported yet for videos with {(codec == "unknown" ? "this kind of" : codec)} sound";
 
     /// <summary>
-    /// Video codecs whose head/tail joint is known to break, each with the reason a user reads on the row (T-189, T-202).
+    /// Video codecs whose head/tail joint is known to break, each with the reason a user reads on the row (T-202).
     /// They are checked BEFORE the generic "no known encoder" branch so the row names a cause the user can act on.
     ///
-    /// <para><b>HEVC.</b> The concat output takes its codec configuration from the first file, the re-encoded head (hev1
-    /// extradata), while the copied tail's slices refer to parameter sets that exist only in the source's hvc1 extradata.
-    /// The concat demuxer puts parameter sets in-band automatically for H.264 only (<c>h264_mp4toannexb</c>), so an HEVC
-    /// final decodes with errors and wrong frames from the joint on. Measured by <c>SmartCutJointIntegrity</c>; the
-    /// repair is T-201, and it must pass that check before HEVC goes back into <see cref="VideoEncoders"/>.</para>
-    ///
-    /// <para><b>MPEG-4 Part 2</b> (T-202), the same way: the head's VOL header becomes the file's, so every frame after the
+    /// <para><b>MPEG-4 Part 2</b> (T-202): the head's VOL header becomes the file's, so every frame after the
     /// joint of a source with qpel, MPEG quantisation or Xvid's own settings decoded wrong, and a source with B-frames
     /// printed muxer timestamp lines besides. Only a source matching the head encoder's own settings passed, and the probe
     /// cannot tell one.</para>
@@ -82,14 +80,36 @@ public static class SmartCutArgsBuilder
     private static readonly IReadOnlyDictionary<string, string> UnsupportedVideoCodecs =
         new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
         {
-            ["hevc"] = HevcUnsupportedReason,
-            ["h265"] = HevcUnsupportedReason,
             ["mpeg4"] = Mpeg4UnsupportedReason,
             ["mpeg2video"] = Mpeg2UnsupportedReason,
             ["vp8"] = Vp8UnsupportedReason,
         };
 
-    private const string HevcUnsupportedReason = "frame-exact cutting is not supported for HEVC/H.265 video yet";
+    private const string HevcEncoder = "libx265";
+
+    /// <summary>
+    /// Why Exact refuses a Dolby Vision HEVC video (T-201), in the words the row shows: the re-encoded head has none of the
+    /// per-picture data a Dolby Vision player reads, so the picture would change at the joint. No parentheses.
+    /// </summary>
+    internal const string DolbyVisionReason = "frame-exact cutting is not supported yet for Dolby Vision video";
+
+    /// <summary>Why Exact refuses HEVC outside MP4, QuickTime and Matroska (T-201): its joint was measured in those only. No parentheses.</summary>
+    internal const string HevcContainerReason = "frame-exact cutting is not supported yet for HEVC/H.265 video in this kind of file";
+
+    /// <summary>
+    /// Why Exact refuses an HEVC video with a second layer (T-201; transparency, a phone's spatial video): the head is re-encoded
+    /// from the base layer alone. No parentheses.
+    /// </summary>
+    internal const string HevcLayersReason = "frame-exact cutting is not supported yet for HEVC/H.265 video with transparency or a second view";
+
+    /// <summary>True for a source whose first video stream is HEVC.</summary>
+    internal static bool IsHevc(MediaInfo info)
+    {
+        ArgumentNullException.ThrowIfNull(info);
+        return info.HasVideo
+            && (string.Equals(info.VideoStreams[0].CodecName, "hevc", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(info.VideoStreams[0].CodecName, "h265", StringComparison.OrdinalIgnoreCase));
+    }
 
     private const string Mpeg4UnsupportedReason = "frame-exact cutting is not supported for MPEG-4 Part 2 video such as Xvid or DivX yet";
 
@@ -163,6 +183,17 @@ public static class SmartCutArgsBuilder
     /// does not matter at one GOP.
     /// </summary>
     public const int Vp9HeadCrf = 24;
+
+    /// <summary>
+    /// The x265 preset of an HEVC head (T-201, SPEC-001 I96), as <see cref="X264HeadPreset"/> is for H.264.
+    /// </summary>
+    public const string X265HeadPreset = "superfast";
+
+    /// <summary>
+    /// The x265 rate factor of an HEVC head (T-201, SPEC-001 I96; the encoder's own default is 28): with it the head scores
+    /// above a default-settings head on every source measured.
+    /// </summary>
+    public const int X265HeadCrf = 18;
 
     /// <summary>
     /// Why Exact refuses a source whose format <c>start_time</c> is not zero (T-190), in the words the Bulk Cut row and the
@@ -425,6 +456,19 @@ public static class SmartCutArgsBuilder
                 reason = Av1PixelFormatReason;
                 return false;
             }
+
+            // T-201: what the HEVC joint was not proven on.
+            if (IsHevc(info))
+            {
+                reason = info.VideoStreams[0].HasDolbyVision ? DolbyVisionReason
+                    : !matroska && !SplitArgsBuilder.IsMovContainer(info.Container) ? HevcContainerReason
+                    : null;
+                if (reason is not null)
+                {
+                    videoEncoder = null;
+                    return false;
+                }
+            }
         }
 
         if (info.HasAudio)
@@ -490,6 +534,9 @@ public static class SmartCutArgsBuilder
     /// <summary>The output names ffmpeg writes with its MOV muxer, the one that takes <c>-video_track_timescale</c>.</summary>
     private static readonly string[] MovMuxerExtensions = { ".mp4", ".mov", ".m4v", ".m4a", ".m4b", ".3gp", ".3g2", ".psp" };
 
+    private static bool IsMovMuxerName(string path) =>
+        MovMuxerExtensions.Contains(Path.GetExtension(path), StringComparer.OrdinalIgnoreCase);
+
     /// <summary>
     /// The video timescale the head of an MP4 or QuickTime cut is written with (T-364, SPEC-001 I44): the source's own, from
     /// its time base <c>1/N</c>. The concat demuxer does not convert the source's times to the head's clock, so a head on
@@ -499,9 +546,10 @@ public static class SmartCutArgsBuilder
     /// </summary>
     private static string? HeadTimescale(MediaInfo info, string headPath)
     {
+        // T-201: an HEVC Matroska cut has .mp4 parts, on the source's millisecond clock; no other Matroska cut has such a head.
         if (!info.HasVideo
-            || !SplitArgsBuilder.IsMovContainer(info.Container)
-            || !MovMuxerExtensions.Contains(Path.GetExtension(headPath), StringComparer.OrdinalIgnoreCase))
+            || (!SplitArgsBuilder.IsMovContainer(info.Container) && !SplitArgsBuilder.IsMatroskaContainer(info.Container))
+            || !IsMovMuxerName(headPath))
         {
             return null;
         }
@@ -540,7 +588,24 @@ public static class SmartCutArgsBuilder
         MediaInfo info,
         string videoEncoder,
         string outputPath,
-        bool lossless = false)
+        bool lossless = false) => Head(inputPath, start, end, info, videoEncoder, outputPath, lossless, forHevcJoint: false);
+
+    /// <summary>
+    /// The head of an HEVC joint (T-201): <see cref="HeadReencode"/> with the picture alone, tagged <c>hev1</c>, and with
+    /// <c>repeat-headers=1</c>, which puts its parameter sets in each of its keyframes: the joined file's own are the source's.
+    /// </summary>
+    public static FfmpegArgs HevcHead(string inputPath, TimeSpan start, TimeSpan end, MediaInfo info, string outputPath) =>
+        Head(inputPath, start, end, info, HevcEncoder, outputPath, lossless: false, forHevcJoint: true);
+
+    private static FfmpegArgs Head(
+        string inputPath,
+        TimeSpan start,
+        TimeSpan end,
+        MediaInfo info,
+        string videoEncoder,
+        string outputPath,
+        bool lossless,
+        bool forHevcJoint)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(inputPath);
         ArgumentException.ThrowIfNullOrWhiteSpace(outputPath);
@@ -568,7 +633,7 @@ public static class SmartCutArgsBuilder
         args.Raw("-ss", SplitPlanner.ToFfmpegSeconds(info.ToSeekOffset(start)))
             .Input(inputPath)
             .Raw("-t", SplitPlanner.ToFfmpegSeconds(duration))
-            .Raw("-map", "0");
+            .Raw("-map", forHevcJoint ? VideoMap(info) : "0");
 
         if (info.HasVideo)
         {
@@ -601,6 +666,21 @@ public static class SmartCutArgsBuilder
                 args.Raw("-deadline", "good", "-cpu-used", Vp9HeadCpuUsed.ToString(System.Globalization.CultureInfo.InvariantCulture), "-row-mt", "1");
                 args.Raw("-crf", Vp9HeadCrf.ToString(System.Globalization.CultureInfo.InvariantCulture), "-b:v", "0");
             }
+            else if (string.Equals(videoEncoder, HevcEncoder, StringComparison.Ordinal))
+            {
+                args.Raw("-preset", X265HeadPreset);
+                args.Raw("-crf", X265HeadCrf.ToString(System.Globalization.CultureInfo.InvariantCulture));
+                if (forHevcJoint)
+                {
+                    args.Raw("-x265-params", "repeat-headers=1");
+                }
+
+                // A cut inside one GOP is this file: hvc1, which every player takes.
+                if (IsMovMuxerName(outputPath))
+                {
+                    args.Raw("-tag:v", forHevcJoint ? InBandTag : "hvc1");
+                }
+            }
 
             // Reproduce the source's pixel format + resolution so the concat demuxer accepts the join.
             var v = info.VideoStreams[0];
@@ -622,12 +702,122 @@ public static class SmartCutArgsBuilder
 
         // T-331: one codec, rate and channel count for every track turned a second track that differs into packets declared as
         // the first's. -copypriorss 0: the input seek reads from the keyframe before `start`, and none of that sound is kept.
-        if (info.HasAudio)
+        if (info.HasAudio && !forHevcJoint)
         {
             args.Raw("-c:a", "copy", "-copypriorss", "0");
         }
 
         return args.Output(outputPath);
+    }
+
+    /// <summary>The MP4 and QuickTime tag of an HEVC track whose parameter sets may be in its packets; <c>hvc1</c> forbids them.</summary>
+    private const string InBandTag = "hev1";
+
+    /// <summary>The <c>-map</c> of the first video stream of a file read as input 0.</summary>
+    private static string VideoMap(MediaInfo info) =>
+        string.Create(System.Globalization.CultureInfo.InvariantCulture, $"0:{info.VideoStreams[0].Index}");
+
+    /// <summary>
+    /// The copied part of an HEVC joint (T-201): the source's picture from the boundary keyframe, copied, with the source's
+    /// parameter sets put in every keyframe packet.
+    ///
+    /// <code>
+    /// -y -copyts -f concat -safe 0 -i &lt;list&gt; -map 0:&lt;picture&gt; -c copy [-t &lt;length + 1 s&gt;]
+    ///   -bsf:v setts=pts=PTS-STARTPTS:dts=DTS-STARTPTS,noise=drop=lt(pts*tb\,-0.0005),hevc_mp4toannexb [-video_track_timescale &lt;N&gt;] -tag:v hev1 &lt;output&gt;
+    /// </code>
+    ///
+    /// <para><b>Why a run of its own.</b> The copied pictures name their parameter sets by number, and so do the head's: without
+    /// the source's sets at the joint every picture after it decoded with the head's. The concat demuxer puts them there for H.264
+    /// only, and <c>hevc_mp4toannexb</c> over the joined stream puts the source's sets behind the head's own as well, which
+    /// spoils the head. So the kept picture is written twice, this time into a file of its own.</para>
+    ///
+    /// <para>The list is <see cref="RenderEndTrimList"/> with no end. <c>setts</c> counts the times from the keyframe, the
+    /// first packet, and <c>noise</c> drops the pictures stored behind it and shown before it (an open GOP's leading pictures):
+    /// the head holds those, and no later picture refers to them. <c>-t</c> only bounds what is read: the join makes the exact end.</para>
+    /// </summary>
+    public static FfmpegArgs HevcTailCopy(string listFilePath, TimeSpan? length, MediaInfo info, string outputPath)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(listFilePath);
+        ArgumentException.ThrowIfNullOrWhiteSpace(outputPath);
+        ArgumentNullException.ThrowIfNull(info);
+
+        var args = FfmpegArgs.ForFfmpeg()
+            .Raw("-y")
+            .Raw("-copyts")
+            .Raw("-f", "concat")
+            .Raw("-safe", "0")
+            .Input(listFilePath)
+            .Raw("-map", VideoMap(info))
+            .Raw("-c", "copy");
+        if (length is { } l)
+        {
+            args.Raw("-t", SplitPlanner.ToFfmpegSeconds(l + TimeSpan.FromSeconds(1)));
+        }
+
+        args.Raw("-bsf:v", @"setts=pts=PTS-STARTPTS:dts=DTS-STARTPTS,noise=drop=lt(pts*tb\,-0.0005),hevc_mp4toannexb");
+        if (HeadTimescale(info, outputPath) is { } timescale)
+        {
+            args.Raw("-video_track_timescale", timescale);
+        }
+
+        return args.Raw("-tag:v", InBandTag).Output(outputPath);
+    }
+
+    /// <summary>
+    /// The concat list of an HEVC joint (T-201): nothing of the copied part, the head, the copied part.
+    ///
+    /// <code>
+    /// file '&lt;tail&gt;'
+    /// outpoint -100
+    /// duration 0
+    /// file '&lt;head&gt;'
+    /// inpoint 0
+    /// duration &lt;HeadEnd − Start&gt;
+    /// file '&lt;tail&gt;'
+    /// inpoint 0
+    /// </code>
+    ///
+    /// <para>The concat takes the file's own parameter sets from its FIRST entry. The empty one makes them the source's, which
+    /// nearly all of the file is, so a player that opens it or seeks into the copied part has the right ones.</para>
+    /// </summary>
+    public static string RenderHevcJointList(string headPath, TimeSpan headDuration, string tailPath)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(headPath);
+        ArgumentException.ThrowIfNullOrWhiteSpace(tailPath);
+
+        var tail = $"file {JoinArgsBuilder.QuoteConcatPath(Path.GetFullPath(tailPath))}";
+        return string.Join(
+            "\n",
+            tail,
+            "outpoint -100",
+            "duration 0",
+            $"file {JoinArgsBuilder.QuoteConcatPath(Path.GetFullPath(headPath))}",
+            "inpoint 0",
+            $"duration {SplitPlanner.ToFfmpegSeconds(headDuration)}",
+            tail,
+            "inpoint 0") + "\n";
+    }
+
+    /// <summary>
+    /// The join of an HEVC cut (T-201): <see cref="JointCopy"/>, or for a Matroska source <see cref="MatroskaJointCopy"/>, over
+    /// <see cref="RenderHevcJointList"/>'s list, whose files hold the picture alone. Its tag is <c>hev1</c> in an MP4 or
+    /// QuickTime file, since the packets carry parameter sets.
+    /// </summary>
+    public static FfmpegArgs HevcJointCopy(
+        string listFilePath,
+        string sourcePath,
+        TimeSpan start,
+        TimeSpan? length,
+        MediaInfo info,
+        string outputPath,
+        TimeSpan? nextKeyframe = null)
+    {
+        ArgumentNullException.ThrowIfNull(info);
+
+        var joined = info with { VideoStreams = new[] { info.VideoStreams[0] } };
+        return SplitArgsBuilder.IsMatroskaContainer(info.Container)
+            ? MatroskaJointCopy(listFilePath, sourcePath, start, length, joined, outputPath, nextKeyframe, pictureAt: 0)
+            : JointCopy(listFilePath, sourcePath, start, length, joined, outputPath, nextKeyframe, pictureAt: 0, tag: InBandTag);
     }
 
     /// <summary>
@@ -665,7 +855,9 @@ public static class SmartCutArgsBuilder
         TimeSpan? length,
         MediaInfo info,
         string outputPath,
-        TimeSpan? nextKeyframe = null)
+        TimeSpan? nextKeyframe = null,
+        int? pictureAt = null,
+        string? tag = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(listFilePath);
         ArgumentException.ThrowIfNullOrWhiteSpace(sourcePath);
@@ -684,7 +876,7 @@ public static class SmartCutArgsBuilder
         }
 
         args.Input(sourcePath);
-        MapByIndex(args, info);
+        MapByIndex(args, info, pictureAt);
         args.Raw("-c", "copy").Raw("-copypriorss", "0");
         if (length is { } outputLength)
         {
@@ -692,6 +884,11 @@ public static class SmartCutArgsBuilder
         }
 
         DropFromNextGop(args, start, nextKeyframe, MovNextGopMargin);
+        if (tag is not null)
+        {
+            args.Raw("-tag:v", tag);
+        }
+
         return args
             .Raw("-map_chapters", "-1")
             .Output(outputPath);
@@ -721,7 +918,8 @@ public static class SmartCutArgsBuilder
         TimeSpan? length,
         MediaInfo info,
         string outputPath,
-        TimeSpan? nextKeyframe = null)
+        TimeSpan? nextKeyframe = null,
+        int? pictureAt = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(listFilePath);
         ArgumentException.ThrowIfNullOrWhiteSpace(sourcePath);
@@ -740,7 +938,7 @@ public static class SmartCutArgsBuilder
         }
 
         args.Input(sourcePath);
-        MapByIndex(args, info);
+        MapByIndex(args, info, pictureAt);
         args.Raw("-c", "copy").Raw("-copypriorss", "0");
         if (length is { } outputLength)
         {
@@ -802,13 +1000,16 @@ public static class SmartCutArgsBuilder
     /// </summary>
     private static readonly TimeSpan MovNextGopMargin = TimeSpan.FromMilliseconds(0.1);
 
-    /// <summary>One <c>-map</c> per picture and sound stream, by index: the picture from input 0, the sound from input 1.</summary>
-    private static void MapByIndex(FfmpegArgs args, MediaInfo info)
+    /// <summary>
+    /// One <c>-map</c> per picture and sound stream, by index: the picture from input 0, the sound from input 1.
+    /// <paramref name="pictureAt"/> is the picture's index in input 0 where that is not the source's.
+    /// </summary>
+    private static void MapByIndex(FfmpegArgs args, MediaInfo info, int? pictureAt)
     {
         foreach (var stream in info.VideoStreams.Concat(info.AudioStreams).OrderBy(s => s.Index))
         {
             var input = stream.IsAudio ? 1 : 0;
-            args.Raw("-map", string.Create(System.Globalization.CultureInfo.InvariantCulture, $"{input}:{stream.Index}"));
+            args.Raw("-map", string.Create(System.Globalization.CultureInfo.InvariantCulture, $"{input}:{(stream.IsAudio ? stream.Index : pictureAt ?? stream.Index)}"));
         }
     }
 

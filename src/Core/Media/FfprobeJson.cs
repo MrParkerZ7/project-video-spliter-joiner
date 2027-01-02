@@ -90,6 +90,16 @@ internal sealed class FfprobeStream
     // T-352: a VP9 .webm with transparency carries the tag alpha_mode 1.
     [JsonPropertyName("tags")]
     public Dictionary<string, string>? Tags { get; set; }
+
+    // T-201: a Dolby Vision stream lists a "DOVI configuration record".
+    [JsonPropertyName("side_data_list")]
+    public List<FfprobeSideData>? SideData { get; set; }
+}
+
+internal sealed class FfprobeSideData
+{
+    [JsonPropertyName("side_data_type")]
+    public string? Type { get; set; }
 }
 
 internal sealed class FfprobeDisposition
@@ -146,7 +156,11 @@ internal sealed class FfprobeNalFraming
     [JsonPropertyName("nal_length_size")]
     public string? NalLengthSize { get; set; }
 
-    // The stream's extradata as ffprobe's -show_data hex dump; only the opening read asks for it, for HEVC's framing (T-354).
+    // The stream's codec; only the read of an HEVC keyframe asks for it (T-201).
+    [JsonPropertyName("codec_name")]
+    public string? CodecName { get; set; }
+
+    // The stream's extradata as ffprobe's -show_data hex dump, for HEVC's framing (T-354).
     [JsonPropertyName("extradata")]
     public string? Extradata { get; set; }
 }

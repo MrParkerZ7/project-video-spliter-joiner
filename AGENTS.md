@@ -108,12 +108,13 @@ A .NET 10 WPF app that splits and joins video **without re-encoding**. See [READ
   `JoinEngine`: it re-encodes the picture of at most one GOP — the head fragment (requested start → next keyframe), or the
   whole range if it lies inside one GOP (no keyframe between start and end) — and stream-copies the rest; sound is never
   re-encoded (T-331): every track is the source's own packets of the kept range, the concat giving only the picture; a
-  start already on a keyframe, a source whose codecs it cannot reproduce (HEVC), a file whose name and contents disagree
+  start already on a keyframe, a source whose codecs it cannot reproduce (MPEG-2, MPEG-4 Part 2, VP8), a file whose name and contents disagree
   about Matroska, or a source other than Matroska/WebM whose timestamps do not start at zero (MPEG-TS), falls back to the lossless cut; every `-ss` counts from
   the format start (`MediaInfo.ToSeekOffset`), and on Matroska/WebM each seek is first asked of the demuxer, since a late seek
   index hands it pictures from before a keyframe (T-352), and a Matroska joint's copied part is compared with the source
   before the file is kept (`CopiedPartMatchesAsync`: its first decoded pictures and its last second); the kept part is read from the source by the concat
-  itself (two ffmpeg runs), and the cut starts on the first video frame at or after the requested time (T-190). The head
+  itself (two ffmpeg runs), but HEVC's is written once more on its own, since its packets need the source's parameter sets (three runs, T-201: never put
+  `hevc_mp4toannexb` on the join, which spoils the head), and the cut starts on the first video frame at or after the requested time (T-190). The head
   seeks to its keyframe BEFORE it decodes (`-ss` before `-i`, T-191), and each run reports into its own slice of the row's
   fraction (`SmartCutCost`, the one cost function the Bulk Cut batch weight shares): never add the seek back after `-i`. The head is checked against the source (frame count and first frame) and a mismatch falls back
   to the lossless cut: the input seek loses the leading pictures of an MPEG-4 key frame. The keyframe the head ends on must be an

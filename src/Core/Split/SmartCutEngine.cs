@@ -71,7 +71,8 @@ public interface ISmartCutEngine
 /// <c>[head, the source itself with inpoint/outpoint]</c> (<see cref="SmartCutArgsBuilder.RenderJointList"/>), taking the
 /// sound from the source beside it (<see cref="SmartCutArgsBuilder.JointCopy"/>). The kept
 /// part is never copied into a file of its own first, so it is written once, and the joint lands on its boundary frame
-/// with no audio overlap. A source whose format <c>start_time</c> is not zero and that is not Matroska/WebM is a FALLBACK
+/// with no audio overlap. <b>HEVC takes three (T-201):</b> its copied part needs the source's parameter sets in its packets, which
+/// is a run of its own (<see cref="SmartCutArgsBuilder.HevcTailCopy"/>). A source whose format <c>start_time</c> is not zero and that is not Matroska/WebM is a FALLBACK
 /// (<see cref="SmartCutArgsBuilder.TryResolveEncoders"/>).</para>
 ///
 /// <para><b>Matroska and WebM (T-352, SPEC-001 I45/I46).</b> They are cut like the rest, whatever their format start is: every
@@ -266,7 +267,8 @@ public sealed class SmartCutEngine : ISmartCutEngine
 
         // T-223: the copied part starts at HeadEnd, and behind a keyframe that is not an IDR (an open GOP: x264 open-gop=1, some
         // cameras) it is not self-contained - its frames refer to the GOP before it and the SPS/PPS are the head's - so the final
-        // printed decoder errors and lost frames at the joint with exit code 0. Asked per HeadEnd (a file can mix both), only
+        // printed decoder errors and lost frames at the joint with exit code 0. HEVC is not asked: its copied part is made to
+        // start clean (T-201, CopyHevcTailAsync). Asked per HeadEnd (a file can mix both), only
         // where there is a joint (a FullReencode has no copied part), and before anything is written: a keyframe that is not
         // provably an IDR (the probe could not say included) is a fall back, never an Exact cut on unknown ground. An end trim has
         // no head and no joint: its file is the source's own packets from the keyframe, as the lossless cut's is.
@@ -276,6 +278,13 @@ public sealed class SmartCutEngine : ISmartCutEngine
             && await IsIdrAsync(_frames, inputPath, plan.HeadEnd!.Value, ct).ConfigureAwait(false) is not true)
         {
             return new SmartCutResult(null, plan.Strategy, FellBack: true, NotAnIdrKeyframeReason, TimeSpan.Zero);
+        }
+
+        // T-201: the head of an HEVC video with a second layer would lose it. What cannot be read is not cut.
+        var hevc = SmartCutArgsBuilder.IsHevc(ok.Info);
+        if (hevc && plan.HasReencode && await ReadHevcLayersAsync(inputPath, ok.Info, ct).ConfigureAwait(false) is not 1)
+        {
+            return new SmartCutResult(null, plan.Strategy, FellBack: true, SmartCutArgsBuilder.HevcLayersReason, TimeSpan.Zero);
         }
 
         // T-237: an end trim on an MP4 or QuickTime file seeks to its start with the list's inpoint, and where that lands is the demuxer's
@@ -319,7 +328,10 @@ public sealed class SmartCutEngine : ISmartCutEngine
                 return trimmed.FellBack ? trimmed : trimmed with { Warning = cutShort };
             }
 
-            var headPath = Path.Combine(tempDir, "head" + ext);
+            // T-201: the parts of an HEVC joint are .mp4 for a Matroska cut too: a Matroska file has no decoding times for its
+            // first packets, and the joint list's empty entry would let those through.
+            var hevcJoint = hevc && plan.Strategy == SmartCutStrategy.HeadReencode;
+            var headPath = Path.Combine(tempDir, "head" + (hevcJoint ? ".mp4" : ext));
             var finalTemp = Path.Combine(tempDir, "final" + ext);
 
             // The row's fraction (T-191): the head encode owns [0, w), the concat [w, 1), w = the head's share of the cut's cost
@@ -342,8 +354,10 @@ public sealed class SmartCutEngine : ISmartCutEngine
             var lossless = mayBeLossless ? await ReadTransformBypassAsync(inputPath, ct).ConfigureAwait(false) : false;
 
             var writer = PartMuxer.For(ok.Info, ext);
-            var headArgs = writer.Apply(SmartCutArgsBuilder.HeadReencode(
-                inputPath, plan.Start, headEnd, ok.Info, vEnc!, headPath, lossless == true));
+            var headArgs = hevcJoint
+                ? SmartCutArgsBuilder.HevcHead(inputPath, plan.Start, headEnd, ok.Info, headPath)
+                : writer.Apply(SmartCutArgsBuilder.HeadReencode(
+                    inputPath, plan.Start, headEnd, ok.Info, vEnc!, headPath, lossless == true));
 
             // ffmpeg's time= counts the head's OUTPUT time, 0 .. HeadEnd - Start.
             var headRun = await _runner.RunAsync(
@@ -391,7 +405,7 @@ public sealed class SmartCutEngine : ISmartCutEngine
             // T-331: the concat matches the head's streams to the source's by position. The MP4 muxer leaves out a sound track with no
             // packet in the head's window, and one left out ahead of the picture moves the picture up: the concat would then take the
             // source's sound for it, and the final had no video. Asked only of a file with sound ahead of its picture.
-            if (ok.Info.HasVideo && !await HeadKeepsThePictureInPlaceAsync(headPath, ok.Info, ct).ConfigureAwait(false))
+            if (ok.Info.HasVideo && !hevcJoint && !await HeadKeepsThePictureInPlaceAsync(headPath, ok.Info, ct).ConfigureAwait(false))
             {
                 return new SmartCutResult(null, plan.Strategy, FellBack: true, SoundLayoutReason, TimeSpan.Zero);
             }
@@ -403,11 +417,30 @@ public sealed class SmartCutEngine : ISmartCutEngine
             // T-352 / T-360: a list of a source with sound has no outpoint; its end is the output's -t (JointCopy says why).
             // A Matroska source with no video is refused before, so its list never has one.
             var matroska = SplitArgsBuilder.IsMatroskaContainer(ok.Info.Container);
-            await File.WriteAllTextAsync(
-                listPath,
-                SmartCutArgsBuilder.RenderJointList(
-                    headPath, headEndTime - plan.Start, inputPath, headEndTime, matroska || ok.Info.HasAudio ? null : plan.End, headFromZero: matroska),
-                ct).ConfigureAwait(false);
+            var copiedFrom = headShare; // where the concat's slice of the row's fraction begins
+            string list;
+            if (hevcJoint)
+            {
+                // T-201: the copied part's own run gets half of what the head leaves of the row's fraction.
+                copiedFrom = headShare + ((1d - headShare) / 2);
+                var tailPath = await CopyHevcTailAsync(
+                    inputPath, ok.Info, headEndTime, plan.End, tempDir, rowProgress.Slice(headShare, copiedFrom), ct).ConfigureAwait(false);
+                if (tailPath is null)
+                {
+                    return new SmartCutResult(null, plan.Strategy, FellBack: true, NotAnIdrKeyframeReason, TimeSpan.Zero);
+                }
+
+                rowProgress.Reach(copiedFrom);
+                list = SmartCutArgsBuilder.RenderHevcJointList(headPath, headEndTime - plan.Start, tailPath);
+            }
+            else
+            {
+                list = SmartCutArgsBuilder.RenderJointList(
+                    headPath, headEndTime - plan.Start, inputPath, headEndTime, matroska || ok.Info.HasAudio ? null : plan.End, headFromZero: matroska);
+            }
+
+            await File.WriteAllTextAsync(listPath, list, ct).ConfigureAwait(false);
+
             // A Matroska joint drops everything shown from the next keyframe on (T-352). An MP4 or QuickTime joint does too (T-357):
             // its end goes by decoding times as well, and on a burst-style file the next burst's keyframe decodes before the end.
             // There the drop is made only with a probe to say the keyframe starts a closed GOP.
@@ -421,7 +454,10 @@ public sealed class SmartCutEngine : ISmartCutEngine
             var kept = (plan.End ?? ok.Info.Duration) - plan.Start;
             var headFraction = kept > TimeSpan.Zero ? (headEndTime - plan.Start).TotalSeconds / kept.TotalSeconds : 0d;
 
-            var concatArgs = matroska
+            var concatArgs = hevcJoint
+                ? SmartCutArgsBuilder.HevcJointCopy(
+                    listPath, inputPath, plan.Start, plan.End - plan.Start, ok.Info, finalTemp, drop)
+                : matroska
                 ? SmartCutArgsBuilder.MatroskaJointCopy(
                     listPath, inputPath, plan.Start, plan.End - plan.Start, ok.Info, finalTemp, drop)
                 : ok.Info.HasAudio
@@ -435,9 +471,15 @@ public sealed class SmartCutEngine : ISmartCutEngine
             }
 
             var concatRun = await _runner.RunAsync(
-                concatArgs, kept, rowProgress.Slice(headShare, 1d, headFraction), ct).ConfigureAwait(false);
+                concatArgs, kept, rowProgress.Slice(copiedFrom, 1d, headFraction), ct).ConfigureAwait(false);
             if (concatRun.ExitCode != 0 || !File.Exists(finalTemp))
             {
+                // T-201: an HEVC head holds no sound, so a track the output cannot hold shows here, not at the head (T-331).
+                if (hevcJoint && concatRun.StdErrText.Contains("Could not write header", StringComparison.Ordinal))
+                {
+                    return new SmartCutResult(null, plan.Strategy, FellBack: true, TrackNotHeldReason, TimeSpan.Zero);
+                }
+
                 throw new SplitException(
                     $"Exact cut failed while joining the fragments of '{Path.GetFileName(inputPath)}'.");
             }
@@ -447,9 +489,9 @@ public sealed class SmartCutEngine : ISmartCutEngine
             // T-352: on Matroska the copied part is checked too, as the head is: a file that looks done and is not was found three
             // ways (sound stored ahead, another timestamp scale, lossless H.264), and each passed a check of the head alone.
             // T-365: so is the copied part of a lossless file, and of one that could not be told: a wrong head there spoils every
-            // copied picture with no error line.
-            if ((matroska || lossless != false) && _frames is not null && ok.Info.HasVideo
-                && !await CopiedPartMatchesAsync(_frames, inputPath, headPath, finalTemp, tempDir, plan, headEndTime, ok.Info, keyframes, ct)
+            // copied picture with no error line. T-201: so is every HEVC joint, its head included.
+            if ((matroska || hevc || lossless != false) && _frames is not null && ok.Info.HasVideo
+                && !await CopiedPartMatchesAsync(_frames, inputPath, headPath, finalTemp, tempDir, plan, headEndTime, ok.Info, keyframes, hevc, ct)
                     .ConfigureAwait(false))
             {
                 return new SmartCutResult(null, plan.Strategy, FellBack: true, HeadNotFrameExactReason, TimeSpan.Zero);
@@ -592,7 +634,7 @@ public sealed class SmartCutEngine : ISmartCutEngine
 
     /// <summary>
     /// The keyframe from which a Matroska, MP4 or QuickTime cut ending at <paramref name="end"/> may drop every picture: the first one shown at
-    /// or after the end, when it starts a closed GOP (an H.264 one must be an IDR). Null when there is none, or it is not.
+    /// or after the end, when it starts a closed GOP (an H.264 or HEVC one must be an IDR). Null when there is none, or it is not.
     /// </summary>
     private static async Task<TimeSpan?> NextGopStartAsync(
         IVideoFrameProbe? frames, string path, MediaInfo info, IReadOnlyList<TimeSpan> keyframes, TimeSpan end, CancellationToken ct)
@@ -602,7 +644,7 @@ public sealed class SmartCutEngine : ISmartCutEngine
             return null;
         }
 
-        return frames is not null && IsH264(info) && await IsIdrAsync(frames, path, following, ct).ConfigureAwait(false) is not true
+        return frames is not null && (IsH264(info) || SmartCutArgsBuilder.IsHevc(info)) && await IsIdrAsync(frames, path, following, ct).ConfigureAwait(false) is not true
             ? null
             : following;
     }
@@ -989,6 +1031,56 @@ public sealed class SmartCutEngine : ISmartCutEngine
 
     private static readonly Regex TransformBypassFlag = new(@"qpprime_y_zero_transform_bypass_flag\s+\d+\s*=\s*(\d)", RegexOptions.CultureInvariant);
 
+    /// <summary>
+    /// How many layers the first video stream's HEVC parameter sets state (T-201): 1 for an ordinary video, more with a
+    /// transparency layer or a second view. Read like <see cref="ReadTransformBypassAsync"/>; null when it could not be read.
+    /// </summary>
+    private async Task<int?> ReadHevcLayersAsync(string path, MediaInfo info, CancellationToken ct)
+    {
+        var picture = string.Create(System.Globalization.CultureInfo.InvariantCulture, $"0:{info.VideoStreams[0].Index}");
+        var args = FfmpegArgs.ForFfmpeg()
+            .Input(path)
+            .Raw("-map", picture, "-c", "copy", "-bsf:v", "trace_headers", "-frames:v", "1", "-f", "null")
+            .Output("-");
+        var run = await _runner.RunAsync(args, ct: ct).ConfigureAwait(false);
+        var layers = HevcMaxLayers.Matches(run.StdErrText);
+        return run.ExitCode != 0 || layers.Count == 0
+            ? null
+            : layers.Max(m => int.Parse(m.Groups[1].Value, System.Globalization.CultureInfo.InvariantCulture)) + 1;
+    }
+
+    private static readonly Regex HevcMaxLayers = new(@"vps_max_layers_minus1\s+\d+\s*=\s*(\d{1,2})\b", RegexOptions.CultureInvariant);
+
+    /// <summary>
+    /// The copied part of an HEVC joint, written to a file of its own in <paramref name="tempDir"/>
+    /// (<see cref="SmartCutArgsBuilder.HevcTailCopy"/>, T-201) and made to start clean (<see cref="HevcTailStart"/>). Null when it does
+    /// not start on a random access picture.
+    /// </summary>
+    private async Task<string?> CopyHevcTailAsync(
+        string inputPath, MediaInfo info, TimeSpan from, TimeSpan? end, string tempDir, IProgress<double>? progress, CancellationToken ct)
+    {
+        var listPath = Path.Combine(tempDir, "tail.txt");
+        await File.WriteAllTextAsync(listPath, SmartCutArgsBuilder.RenderEndTrimList(inputPath, from, null), ct).ConfigureAwait(false);
+
+        var tailPath = Path.Combine(tempDir, "tail.mp4");
+        var args = SmartCutArgsBuilder.HevcTailCopy(listPath, end - from, info, tailPath);
+        if (!JoinArgsBuilder.SatisfiesCopyInvariant(args.ToList()))
+        {
+            throw new SplitException(
+                "Internal error: built ffmpeg command violates the stream-copy invariant (would re-encode). Refusing to run.");
+        }
+
+        var length = (end ?? info.Duration) - from;
+        var run = await _runner.RunAsync(args, length, progress, ct).ConfigureAwait(false);
+        if (run.ExitCode != 0 || !File.Exists(tailPath))
+        {
+            throw new SplitException($"Exact cut failed while copying the kept part of '{Path.GetFileName(inputPath)}'.");
+        }
+
+        await ThrowIfReadStoppedShortAsync(run, tailPath, length, info, inputPath, ct).ConfigureAwait(false);
+        return HevcTailStart.MakeClean(tailPath) ? tailPath : null;
+    }
+
     /// <summary>True for an H.264 first video stream (the codec the IDR question is about).</summary>
     private static bool IsH264(MediaInfo info) =>
         info.HasVideo
@@ -1108,7 +1200,7 @@ public sealed class SmartCutEngine : ISmartCutEngine
     private const int JointFramesCompared = 5;
 
     /// <summary>
-    /// The check of a written Matroska joint (T-352, SPEC-001 I46). Two questions, each of the final file against the source:
+    /// The check of a written Matroska or HEVC joint (T-352, T-201, SPEC-001 I46). Two questions, each of the final file against the source:
     ///
     /// <para><b>The pictures after the joint decode to the source's.</b> The final is decoded from its start, through the head,
     /// since a head's parameters can spoil what follows it only for a reader that came through them; the source is decoded
@@ -1116,6 +1208,9 @@ public sealed class SmartCutEngine : ISmartCutEngine
     ///
     /// <para><b>The end is there, and on time.</b> Every picture of the source's last second before the end (from the last
     /// keyframe on for a cut with no end) has a picture in the final at the same time counted from the start.</para>
+    ///
+    /// <para>With <paramref name="checkHead"/> the head's pictures must also decode in the final as they do in the head's own file
+    /// (T-201: parameter sets put in the wrong place spoil it).</para>
     ///
     /// <para>False also when either file cannot be read: what cannot be checked is not reported done.</para>
     /// </summary>
@@ -1129,6 +1224,7 @@ public sealed class SmartCutEngine : ISmartCutEngine
         TimeSpan headEnd,
         MediaInfo info,
         IReadOnlyList<TimeSpan> keyframes,
+        bool checkHead,
         CancellationToken ct)
     {
         // The copied pictures keep their own times, rounded to Matroska's millisecond, so half a frame of a sparse file's
@@ -1185,17 +1281,24 @@ public sealed class SmartCutEngine : ISmartCutEngine
         }
 
         var count = Math.Min(JointFramesCompared, copied.Count);
-        if (count == 0)
+        if (count == 0 && !checkHead)
         {
             return true; // nothing is copied before the end
         }
 
         var seek = info.ToSeekOffset(headEnd) - TimeSpan.FromMilliseconds(1);
-        var source = await PictureHashesAsync(
+        var source = count == 0 ? Array.Empty<string>() : await PictureHashesAsync(
             sourcePath, seek > TimeSpan.Zero ? seek : TimeSpan.Zero, count, Path.Combine(tempDir, "source.md5"), ct).ConfigureAwait(false);
         var written = await PictureHashesAsync(
             finalPath, null, head.Count + count, Path.Combine(tempDir, "final.md5"), ct).ConfigureAwait(false);
-        return source.Count == count && written.Count == head.Count + count && written.Skip(head.Count).SequenceEqual(source);
+        if (source.Count != count || written.Count != head.Count + count || !written.Skip(head.Count).SequenceEqual(source))
+        {
+            return false;
+        }
+
+        return !checkHead
+            || written.Take(head.Count).SequenceEqual(
+                await PictureHashesAsync(headPath, null, head.Count, Path.Combine(tempDir, "head.md5"), ct).ConfigureAwait(false));
     }
 
     /// <summary>The md5 of each of the first <paramref name="count"/> pictures of the first video stream, from <paramref name="seek"/>.</summary>

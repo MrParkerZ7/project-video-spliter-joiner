@@ -17,24 +17,20 @@ using Xunit.Abstractions;
 namespace VideoSplitJoiner.Core.Tests;
 
 /// <summary>
-/// T-189 — an Exact cut on an HEVC source falls back to the lossless cut and says why. HEVC is no longer something
-/// Exact can reproduce: the concat demuxer converts parameter sets in-band for H.264 only, so an HEVC joint decoded
-/// against the head's configuration and every frame after it was wrong (<see cref="SmartCutJointIntegrityTests"/>).
-///
-/// <para>The fallback path itself is not new — <see cref="SmartCutEngine"/> already returns <c>FellBack</c> with no
-/// ffmpeg run when <see cref="SmartCutArgsBuilder.TryResolveEncoders"/> refuses, and <see cref="BulkTrimEngine"/> already
-/// runs the lossless cut with a row warning. What is new: HEVC is refused, in words a user can act on, before the
-/// generic "no known encoder" branch; and a fall-back row whose snapped cut removes nothing keeps its warning on the
-/// <c>Skipped</c> result.</para>
+/// T-189 — an Exact cut on a source whose codec Exact cannot reproduce (MPEG-2 here; MPEG-2 until T-201) falls back to the
+/// lossless cut and says why: <see cref="SmartCutEngine"/> returns <c>FellBack</c> with no ffmpeg run when
+/// <see cref="SmartCutArgsBuilder.TryResolveEncoders"/> refuses, in words a user can act on and before the generic "no known
+/// encoder" branch, and <see cref="BulkTrimEngine"/> runs the lossless cut with a row warning. A fall-back row whose snapped
+/// cut removes nothing keeps its warning on the <c>Skipped</c> result.
 /// </summary>
-public sealed class HevcExactFallbackTests : IDisposable
+public sealed class RefusedCodecExactFallbackTests : IDisposable
 {
-    private const string HevcReason = "frame-exact cutting is not supported for HEVC/H.265 video yet";
+    private const string Mpeg2Reason = "frame-exact cutting is not supported for MPEG-2 video yet";
 
     private readonly ITestOutputHelper _output;
     private readonly string _dir;
 
-    public HevcExactFallbackTests(ITestOutputHelper output)
+    public RefusedCodecExactFallbackTests(ITestOutputHelper output)
     {
         _output = output;
         _dir = Path.Combine(Path.GetTempPath(), "vsj-hevc-exact-" + Guid.NewGuid().ToString("N"));
@@ -90,34 +86,33 @@ public sealed class HevcExactFallbackTests : IDisposable
 
     // ---- The gate: TryResolveEncoders ---------------------------------------------------------------------
 
-    // serves-spec: SPEC-001#I45 / SPEC-001#I46 — HEVC is not in the encoder map; it is refused with a reason a user can
+    // serves-spec: SPEC-001#I45 / SPEC-001#I46 — MPEG-2 is not in the encoder map; it is refused with a reason a user can
     // act on, checked before the generic "no known encoder" branch.
     [Trait("serves-spec", "SPEC-001")]
     [Theory]
-    [InlineData("hevc")]
-    [InlineData("h265")]
-    [InlineData("HEVC")]
-    public void TryResolveEncoders_RefusesHevc_WithAReasonAUserCanRead(string codec)
+    [InlineData("mpeg2video")]
+    [InlineData("MPEG2VIDEO")]
+    public void TryResolveEncoders_RefusesMpeg2_WithAReasonAUserCanRead(string codec)
     {
         SmartCutArgsBuilder.TryResolveEncoders(Info(codec), out var video, out var audio, out var why)
-            .Should().BeFalse("an HEVC joint decodes against the head's parameter sets, so HEVC cannot be exact-cut yet");
+            .Should().BeFalse("an MPEG-2 open GOP decoded wrong after the joint, so MPEG-2 cannot be exact-cut yet");
 
         video.Should().BeNull();
         audio.Should().BeNull();
-        why.Should().Be(HevcReason);
-        why.Should().Contain("HEVC");
-        why.Should().NotContain("no known encoder", "the HEVC reason is checked before the generic branch");
+        why.Should().Be(Mpeg2Reason);
+        why.Should().Contain("MPEG-2");
+        why.Should().NotContain("no known encoder", "the MPEG-2 reason is checked before the generic branch");
         why.Should().NotContain("joint", "no internal terms in a sentence the row shows");
         why.Should().NotContainAny(new[] { "(", ")" }, "the row warning wraps the reason in parentheses already");
     }
 
-    // serves-spec: SPEC-001#I46 — the video gate wins over a refused sound codec, so the row names HEVC.
+    // serves-spec: SPEC-001#I46 — the video gate wins over a refused sound codec, so the row names MPEG-2.
     [Trait("serves-spec", "SPEC-001")]
     [Fact]
-    public void TryResolveEncoders_NamesHevc_EvenWhenTheAudioIsUnmappableToo()
+    public void TryResolveEncoders_NamesMpeg2_EvenWhenTheAudioIsUnmappableToo()
     {
-        SmartCutArgsBuilder.TryResolveEncoders(Info("hevc", "truehd"), out _, out _, out var why).Should().BeFalse();
-        why.Should().Be(HevcReason);
+        SmartCutArgsBuilder.TryResolveEncoders(Info("mpeg2video", "truehd"), out _, out _, out var why).Should().BeFalse();
+        why.Should().Be(Mpeg2Reason);
     }
 
     // serves-spec: SPEC-001#I45 — H.264 + AAC still resolve: the map keeps every other entry.
@@ -148,21 +143,21 @@ public sealed class HevcExactFallbackTests : IDisposable
 
     // ---- The engine: falls back before any ffmpeg run -----------------------------------------------------
 
-    // serves-spec: SPEC-001#I46 — an HEVC source falls back with the stated reason and runs ZERO ffmpeg invocations.
+    // serves-spec: SPEC-001#I46 — an MPEG-2 source falls back with the stated reason and runs ZERO ffmpeg invocations.
     [Trait("serves-spec", "SPEC-001")]
     [Fact]
-    public async Task SmartCutEngine_OnHevc_FallsBackWithTheReason_AndRunsNoFfmpeg()
+    public async Task SmartCutEngine_OnMpeg2_FallsBackWithTheReason_AndRunsNoFfmpeg()
     {
         var input = Placeholder("phone.mp4");
         var output = Path.Combine(_dir, "phone_trimmed.mp4");
         var runner = new RecordingFakeRunner();
-        var engine = new SmartCutEngine(runner, new FixedProbe(Info("hevc"), Grid2s()));
+        var engine = new SmartCutEngine(runner, new FixedProbe(Info("mpeg2video"), Grid2s()));
 
         var result = await engine.CutAsync(input, TimeSpan.FromSeconds(3.5), null, output);
 
         runner.Commands.Should().BeEmpty("nothing is re-encoded, copied or joined for a source Exact cannot reproduce");
         result.FellBack.Should().BeTrue();
-        result.FallbackReason.Should().Be(HevcReason);
+        result.FallbackReason.Should().Be(Mpeg2Reason);
         result.OutputPath.Should().BeNull();
         result.ReencodedDuration.Should().Be(TimeSpan.Zero, "nothing was re-encoded");
         File.Exists(output).Should().BeFalse();
@@ -172,11 +167,11 @@ public sealed class HevcExactFallbackTests : IDisposable
     // serves-spec: SPEC-001#I40 — a start already on a keyframe is PureCopy before the encoder gate: zero runs.
     [Trait("serves-spec", "SPEC-001")]
     [Fact]
-    public async Task SmartCutEngine_OnHevc_StartOnAKeyframe_IsPureCopy_WithNoFfmpegRun()
+    public async Task SmartCutEngine_OnMpeg2_StartOnAKeyframe_IsPureCopy_WithNoFfmpegRun()
     {
         var input = Placeholder("phone.mp4");
         var runner = new RecordingFakeRunner();
-        var engine = new SmartCutEngine(runner, new FixedProbe(Info("hevc"), Grid2s()));
+        var engine = new SmartCutEngine(runner, new FixedProbe(Info("mpeg2video"), Grid2s()));
 
         var result = await engine.CutAsync(input, TimeSpan.FromSeconds(4), null, Path.Combine(_dir, "out.mp4"));
 
@@ -191,33 +186,33 @@ public sealed class HevcExactFallbackTests : IDisposable
         FakeSplitEngine split, FakeRequestBuilder builder, ISmartCutEngine smart, IOriginalDisposer? disposer = null) =>
         new(split, builder, new FakeDiskSpaceProbe(long.MaxValue), smart, disposer);
 
-    private SmartCutEngine HevcSmartCut() =>
-        new(new RecordingFakeRunner(), new FixedProbe(Info("hevc"), Grid2s()));
+    private SmartCutEngine Mpeg2SmartCut() =>
+        new(new RecordingFakeRunner(), new FixedProbe(Info("mpeg2video"), Grid2s()));
 
-    // serves-spec: SPEC-002#I50 / SPEC-002#I51 — an HEVC Exact row runs the lossless cut, and its warning names the reason.
+    // serves-spec: SPEC-002#I50 / SPEC-002#I51 — an MPEG-2 Exact row runs the lossless cut, and its warning names the reason.
     [Trait("serves-spec", "SPEC-002")]
     [Fact]
-    public async Task BulkTrimEngine_HevcExactRow_RunsTheLosslessCut_WithTheReasonInItsWarning()
+    public async Task BulkTrimEngine_Mpeg2ExactRow_RunsTheLosslessCut_WithTheReasonInItsWarning()
     {
         var input = Placeholder("phone.mp4");
         var split = new FakeSplitEngine();
         var item = new BulkTrimItem(input, TimeSpan.FromSeconds(3.5), null, Path.Combine(_dir, "phone_trimmed.mp4"));
 
-        var result = await Batch(split, new FakeRequestBuilder(), HevcSmartCut())
+        var result = await Batch(split, new FakeRequestBuilder(), Mpeg2SmartCut())
             .RunAsync(new[] { item }, new BulkTrimOptions(Precision: CutPrecision.Exact));
 
         split.CallCount.Should().Be(1, "the fall-back row takes the ordinary lossless path");
         var row = result.Items.Single();
         row.Outcome.Should().Be(ItemOutcome.Done);
         row.Warnings.Should().ContainSingle()
-            .Which.Should().Be($"{BulkTrimEngine.ExactFallbackPrefix} ({HevcReason}) - cut snapped to the nearest keyframe");
+            .Which.Should().Be($"{BulkTrimEngine.ExactFallbackPrefix} ({Mpeg2Reason}) - cut snapped to the nearest keyframe");
     }
 
     // serves-spec: SPEC-002#I18 / SPEC-002#I51 — a fall-back row whose snapped cut removes nothing is Skipped WITH its
     // fallback warning, so a caller that reaches the engine without the view model still learns why nothing was cut.
     [Trait("serves-spec", "SPEC-002")]
     [Fact]
-    public async Task BulkTrimEngine_HevcExactRow_WhoseSnappedCutRemovesNothing_IsSkippedWithTheFallbackWarning()
+    public async Task BulkTrimEngine_Mpeg2ExactRow_WhoseSnappedCutRemovesNothing_IsSkippedWithTheFallbackWarning()
     {
         var input = Placeholder("phone.mp4");
         var split = new FakeSplitEngine();
@@ -225,13 +220,13 @@ public sealed class HevcExactFallbackTests : IDisposable
         builder.NoOpInputs.Add("phone.mp4"); // the snapped intro is 0 and there is no outro
         var item = new BulkTrimItem(input, TimeSpan.FromSeconds(0.8), null, Path.Combine(_dir, "phone_trimmed.mp4"));
 
-        var result = await Batch(split, builder, HevcSmartCut())
+        var result = await Batch(split, builder, Mpeg2SmartCut())
             .RunAsync(new[] { item }, new BulkTrimOptions(Precision: CutPrecision.Exact));
 
         var row = result.Items.Single();
         row.Outcome.Should().Be(ItemOutcome.Skipped);
         row.Warnings.Should().ContainSingle()
-            .Which.Should().StartWith(BulkTrimEngine.ExactFallbackPrefix).And.Contain(HevcReason);
+            .Which.Should().StartWith(BulkTrimEngine.ExactFallbackPrefix).And.Contain(Mpeg2Reason);
         split.CallCount.Should().Be(0, "nothing was cut");
     }
 
@@ -248,7 +243,7 @@ public sealed class HevcExactFallbackTests : IDisposable
         builder.NoOpInputs.Add("phone.mp4");
         var item = new BulkTrimItem(input, TimeSpan.FromSeconds(0.8), null, Path.Combine(_dir, "unused.mp4"));
 
-        var result = await Batch(split, builder, HevcSmartCut(), disposer: null)
+        var result = await Batch(split, builder, Mpeg2SmartCut(), disposer: null)
             .RunAsync(new[] { item }, new BulkTrimOptions(Precision: CutPrecision.Exact, Output: OutputMode.ReplaceOriginal));
 
         var row = result.Items.Single();
@@ -268,23 +263,23 @@ public sealed class HevcExactFallbackTests : IDisposable
         builder.NoOpInputs.Add("phone.mp4");
         var item = new BulkTrimItem(input, TimeSpan.FromSeconds(0.8), null, Path.Combine(_dir, "phone_trimmed.mp4"));
 
-        var result = await Batch(new FakeSplitEngine(), builder, HevcSmartCut())
+        var result = await Batch(new FakeSplitEngine(), builder, Mpeg2SmartCut())
             .RunAsync(new[] { item }, new BulkTrimOptions());
 
         result.Items.Single().Outcome.Should().Be(ItemOutcome.Skipped);
         result.Items.Single().Warnings.Should().BeEmpty();
     }
 
-    // serves-spec: SPEC-002#I51 — an HEVC Exact row whose start is on a keyframe is PureCopy: no warning (the exemption).
+    // serves-spec: SPEC-002#I51 — an MPEG-2 Exact row whose start is on a keyframe is PureCopy: no warning (the exemption).
     [Trait("serves-spec", "SPEC-002")]
     [Fact]
-    public async Task BulkTrimEngine_HevcExactRow_StartOnAKeyframe_AddsNoWarning()
+    public async Task BulkTrimEngine_Mpeg2ExactRow_StartOnAKeyframe_AddsNoWarning()
     {
         var input = Placeholder("phone.mp4");
         var split = new FakeSplitEngine();
         var item = new BulkTrimItem(input, TimeSpan.FromSeconds(4), null, Path.Combine(_dir, "phone_trimmed.mp4"));
 
-        var result = await Batch(split, new FakeRequestBuilder(), HevcSmartCut())
+        var result = await Batch(split, new FakeRequestBuilder(), Mpeg2SmartCut())
             .RunAsync(new[] { item }, new BulkTrimOptions(Precision: CutPrecision.Exact));
 
         split.CallCount.Should().Be(1);
@@ -318,12 +313,11 @@ public sealed class HevcExactFallbackTests : IDisposable
             new SmartCutEngine(runner, probe), disposer);
     }
 
-    private async Task<string> HevcSourceAsync(string name)
+    private async Task<string> Mpeg2SourceAsync(string name)
     {
         FfmpegTestBinaries.Require(_output, FfmpegTestBinaries.FfmpegExists, "ffmpeg");
         FfmpegTestBinaries.Require(_output, FfmpegTestBinaries.FfprobeExists, "ffprobe");
-        Skip.IfNot(await SmartCutJointIntegrityTests.HasEncoderAsync("libx265"), "no libx265 in the bundled ffmpeg");
-        return await SmartCutJointIntegrityTests.MakeHevcFixtureAsync(_dir, name);
+        return await SmartCutJointIntegrityTests.MakeFixtureAsync(_dir, name, 12, 30, "-c:v", "mpeg2video", "-g", "60", "-bf", "2", "-q:v", "4");
     }
 
     private static double DurationOf(string path) =>
@@ -333,13 +327,13 @@ public sealed class HevcExactFallbackTests : IDisposable
             ? ok.Info.Duration.TotalSeconds
             : -1;
 
-    // serves-spec: SPEC-002#I50 / SPEC-002#I51 / SPEC-001#I46 — an HEVC Exact row writes the lossless cut (snapped to the
+    // serves-spec: SPEC-002#I50 / SPEC-002#I51 / SPEC-001#I46 — an MPEG-2 Exact row writes the lossless cut (snapped to the
     // 4 s keyframe), says why, and the output decodes with zero errors.
     [Trait("serves-spec", "SPEC-002")]
     [SkippableFact]
-    public async Task AnHevcExactRow_WritesTheLosslessCut_ThatDecodesClean()
+    public async Task AnMpeg2ExactRow_WritesTheLosslessCut_ThatDecodesClean()
     {
-        var src = await HevcSourceAsync("phone.mp4");
+        var src = await Mpeg2SourceAsync("phone.mp4");
         var dest = Path.Combine(_dir, "phone_trimmed.mp4");
         var item = new BulkTrimItem(src, TimeSpan.FromSeconds(3.5), null, dest);
 
@@ -348,11 +342,11 @@ public sealed class HevcExactFallbackTests : IDisposable
 
         var row = result.Items.Single();
         row.Outcome.Should().Be(ItemOutcome.Done, row.Error?.Message);
-        row.Warnings.Should().Contain(w => w.StartsWith(BulkTrimEngine.ExactFallbackPrefix) && w.Contains(HevcReason));
+        row.Warnings.Should().Contain(w => w.StartsWith(BulkTrimEngine.ExactFallbackPrefix) && w.Contains(Mpeg2Reason));
         File.Exists(row.OutputPath).Should().BeTrue();
 
         var (errors, lines) = await SmartCutJointIntegrity.DecodeAsync(row.OutputPath!);
-        _output.WriteLine($"HEVC Exact row, fell back: output decodes with {errors} decoder/demuxer error line(s), {lines.Count} line(s) in all");
+        _output.WriteLine($"MPEG-2 Exact row, fell back: output decodes with {errors} decoder/demuxer error line(s), {lines.Count} line(s) in all");
         lines.ToList().ForEach(_output.WriteLine);
         errors.Should().Be(0, "the lossless cut is the source's own packets from a keyframe on");
         DurationOf(row.OutputPath!).Should().BeApproximately(8.0, 0.35, "3.5 s snaps to the 4 s keyframe on the lossless path");
@@ -362,9 +356,9 @@ public sealed class HevcExactFallbackTests : IDisposable
     // the source, and the original now holds the lossless cut.
     [Trait("serves-spec", "SPEC-002")]
     [SkippableFact]
-    public async Task UnderReplaceOriginals_AnHevcExactRow_LeavesNoSiblingTemp()
+    public async Task UnderReplaceOriginals_AnMpeg2ExactRow_LeavesNoSiblingTemp()
     {
-        var src = await HevcSourceAsync("phone-replace.mp4");
+        var src = await Mpeg2SourceAsync("phone-replace.mp4");
         var item = new BulkTrimItem(src, TimeSpan.FromSeconds(3.5), null, Path.Combine(_dir, "unused.mp4"));
         var disposer = new DeletingDisposer();
 
@@ -373,7 +367,7 @@ public sealed class HevcExactFallbackTests : IDisposable
 
         var row = result.Items.Single();
         row.Outcome.Should().Be(ItemOutcome.Done, row.Error?.Message);
-        row.Warnings.Should().Contain(w => w.StartsWith(BulkTrimEngine.ExactFallbackPrefix) && w.Contains(HevcReason));
+        row.Warnings.Should().Contain(w => w.StartsWith(BulkTrimEngine.ExactFallbackPrefix) && w.Contains(Mpeg2Reason));
         Directory.GetFiles(_dir, "*.vsj-exact*").Should().BeEmpty("the sibling temp is swept; the lossless pass owns the destination");
         DurationOf(src).Should().BeApproximately(8.0, 0.35, "the original now holds the lossless cut");
         var (errors, _) = await SmartCutJointIntegrity.DecodeAsync(src);

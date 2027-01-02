@@ -56,6 +56,10 @@ public interface IVideoFrameProbe
     /// demux-level read of ONE packet (<c>ffprobe -read_intervals T%+#1 -show_data</c>): one ffprobe start and the keyframe's
     /// bytes, bounded by the picture, not the GOP or the file.
     ///
+    /// <para>An HEVC keyframe is asked too (T-201), of the group behind a cut's end: true only for an IDR with no leading picture stored behind it, false for
+    /// another picture (a clean random access one, which an open GOP starts with) or a leading one behind it. That takes a second
+    /// read, of two packets.</para>
+    ///
     /// <para>Why the engine asks (T-223, SPEC-001 I70): the part an Exact cut copies starts at <c>HeadEnd</c>. Behind an IDR it is
     /// self-contained, with the SPS/PPS <c>h264_mp4toannexb</c> puts before it. Behind a non-IDR keyframe its frames refer to the
     /// GOP before it and the SPS/PPS are the head's, and the final printed decoder errors and lost frames at the joint with

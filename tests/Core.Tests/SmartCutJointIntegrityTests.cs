@@ -272,12 +272,11 @@ public sealed class SmartCutJointIntegrityTests : IDisposable
 
     // ---- The HEVC repro -----------------------------------------------------------------------------------
 
-    // serves-spec: SPEC-001#I46 / SPEC-001#I65 — an HEVC Exact cut never writes a final that fails the joint check: it
-    // either falls back with no output, or (after a future repair, T-201) passes. On the shipped engine it wrote a final
-    // with decoder errors and every frame after the joint wrong — this test failed there.
+    // serves-spec: SPEC-001#I46 / SPEC-001#I65 — an HEVC Exact cut passes the joint check (T-201). Before T-189 it
+    // wrote a final with decoder errors and every frame after the joint wrong, and this test failed.
     [Trait("serves-spec", "SPEC-001")]
     [SkippableFact]
-    public async Task AnHevcExactCut_EitherFallsBackWithNoOutput_OrPassesTheJointCheck()
+    public async Task AnHevcExactCut_PassesTheJointCheck()
     {
         RequireBinaries();
         Skip.IfNot(await HasEncoderAsync("libx265"), "the bundled ffmpeg has no libx265, so no HEVC fixture can be made");
@@ -288,14 +287,7 @@ public sealed class SmartCutJointIntegrityTests : IDisposable
         var (result, plan) = await ExactCutAsync(src, TimeSpan.FromSeconds(3.5), dest);
         plan.Strategy.Should().Be(SmartCutStrategy.HeadReencode, "precondition: 3.5 s is mid-GOP on a 2 s grid");
 
-        if (result.FellBack)
-        {
-            _output.WriteLine("HEVC Exact fell back: " + result.FallbackReason);
-            File.Exists(dest).Should().BeFalse("a fall-back writes no output; the caller runs the lossless cut");
-            result.FallbackReason.Should().Contain("HEVC");
-            return;
-        }
-
+        result.FellBack.Should().BeFalse($"HEVC is exact-cuttable since T-201 (reason: {result.FallbackReason})");
         var report = await SmartCutJointIntegrity.CheckAsync(dest, src, plan.Start, plan.HeadEnd!.Value, _dir);
         _output.WriteLine("HEVC Exact wrote a final: " + report.Describe());
         report.ErrorLines.Take(20).ToList().ForEach(_output.WriteLine);

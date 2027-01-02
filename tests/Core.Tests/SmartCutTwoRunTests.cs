@@ -196,7 +196,7 @@ public sealed class SmartCutTwoRunTests : IDisposable
     }
 
     // serves-spec: SPEC-001#I45 - the time base is a property of the file, so it is checked before the codec: an HEVC TS says
-    // the TS reason (the reason that stays true when the HEVC repair T-201 lands), and an unmappable codec on a TS does too.
+    // the TS reason (HEVC itself is cut since T-201), and an unmappable codec on a TS does too.
     [Trait("serves-spec", "SPEC-001")]
     [Theory]
     [InlineData("hevc", "aac")]
@@ -636,7 +636,7 @@ public sealed class SmartCutTwoRunTests : IDisposable
     // ---- The batch: a lossless cut, the row's warning ---------------------------------------------------------------------
 
     // serves-spec: SPEC-002#I50 / SPEC-002#I51 / SPEC-001#I46 - an Exact row on a source that does not start at zero runs the
-    // ordinary lossless cut and its warning names the reason (the same engine, the same sentence as an HEVC row).
+    // ordinary lossless cut and its warning names the reason (the same engine, the same sentence as a refused codec's row).
     [Trait("serves-spec", "SPEC-002")]
     [Fact]
     public async Task BulkTrimEngine_ExactRowOnASourceThatDoesNotStartAtZero_RunsTheLosslessCut_WithTheReasonInItsWarning()

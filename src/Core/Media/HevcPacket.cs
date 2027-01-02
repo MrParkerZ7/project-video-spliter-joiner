@@ -7,6 +7,7 @@ namespace VideoSplitJoiner.Core.Media;
 /// </summary>
 internal static class HevcPacket
 {
+    private const int FirstLeading = 6;
     private const int FirstRasl = 8;
     private const int LastRasl = 9;
     private const int FirstIrap = 16;
@@ -35,6 +36,23 @@ internal static class HevcPacket
         }
 
         return FirstPictureType(next, nalLengthSize) is >= FirstRasl and <= LastRasl;
+    }
+
+    /// <summary>
+    /// True when an Exact cut may end ahead of <paramref name="keyframe"/> and leave out everything stored from it on (T-201): it is an
+    /// IDR and <paramref name="next"/>, the packet stored after it, is no leading picture, so no picture shown before it is behind
+    /// it. False for another picture, or a leading one behind it. Null when the keyframe holds no picture that can be read.
+    /// </summary>
+    internal static bool? StartsClean(ReadOnlySpan<byte> keyframe, ReadOnlySpan<byte> next, int nalLengthSize)
+    {
+        var type = FirstPictureType(keyframe, nalLengthSize);
+        if (type < 0)
+        {
+            return null;
+        }
+
+        return type is IdrWithLeading or IdrAlone
+            && FirstPictureType(next, nalLengthSize) is not (>= FirstLeading and <= LastRasl);
     }
 
     /// <summary>

@@ -1205,12 +1205,12 @@ public sealed class VideoFrameProbeTests : IDisposable
     {
         var info = new MediaInfo(
             S(30), "mov,mp4,m4a,3gp,3g2,mj2",
-            new[] { new StreamInfo(0, "hevc", "video", 1920, 1080, "yuv420p", null, null, "1/30") },
+            new[] { new StreamInfo(0, "mpeg2video", "video", 1920, 1080, "yuv420p", null, null, "1/30") },
             Array.Empty<StreamInfo>());
 
         SmartCutArgsBuilder.TryResolveEncoders(info, out _, out _, out var why, "a.mkv", "b.mkv").Should().BeFalse();
 
-        why.Should().Contain("HEVC");
+        why.Should().Contain("MPEG-2");
     }
 
     // ---- The probe on real media -------------------------------------------------------------------------------------------

@@ -15,10 +15,10 @@ namespace VideoSplitJoiner.App.Tests;
 
 /// <summary>
 /// T-223 (G-059, SPEC-011 I164) - a Bulk Cut row in Exact mode whose intro lands behind a keyframe that is not an IDR (an open-GOP
-/// H.264 file) is honest BEFORE Run, like the HEVC row of T-189: it asks the SAME question the engine falls back on
+/// H.264 file) is honest BEFORE Run, like the row of a codec Exact cannot cut (T-189): it asks the SAME question the engine falls back on
 /// (<see cref="IVideoFrameProbe.IsIdrKeyframeAsync"/>, about the keyframe the head would end on), and while the answer is "not an IDR"
 /// it behaves exactly as in Lossless - snap note, snapped cut, snapped chip - and states the reason in the run's own words. The
-/// question follows the intro (asked once per keyframe), is not asked where there is no joint, nor for a source that is not H.264,
+/// question follows the intro (asked once per keyframe), is not asked where there is no joint, nor for a source that is not H.264 (VP9, HEVC),
 /// and a row whose probe cannot answer is unchanged.
 /// </summary>
 public sealed class OpenGopRowTests : IDisposable
@@ -110,6 +110,9 @@ public sealed class OpenGopRowTests : IDisposable
     [InlineData("h264", 4.0, 7.3, "index", "index")]     // an end trim
     [InlineData("h264", 3.4, null, "head", "keyframe")]  // the keyframe the head ends on is not an IDR
     [InlineData("h264", 4.0, 7.3, "next", "keyframe")]   // the end trim's next GOP is open
+    [InlineData("hevc", 3.4, null, "good", null)]
+    [InlineData("hevc", 3.4, null, "head", null)]        // an HEVC head may end on any keyframe (T-201)
+    [InlineData("hevc", 4.0, 7.3, "next", "keyframe")]
     [InlineData("vp9", 4.0, 7.3, "next", null)]          // VP9 has no open GOP
     public async Task AMatroskaRow_SaysBeforeRunWhatTheRunWouldSay(string codec, double intro, double? outro, string fault, string? expected)
     {
@@ -238,13 +241,15 @@ public sealed class OpenGopRowTests : IDisposable
 
     // serves-spec: SPEC-011#I164 - the question is about H.264: a row of another codec is never asked.
     [Trait("serves-spec", "SPEC-011")]
-    [Fact]
-    public async Task ARowThatIsNotH264_IsNeverAsked()
+    [Theory]
+    [InlineData("vp9")]
+    [InlineData("hevc")] // T-201
+    public async Task ARowThatIsNotH264_IsNeverAsked(string codec)
     {
         var (vm, probe, _) = Build();
         vm.ExactCut = true;
         probe.Answers[S(4)] = false;
-        var row = await AddAsync(vm, probe, MakeVideo("old.mp4"), videoCodec: "vp9");
+        var row = await AddAsync(vm, probe, MakeVideo("old.mp4"), videoCodec: codec);
 
         row.IntroEnd.Requested = S(3.4);
 

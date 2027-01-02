@@ -2551,10 +2551,15 @@ public sealed class MediaProbe : IMediaProbe, IReadLengthProbe, IVideoFrameProbe
         // millisecond past the keyframe so the seek lands on it whichever way its printed time rounded, and the packet's own time is
         // checked: a keyframe that is not at the time asked (the list was wrong) is no answer.
         if (await ReadKeyframeBytesAsync(path, keyframeTime + FrameTimeTolerance, 1, keyframeTime, ct, firstOnly: true).ConfigureAwait(false)
-                is not { } packet
-            || packet.NalLengthSize is not { } nalLengthSize)
+                is not { } packet)
         {
             return null;
+        }
+
+        // Only an H.264 stream says how its units are framed; an HEVC one is read again, with its codec and its extradata.
+        if (packet.NalLengthSize is not { } nalLengthSize)
+        {
+            return await StartsCleanHevcAsync(path, keyframeTime, ct).ConfigureAwait(false);
         }
 
         var kind = H264Packet.FirstPictureKind(packet.Data, nalLengthSize, packet.Size);
@@ -2564,6 +2569,45 @@ public sealed class MediaProbe : IMediaProbe, IReadLengthProbe, IVideoFrameProbe
             H264PictureKind.NonIdr => false,
             _ => null,
         };
+    }
+
+    /// <summary>
+    /// The answer of <see cref="IsIdrKeyframeAsync"/> for an HEVC stream (T-201, <see cref="HevcPacket.StartsClean"/>), from the
+    /// keyframe and the packet stored behind it; null for another codec and for anything that cannot be read.
+    /// </summary>
+    private async Task<bool?> StartsCleanHevcAsync(string path, TimeSpan keyframe, CancellationToken ct)
+    {
+        var from = (keyframe + FrameTimeTolerance).TotalSeconds;
+        var args = FfmpegArgs.ForFfprobe()
+            .Raw(
+                "-v", "error",
+                "-select_streams", PictureStream,
+                "-read_intervals", string.Create(CultureInfo.InvariantCulture, $"{from:0.######}%+#2"),
+                "-show_entries", "packet=pts_time,flags,data:stream=codec_name,extradata",
+                "-show_data",
+                "-print_format", "json")
+            .WithPresentationTimes(path)
+            .Input(path);
+
+        FfprobePacketsRoot? root;
+        try
+        {
+            root = JsonDeserialize<FfprobePacketsRoot>(await _ffprobe.RunJsonAsync(args, ct).ConfigureAwait(false));
+        }
+        catch (Exception ex) when (ex is FfprobeException or JsonException)
+        {
+            return null;
+        }
+
+        return root?.Packets is { Count: > 0 } packets
+            && root.Streams is { Count: > 0 } streams
+            && string.Equals(streams[0].CodecName, "hevc", StringComparison.OrdinalIgnoreCase)
+            && IsKeyframeFlag(packets[0].Flags)
+            && TryParseSeconds(packets[0].PtsTime, out var time)
+            && (time - keyframe).Duration() <= IdrKeyframeTimeTolerance
+            && HevcLengthSize(root) is { } framing
+                ? HevcPacket.StartsClean(PacketBytes(packets[0]), PacketBytes(packets.ElementAtOrDefault(1)), framing)
+                : null;
     }
 
     /// <inheritdoc />
@@ -3755,6 +3799,7 @@ public sealed class MediaProbe : IMediaProbe, IReadLengthProbe, IVideoFrameProbe
             StartTime: startTime,
             VideoDelay: s.HasBFrames,
             IsCoverPicture: s.Disposition is { AttachedPic: 1 },
+            HasDolbyVision: s.SideData?.Any(d => d.Type?.StartsWith("DOVI", StringComparison.OrdinalIgnoreCase) == true) == true,
             HasAlpha: s.Tags?.Any(t => string.Equals(t.Key, "alpha_mode", StringComparison.OrdinalIgnoreCase) && t.Value == "1") == true,
             Profile: s.Profile,
             CodecTag: s.CodecTagString,

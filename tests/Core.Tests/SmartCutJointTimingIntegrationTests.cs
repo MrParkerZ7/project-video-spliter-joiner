@@ -164,6 +164,14 @@ public sealed class SmartCutJointTimingIntegrationTests : IDisposable
 
         // Run shape: head, then one concat that reads the source itself; no tail file is ever written. A Matroska joint is then
         // checked (T-352): two short decodes, of the source and of the written file.
+        if (cut.Runner.Commands.Any(c => c.Contains("libx265")))
+        {
+            // T-201: what the source's layers are, the head, the copied part, the join, and the check's three reads.
+            cut.Runner.Commands.Should().HaveCount(7);
+            cut.Runner.ConcatLists.Should().HaveCount(2, "the copied part's run and the join");
+            return;
+        }
+
         var matroska = Path.GetExtension(cut.Dest) is ".mkv" or ".webm";
         cut.Runner.Commands.Should().HaveCount(matroska ? 4 : 2, "a head re-encode is the head encode and one concat");
         cut.Runner.TempDirListings.SelectMany(l => l).Should().NotContain(n => n.StartsWith("tail.", StringComparison.Ordinal),
@@ -622,6 +630,266 @@ public sealed class SmartCutJointTimingIntegrationTests : IDisposable
             12 - 2.0, 0.5, "3 s past the first frame snaps to the keyframe 2 s in (the lossless cut), not to 3 s (Exact would)");
     }
 
+    // ---- T-201: HEVC -----------------------------------------------------------------------------------
+
+    /// <summary>x265 settings of a closed 2 s GOP whose block size is not the head's (T-189's corrupt joint needed that).</summary>
+    private const string X265 = "log-level=error:keyint=60:min-keyint=60:scenecut=0:open-gop=0:ctu=32";
+
+    /// <summary>The same, with x265's default open GOP.</summary>
+    private const string Open = "log-level=error:keyint=60:min-keyint=60:scenecut=0:ctu=32";
+
+    private async Task<string> HevcSourceAsync(string name, string x265, string pixFmt = "yuv420p", string tag = "hvc1", string audio = "aac")
+    {
+        RequireBinaries();
+        Skip.IfNot(await SmartCutJointIntegrityTests.HasEncoderAsync("libx265"), "the bundled ffmpeg has no libx265");
+        var tagged = name.EndsWith(".mkv", StringComparison.Ordinal) ? string.Empty : " -tag:v " + tag;
+        return await MakeCodecSourceAsync(_dir, name, "-c:v libx265 -preset veryfast" + tagged + " -x265-params " + x265, pixFmt, audio);
+    }
+
+    // serves-spec: SPEC-001#I96 / SPEC-001#I65 / SPEC-001#I68 — HEVC passes every joint criterion H.264 passes: hvc1, hev1 and
+    // Main10, block sizes the head's and not, with B-frames and without, open-ended and with an end, in MP4, MOV and Matroska.
+    [Trait("serves-spec", "SPEC-001")]
+    [SkippableTheory]
+    [InlineData("main.mp4", X265, "yuv420p", "hvc1", null)]
+    [InlineData("main-middle.mp4", X265, "yuv420p", "hvc1", 9.3)]
+    [InlineData("nob.mp4", X265 + ":ref=1:bframes=0", "yuv420p", "hvc1", null)]
+    [InlineData("nob-middle.mp4", X265 + ":ref=1:bframes=0", "yuv420p", "hvc1", 9.3)]
+    [InlineData("ctu64.mp4", "log-level=error:keyint=60:min-keyint=60:scenecut=0:open-gop=0:ctu=64", "yuv420p", "hvc1", null)]
+    [InlineData("hev1.mp4", X265 + ":repeat-headers=1", "yuv420p", "hev1", null)]
+    [InlineData("hev1-middle.mp4", X265 + ":repeat-headers=1", "yuv420p", "hev1", 9.3)]
+    [InlineData("main10.mp4", X265, "yuv420p10le", "hvc1", null)]
+    [InlineData("main10-middle.mov", X265, "yuv420p10le", "hvc1", 9.3)]
+    [InlineData("main.mkv", X265, "yuv420p", "", null)]
+    [InlineData("main-middle.mkv", X265, "yuv420p", "", 9.325)]
+    [InlineData("main10.mkv", X265 + ":bframes=0", "yuv420p10le", "", null)]
+    public async Task AnExactCutOfHevc_PassesEveryJointCriterion(string name, string x265, string pixFmt, string tag, double? end)
+    {
+        var src = await HevcSourceAsync(name, x265, pixFmt, tag);
+
+        var cut = await CutAsync(src, 3.3, end, "exact-" + name);
+
+        await AssertJointAsync(cut, name);
+    }
+
+    // serves-spec: SPEC-001#I96 — every keyframe packet of the result carries its own parameter sets, the copied part's the
+    // source's, and the file's own record is the source's: a player that seeks anywhere has the right ones.
+    [Trait("serves-spec", "SPEC-001")]
+    [SkippableFact]
+    public async Task AnExactCutOfHevc_CarriesTheParameterSetsInEveryKeyframe()
+    {
+        var src = await HevcSourceAsync("sets.mp4", X265);
+
+        var cut = await CutAsync(src, 3.3, null, "sets-cut.mp4");
+
+        cut.Result.FellBack.Should().BeFalse(cut.Result.FallbackReason);
+        var source = await SpsOfAsync(src);
+        var final = await SpsOfAsync(cut.Dest);
+        source.Keyframes.Should().OnlyContain(k => k.Length == 0, "precondition: an hvc1 source holds its sets in its record alone");
+        final.Record.Should().Equal(source.Record, "the file's own sets are the source's");
+        final.Keyframes.Should().HaveCount(5, "the head's keyframe and the source's at 4, 6, 8 and 10 s");
+        final.Keyframes[0].Should().NotBeEmpty().And.NotEqual(source.Record, "the head's own sets, which differ from the source's here");
+        final.Keyframes.Skip(1).Should().OnlyContain(k => k.SequenceEqual(source.Record));
+        (await TagAsync(cut.Dest)).Should().Be("hev1", "hvc1 forbids sets in the packets");
+    }
+
+    // serves-spec: SPEC-001#I96 — a range inside one GOP has no joint: one plain HEVC file with its sound, tagged hvc1.
+    [Trait("serves-spec", "SPEC-001")]
+    [SkippableTheory]
+    [InlineData("inside.mp4")]
+    [InlineData("inside.mkv")]
+    public async Task AnExactCutOfHevc_InsideOneGop_IsOnePlainFile(string name)
+    {
+        var src = await HevcSourceAsync(name, X265);
+
+        var cut = await CutAsync(src, 4.5, 5.5, "exact-" + name);
+
+        cut.Result.FellBack.Should().BeFalse(cut.Result.FallbackReason);
+        cut.Result.Strategy.Should().Be(SmartCutStrategy.FullReencode);
+        (await SmartCutJointIntegrity.DecodeAsync(cut.Dest)).Lines.Should().BeEmpty();
+        (await FrameCountAsync(cut.Dest)).Should().Be(30);
+        (await AudioPacketHashesAsync(cut.Dest, 0)).Should().NotBeEmpty();
+        if (name.EndsWith(".mp4", StringComparison.Ordinal))
+        {
+            (await TagAsync(cut.Dest)).Should().Be("hvc1");
+        }
+    }
+
+    // serves-spec: SPEC-001#I71 — a cut that only trims the end of an HEVC file is a stream copy, and keeps the source's tag.
+    [Trait("serves-spec", "SPEC-001")]
+    [SkippableTheory]
+    [InlineData("trim.mp4")]
+    [InlineData("trim.mkv")]
+    public async Task AnEndTrimOfHevc_IsAStreamCopy(string name)
+    {
+        var src = await HevcSourceAsync(name, X265);
+        var start = (await Probe().GetKeyframesAsync(src))[2];
+
+        var cut = await CutAsync(src, start.TotalSeconds, start.TotalSeconds + 3.325, "exact-" + name);
+
+        await AssertNoJointCutAsync(cut, SmartCutStrategy.PureCopy, name);
+        cut.Runner.Commands.Should().NotContain(c => c.Contains("libx265"));
+        (await TagAsync(cut.Dest)).Should().Be(await TagAsync(src));
+    }
+
+    // serves-spec: SPEC-001#I96 — an open GOP (x265's default: the keyframe is a CRA with leading pictures behind it) and an IDR with
+    // leading pictures: the head holds the pictures shown before the keyframe, the copied part leaves them out and starts on
+    // a picture that stands on its own. A CRA in the middle of the joined file would go on with the head's picture order.
+    [Trait("serves-spec", "SPEC-001")]
+    [SkippableTheory]
+    [InlineData("open.mp4", Open, null, 18)]
+    [InlineData("open-middle.mp4", Open, 9.3, 18)]
+    [InlineData("open-same-encoder.mp4", "log-level=error:keyint=60:min-keyint=60:scenecut=0", null, 18)]
+    [InlineData("open-nob.mp4", Open + ":bframes=0", null, 18)]
+    [InlineData("open.mkv", Open, null, 18)]
+    [InlineData("radl.mp4", X265 + ":radl=2", null, 19)]
+    public async Task AnExactCutOfHevc_BehindAKeyframeWithLeadingPictures_LosesNothing(string name, string x265, double? end, int expected)
+    {
+        var src = await HevcSourceAsync(name, x265);
+
+        var cut = await CutAsync(src, 3.3, end, "exact-" + name);
+
+        cut.Result.FellBack.Should().BeFalse(cut.Result.FallbackReason);
+        var headEnd = cut.Plan.HeadEnd!.Value;
+        var headFrames = await FrameCountAsync(cut.Runner.HeadCopy!);
+        var m = await MeasureAsync(cut.Dest, cut.Source, S(cut.EffectiveStart), end is { } e ? S(e) : null, headEnd, headFrames);
+        var report = await SmartCutJointIntegrity.CheckAsync(
+            cut.Dest, cut.Source, S(cut.EffectiveStart), headEnd, _dir, default, end is { } e2 ? S(e2) : null, end is null ? 0 : m.HasBFrames, headFrames);
+        _output.WriteLine(name + ": " + m.Describe() + "; " + report.Describe());
+        report.ErrorLines.ToList().ForEach(_output.WriteLine);
+        report.Passes.Should().BeTrue(report.Describe());
+        m.JointRel.Should().BeApproximately(m.ExpectedJointRel, 0.001);
+        m.AudioNotIncreasing.Should().Be(0);
+        await AssertSoundIsTheSourcesAsync(cut, track: 0);
+        if (name.EndsWith(".mp4", StringComparison.Ordinal))
+        {
+            (await KeyframePictureTypesAsync(cut.Dest))[1].Should().Be(expected, "the joint's keyframe");
+        }
+    }
+
+    // serves-spec: SPEC-001#I71 — an end trim of an open-GOP HEVC file in Matroska falls back: pictures shown before the end are stored
+    // behind the next keyframe, which the trim leaves out.
+    [Trait("serves-spec", "SPEC-001")]
+    [SkippableFact]
+    public async Task AnEndTrimOfOpenGopHevc_InMatroska_FallsBack()
+    {
+        var src = await HevcSourceAsync("open-trim.mkv", Open);
+        var start = (await Probe().GetKeyframesAsync(src))[2].TotalSeconds;
+
+        var cut = await CutAsync(src, start, start + 3.325, "open-trim-cut.mkv");
+
+        cut.Result.FellBack.Should().BeTrue();
+        cut.Result.FallbackReason.Should().Be(SmartCutEngine.NotAnIdrKeyframeReason);
+        File.Exists(cut.Dest).Should().BeFalse();
+    }
+
+    // serves-spec: SPEC-001#I96 — a stream that states a second layer (transparency, a phone's spatial video) falls back before
+    // anything is written: the head would hold the base layer alone. The fixture is an ordinary one whose VPS says two.
+    [Trait("serves-spec", "SPEC-001")]
+    [SkippableTheory]
+    [InlineData(3.3, null)]
+    [InlineData(4.5, 5.5)]
+    public async Task AnExactCutOfHevc_WithASecondLayer_FallsBack(double start, double? end)
+    {
+        var src = await HevcSourceAsync("layers.mp4", X265);
+        var bytes = await File.ReadAllBytesAsync(src);
+        var vps = bytes.AsSpan().IndexOf(new byte[] { 0x40, 0x01, 0x0C, 0x01 }); // header, then id 0 and vps_max_layers_minus1 0
+        vps.Should().BePositive("precondition: the record holds the VPS x265 writes");
+        bytes[vps + 3] |= 0x10;
+        await File.WriteAllBytesAsync(src, bytes);
+
+        var cut = await CutAsync(src, start, end, "layers-cut.mp4");
+
+        cut.Result.FellBack.Should().BeTrue();
+        cut.Result.FallbackReason.Should().Be("frame-exact cutting is not supported yet for HEVC/H.265 video with transparency or a second view");
+        cut.Runner.Commands.Should().ContainSingle("only the read of the layers").Which.Should().Contain("trace_headers");
+        File.Exists(cut.Dest).Should().BeFalse();
+    }
+
+    /// <summary>The unit type of the first slice of each keyframe packet of an MP4 file.</summary>
+    private static async Task<IReadOnlyList<int>> KeyframePictureTypesAsync(string path)
+    {
+        var json = await new FfprobeRunner(Locator()).RunJsonAsync(FfmpegArgs.ForFfprobe()
+            .Raw("-v", "error", "-select_streams", "v:0", "-show_entries", "packet=flags,pos", "-print_format", "json").Input(path));
+        using var doc = System.Text.Json.JsonDocument.Parse(json);
+        var file = await File.ReadAllBytesAsync(path);
+        var types = new List<int>();
+        foreach (var packet in doc.RootElement.GetProperty("packets").EnumerateArray())
+        {
+            if (!packet.GetProperty("flags").GetString()!.Contains('K'))
+            {
+                continue;
+            }
+
+            var at = int.Parse(packet.GetProperty("pos").GetString()!, CultureInfo.InvariantCulture);
+            while (((file[at + 4] >> 1) & 0x3F) >= 32)
+            {
+                at += 4 + System.Buffers.Binary.BinaryPrimitives.ReadInt32BigEndian(file.AsSpan(at));
+            }
+
+            types.Add((file[at + 4] >> 1) & 0x3F);
+        }
+
+        return types;
+    }
+
+    private static async Task<string?> TagAsync(string path) =>
+        ((ProbeResult.ProbeSucceeded)await Probe().ProbeAsync(path)).Info.VideoStreams[0].CodecTag;
+
+    /// <summary>The SPS of the file's own record, and of each keyframe packet (empty where a packet has none): length-prefixed units.</summary>
+    private static async Task<(byte[] Record, IReadOnlyList<byte[]> Keyframes)> SpsOfAsync(string path)
+    {
+        var json = await new FfprobeRunner(Locator()).RunJsonAsync(FfmpegArgs.ForFfprobe()
+            .Raw("-v", "error", "-select_streams", "v:0", "-show_entries", "packet=flags,pos,size", "-print_format", "json").Input(path));
+        using var doc = System.Text.Json.JsonDocument.Parse(json);
+        var file = await File.ReadAllBytesAsync(path);
+        var keyframes = new List<byte[]>();
+        foreach (var packet in doc.RootElement.GetProperty("packets").EnumerateArray())
+        {
+            if (!packet.GetProperty("flags").GetString()!.Contains('K'))
+            {
+                continue;
+            }
+
+            var at = int.Parse(packet.GetProperty("pos").GetString()!, CultureInfo.InvariantCulture);
+            var end = at + int.Parse(packet.GetProperty("size").GetString()!, CultureInfo.InvariantCulture);
+            var sps = Array.Empty<byte>();
+            while (at < end)
+            {
+                var length = System.Buffers.Binary.BinaryPrimitives.ReadInt32BigEndian(file.AsSpan(at));
+                if (((file[at + 4] >> 1) & 0x3F) == 33)
+                {
+                    sps = file.AsSpan(at + 4, length).ToArray();
+                }
+
+                at += 4 + length;
+            }
+
+            keyframes.Add(sps);
+        }
+
+        // hvcC: 22 bytes, the number of arrays, then per array its type, a count, and each unit behind a 16-bit length.
+        var record = file.AsSpan(file.AsSpan().IndexOf("hvcC"u8) + 4);
+        var own = Array.Empty<byte>();
+        for (int i = 0, p = 23; i < record[22]; i++)
+        {
+            var type = record[p] & 0x3F;
+            var count = System.Buffers.Binary.BinaryPrimitives.ReadUInt16BigEndian(record[(p + 1)..]);
+            p += 3;
+            for (var n = 0; n < count; n++)
+            {
+                var length = System.Buffers.Binary.BinaryPrimitives.ReadUInt16BigEndian(record[p..]);
+                if (type == 33)
+                {
+                    own = record.Slice(p + 2, length).ToArray();
+                }
+
+                p += 2 + length;
+            }
+        }
+
+        return (own, keyframes);
+    }
+
     // ---- T-202: the other codecs the encoder map keeps ------------------------------------------------
 
     // serves-spec: SPEC-001#I65 / SPEC-001#I68 — VP9 and AV1 pass every joint criterion H.264 passes, on the engine's own
@@ -653,6 +921,7 @@ public sealed class SmartCutJointTimingIntegrationTests : IDisposable
     [Trait("serves-spec", "SPEC-001")]
     [SkippableTheory]
     [InlineData("rot-h264.mp4", "-c:v libx264 -preset veryfast", "libx264", 90)]
+    [InlineData("rot-hevc.mp4", "-c:v libx265 -tag:v hvc1 -x265-params " + X265, "libx265", 90)]
     [InlineData("rot-vp9.mp4", "-c:v libvpx-vp9 -b:v 1M -cpu-used 4", "libvpx-vp9", 270)]
     [InlineData("rot-av1.mp4", "-c:v libaom-av1 -usage realtime -cpu-used 8 -crf 30 -b:v 0", "libsvtav1", 180)]
     public async Task AnExactCutOfARotatedSource_KeepsTheRotation_AndPassesEveryJointCriterion(

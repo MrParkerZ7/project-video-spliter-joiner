@@ -246,6 +246,46 @@ public sealed class SmartCutHeadQualityIntegrationTests : IDisposable
         fastDb.Should().BeGreaterThanOrEqualTo(slowDb - 0.5, "the faster VP9 head must not be visibly worse than the default one");
     }
 
+    // serves-spec: SPEC-001#I96 - the same floor for an HEVC head (T-201), on sources libx265 wrote at its defaults.
+    [Trait("serves-spec", "SPEC-001")]
+    [SkippableTheory]
+    [InlineData("testsrc2=size=320x240:rate=25:duration=4", "yuv420p")]
+    [InlineData("testsrc2=size=640x360:rate=25:duration=4", "yuv420p10le")]
+    [InlineData("testsrc2=size=320x240:rate=25:duration=4", "yuv444p")]
+    [InlineData("testsrc2=size=320x240:rate=25:duration=4,noise=alls=25:allf=t+u", "yuv420p")]
+    [InlineData("gradients=size=640x360:rate=25:duration=4:speed=0.03", "yuv420p10le")]
+    [InlineData("testsrc2=size=640x360:rate=25:duration=4,eq=brightness=-0.6:contrast=0.3", "yuv420p")]
+    public async Task TheHevcHead_IsNoMoreThanHalfADecibelBelowTheDefaultHead(string graph, string pixFmt)
+    {
+        RequireBinaries();
+        Skip.IfNot(await SmartCutJointIntegrityTests.HasEncoderAsync("libx265"), "the bundled ffmpeg has no libx265");
+        var src = Path.Combine(_dir, "hevc.mp4");
+        var made = await Runner().RunAsync(FfmpegArgs.ForFfmpeg()
+            .Raw("-y", "-loglevel", "error", "-f", "lavfi", "-i", graph)
+            .Raw("-c:v", "libx265", "-x265-params", "log-level=error:keyint=50:min-keyint=50:open-gop=0", "-pix_fmt", pixFmt, "-t", "4")
+            .Output(src));
+        made.ExitCode.Should().Be(0, "the fixture must be produced before anything is asserted: " + made.StdErrText);
+
+        var info = ((ProbeResult.ProbeSucceeded)await Probe().ProbeAsync(src)).Info;
+        var fast = Path.Combine(_dir, "head-new.mp4");
+        var tokens = SmartCutArgsBuilder.HevcHead(src, S(0.52), S(2), info, fast).ToList().ToList();
+        tokens.Should().ContainInOrder("-c:v", "libx265", "-preset", SmartCutArgsBuilder.X265HeadPreset, "-crf");
+        (await Runner().RunAsync(FfmpegArgs.ForFfmpeg().Raw(tokens.Skip(2).ToArray()))).ExitCode.Should().Be(0);
+
+        var slow = Path.Combine(_dir, "head-default.mp4");
+        tokens.RemoveRange(tokens.IndexOf("-preset"), 4);
+        tokens[^1] = slow;
+        (await Runner().RunAsync(FfmpegArgs.ForFfmpeg().Raw(tokens.Skip(2).ToArray()))).ExitCode.Should().Be(0);
+
+        var fastDb = await PsnrAsync(fast, src, S(0.52), S(1.48));
+        var slowDb = await PsnrAsync(slow, src, S(0.52), S(1.48));
+        _output.WriteLine($"{graph} {pixFmt}: default head {slowDb:0.00} dB, new head {fastDb:0.00} dB ({fastDb - slowDb:+0.00;-0.00} dB), "
+            + $"sizes {new FileInfo(slow).Length / 1e6:0.00} / {new FileInfo(fast).Length / 1e6:0.00} MB");
+
+        slowDb.Should().BeGreaterThan(30, "precondition: a default head resembles its source, or the comparison means nothing");
+        fastDb.Should().BeGreaterThanOrEqualTo(slowDb - 0.5, "the faster HEVC head must not be visibly worse than the default one");
+    }
+
     // serves-spec: SPEC-001#I72 - where the relative floor cannot apply (T-240): on a source of two flat levels the default head
     // re-quantises what x264 wrote almost exactly (around 60 dB), so no practical rate factor keeps a veryfast head within 0.5 dB of
     // it, and the floor is not claimed there. What is claimed instead is the absolute reading of the same fact: the head is still far

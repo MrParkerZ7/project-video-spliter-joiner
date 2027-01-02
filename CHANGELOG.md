@@ -7,6 +7,13 @@ goal; `0.1.0` is the first end-to-end, shippable cut.
 
 ## [Unreleased]
 
+### Added
+- **Exact cut now works on HEVC (H.265) video** in `.mp4`, `.mov` and `.mkv` files, 10-bit included: only the short piece up to
+  the next keyframe is re-encoded, and the picture after it stays your file's own. It needs free space for the kept part
+  twice while it runs. An `.mp4` or `.mov` made this way carries the `hev1` label, which Apple's players (QuickTime, iPhone)
+  do not play; a Lossless cut keeps the label of your file. Dolby Vision video and HEVC with transparency or a second view
+  are still cut on the nearest keyframe, and the row says so.
+
 ### Changed
 - **The app now runs on .NET 10**, Microsoft's long-term release, supported to November 2028. The .NET 8 runtime it
   carried before is out of support and gets no more security fixes. Nothing to install: the runtime still ships inside the app.

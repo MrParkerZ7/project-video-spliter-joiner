@@ -41,8 +41,7 @@ namespace VideoSplitJoiner.Core.Tests;
 /// such a source fall back), a pass says nothing about the head.</para>
 ///
 /// <para>Closed-GOP H.264 passes it on the shipped engine (open-GOP H.264 is known to fail it — SPEC-001 I65); HEVC failed
-/// it (the T-189 repro) and now falls back. T-190 to T-192 keep it green, and the later HEVC repair (T-201) must pass it
-/// before HEVC goes back in the encoder map.</para>
+/// it (the T-189 repro), fell back, and passes it since T-201.</para>
 /// </summary>
 internal static class SmartCutJointIntegrity
 {

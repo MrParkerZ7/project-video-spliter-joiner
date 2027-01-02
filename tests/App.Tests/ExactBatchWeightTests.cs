@@ -144,11 +144,11 @@ public sealed class ExactBatchWeightTests : IDisposable
         row.ExactCutCost.Should().BeNull();
     }
 
-    // serves-spec: SPEC-011#I165 / SPEC-011#I164 - a row Exact cannot cut (HEVC; a Matroska name) is cut by the lossless pass, so it keeps
+    // serves-spec: SPEC-011#I165 / SPEC-011#I164 - a row Exact cannot cut (MPEG-2; a Matroska name) is cut by the lossless pass, so it keeps
     // its kept-duration weight even while Exact is on: the weight is the cost of the cut the run makes.
     [Trait("serves-spec", "SPEC-011")]
     [Theory]
-    [InlineData("hevc", "phone.mp4")]
+    [InlineData("mpeg2video", "phone.mp4")]
     [InlineData(null, "camera.mkv")]
     public async Task ARowExactCannotCut_KeepsItsKeptDurationWeight_EvenInExactMode(string? videoCodec, string name)
     {
@@ -173,7 +173,7 @@ public sealed class ExactBatchWeightTests : IDisposable
     }
 
     // serves-spec: SPEC-011#I165 / SPEC-011#I41 / SPEC-011#I42 - an Exact row with a short kept range [5 s, 20 s) followed by a long row
-    // that is cut losslessly (HEVC, 2990 s kept): while the engine reports the Exact row's HEAD slice the batch bar rises strictly, and
+    // that is cut losslessly (MPEG-2, 2990 s kept): while the engine reports the Exact row's HEAD slice the batch bar rises strictly, and
     // by the end of the head it stands at the head's share of the batch's cost, h·k / (h·k + c + 2990) - far above the share its kept
     // duration alone (15 s of 3005) would give. The taskbar value is the same fraction; the time left is fed by it.
     [Trait("serves-spec", "SPEC-011")]
@@ -186,9 +186,9 @@ public sealed class ExactBatchWeightTests : IDisposable
         {
             var (vm, probe, engine) = Build(exact: true);
             var exactRow = await AddAsync(vm, probe, "a.mp4", 60, intro: 5, outro: 20);
-            var losslessRow = await AddAsync(vm, probe, "b.mp4", 3000, intro: 10, videoCodec: "hevc");
+            var losslessRow = await AddAsync(vm, probe, "b.mp4", 3000, intro: 10, videoCodec: "mpeg2video");
             exactRow.ExactCutApplies.Should().BeTrue();
-            losslessRow.ExactCutApplies.Should().BeFalse("precondition: HEVC is cut by the lossless pass");
+            losslessRow.ExactCutApplies.Should().BeFalse("precondition: MPEG-2 is cut by the lossless pass");
 
             var cost = SmartCutCost.Of(SmartCutPlanner.Plan(S(5), S(20), exactRow.Keyframes), S(60)); // head 1 s, copy [6, 20) = 14 s
             var weights = new[] { BulkCutViewModel.RowWeight(exactRow), BulkCutViewModel.RowWeight(losslessRow) };

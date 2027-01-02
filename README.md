@@ -116,7 +116,7 @@ never a silent window.
   taskbar button and the time left move while it runs. The re-encoded start is checked against the video (it must hold the same
   frames); a video whose keyframes have leading pictures, cut a frame or two before one, falls back to the nearest keyframe.
   The cut starts on the first video frame at or after the point you set (at most one frame later: 33 ms at
-  30 fps). A source whose codecs cannot be reproduced, HEVC, a `.mkv` / `.webm` file, a `.ts` / `.m2ts` / `.mts` file
+  30 fps). A source whose codecs cannot be reproduced, Dolby Vision video, a `.ts` / `.m2ts` / `.mts` file
   and any other file whose timestamps do not start at zero fall back to the ordinary lossless cut and say so on the
   row rather than guessing. It is verified by integration
   tests that run the real ffmpeg on a generated H.264/AAC clip, not only by unit tests. Lossless stream copy remains the default and the

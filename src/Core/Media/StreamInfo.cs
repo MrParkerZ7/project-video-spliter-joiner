@@ -35,6 +35,7 @@ namespace VideoSplitJoiner.Core.Media;
 /// <param name="HasAlpha">
 /// True for a video stream with a transparency layer beside its picture (the Matroska tag <c>alpha_mode</c> 1, T-352).
 /// </param>
+/// <param name="HasDolbyVision">True for a video stream that carries a Dolby Vision configuration (T-201).</param>
 /// <param name="Profile">The codec profile ffprobe names (<c>High</c>, <c>High 4:4:4 Predictive</c>), or null (T-352).</param>
 /// <param name="CodecTag">ffprobe <c>codec_tag_string</c>, or null (T-343: a data track tagged <c>text</c> is a chapter track).</param>
 /// <param name="Duration">
@@ -58,7 +59,8 @@ public sealed record StreamInfo(
     bool HasAlpha = false,
     string? Profile = null,
     string? CodecTag = null,
-    TimeSpan? Duration = null)
+    TimeSpan? Duration = null,
+    bool HasDolbyVision = false)
 {
     /// <summary>
     /// The stream's frame rate in frames per second: <see cref="AvgFrameRate"/>, else <see cref="RFrameRate"/>; null

@@ -13,7 +13,7 @@ namespace VideoSplitJoiner.Core.Tests;
 /// </summary>
 public sealed class SmartCutExtraStreamsGateTests
 {
-    private const string HevcReason = "frame-exact cutting is not supported for HEVC/H.265 video yet";
+    private const string Mpeg2Reason = "frame-exact cutting is not supported for MPEG-2 video yet";
 
     private static MediaInfo Info(
         string video = "h264", string audio = "aac", string container = "mov,mp4,m4a,3gp,3g2,mj2", double startSeconds = 0, int extraStreams = 0) => new(
@@ -61,8 +61,8 @@ public sealed class SmartCutExtraStreamsGateTests
     [Fact]
     public void TryResolveEncoders_AnOlderReason_StillWinsOverTheExtraStreams()
     {
-        SmartCutArgsBuilder.TryResolveEncoders(Info(video: "hevc", extraStreams: 1), out _, out _, out var hevc).Should().BeFalse();
-        hevc.Should().Be(HevcReason);
+        SmartCutArgsBuilder.TryResolveEncoders(Info(video: "mpeg2video", extraStreams: 1), out _, out _, out var mpeg2).Should().BeFalse();
+        mpeg2.Should().Be(Mpeg2Reason);
 
         SmartCutArgsBuilder.TryResolveEncoders(Info(startSeconds: 1.4, extraStreams: 1), out _, out _, out var startTime).Should().BeFalse();
         startTime.Should().Be(SmartCutArgsBuilder.NonZeroStartTimeReason);

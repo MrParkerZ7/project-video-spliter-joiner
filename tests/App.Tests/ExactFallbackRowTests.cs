@@ -17,9 +17,8 @@ namespace VideoSplitJoiner.App.Tests;
 /// <summary>
 /// T-189 (G-059) — a Bulk Cut row in Exact mode whose source Exact cannot cut is honest BEFORE Run.
 ///
-/// <para>Since T-189 an HEVC source falls back from Exact to the lossless cut (its joint decoded against the head's
-/// parameter sets). Before this ticket an Exact row hid its snap readout, cut at <c>Requested</c> and grabbed its chip
-/// at <c>Requested</c> — so every HEVC Exact row would have shown a cut the run does not make, and an intro inside the
+/// <para>Since T-189 a source Exact cannot reproduce falls back to the lossless cut (MPEG-2 here; MPEG-2 was the first, until T-201). Before this ticket an Exact row hid its snap readout, cut at <c>Requested</c> and grabbed its chip
+/// at <c>Requested</c> — so every MPEG-2 Exact row would have shown a cut the run does not make, and an intro inside the
 /// first GOP would have been skipped at Run with no word. The row now asks the same gate the engine falls back on
 /// (<see cref="SmartCutArgsBuilder.TryResolveEncoders"/>, on the row's probed <see cref="MediaInfo"/>): a row Exact
 /// cannot cut behaves exactly as in Lossless — snap note, snapped cut, snapped chip, eligibility from <c>Snapped</c> —
@@ -27,10 +26,10 @@ namespace VideoSplitJoiner.App.Tests;
 /// </summary>
 public sealed class ExactFallbackRowTests : IDisposable
 {
-    private const string HevcReason = "frame-exact cutting is not supported for HEVC/H.265 video yet";
+    private const string Mpeg2Reason = "frame-exact cutting is not supported for MPEG-2 video yet";
 
-    private static readonly string HevcNote =
-        $"{BulkTrimEngine.ExactFallbackPrefix} ({HevcReason}) - cut snapped to the nearest keyframe";
+    private static readonly string Mpeg2Note =
+        $"{BulkTrimEngine.ExactFallbackPrefix} ({Mpeg2Reason}) - cut snapped to the nearest keyframe";
 
     private const string StartTimeReason =
         "frame-exact cutting is not supported yet for .ts, .m2ts and .mts files or other files whose timestamps do not start at zero";
@@ -96,23 +95,23 @@ public sealed class ExactFallbackRowTests : IDisposable
     private static IReadOnlyList<TimeSpan> RequestedTimes(FakeThumbnailService thumbs, string path) =>
         thumbs.Requests.Where(r => r.InputPath == path).Select(r => r.Time).ToList();
 
-    // ---- The HEVC row before Run ------------------------------------------------------------------------
+    // ---- The MPEG-2 row before Run ------------------------------------------------------------------------
 
-    // serves-spec: SPEC-011#I164 / SPEC-011#I91 / SPEC-011#I61 — an HEVC row in Exact shows the snap note, cuts and grabs
+    // serves-spec: SPEC-011#I164 / SPEC-011#I91 / SPEC-011#I61 — an MPEG-2 row in Exact shows the snap note, cuts and grabs
     // its chip at Snapped, is judged on Snapped, and states the reason before Run.
     [Trait("serves-spec", "SPEC-011")]
     [Fact]
-    public async Task AnHevcRowInExact_ShowsTheSnappedCut_ItsChip_AndTheReason_BeforeRun()
+    public async Task AnMpeg2RowInExact_ShowsTheSnappedCut_ItsChip_AndTheReason_BeforeRun()
     {
         var (vm, probe, thumbs, _) = Build();
         vm.ExactCut = true;
         var path = MakeVideo("phone.mp4");
-        var row = await AddAsync(vm, probe, path, "hevc");
+        var row = await AddAsync(vm, probe, path, "mpeg2video");
 
         row.IntroEnd.Requested = S(11); // a 10/12 tie on the 2 s grid → snaps to the earlier 10 s
         await SettleAsync(row);
 
-        row.ExactUnavailableReason.Should().Be(HevcReason);
+        row.ExactUnavailableReason.Should().Be(Mpeg2Reason);
         row.IntroEnd.Snapped.Should().Be(S(10));
         row.IntroEnd.HasSnapNote.Should().BeTrue("the run cuts at the keyframe, so the row says so (SuppressSnapNote stays false)");
         row.IntroEnd.SnapNote.Should().Contain("00:10.0");
@@ -122,18 +121,18 @@ public sealed class ExactFallbackRowTests : IDisposable
         RequestedTimes(thumbs, path).Should().NotBeEmpty();
         RequestedTimes(thumbs, path).Last().Should().Be(S(10), "the chip shows the frame the run cuts at");
         RequestedTimes(thumbs, path).Should().NotContain(S(11), "the row never shows a Requested cut it will not make");
-        row.Warning.Should().Contain(HevcNote, "the reason is stated before Run, in the run's own words");
+        row.Warning.Should().Contain(Mpeg2Note, "the reason is stated before Run, in the run's own words");
     }
 
     // serves-spec: SPEC-011#I164 — the snapped intro is 0 with no outro: excluded before Run with "nothing to trim yet",
     // and the row still carries the reason (where the engine used to skip it with no word).
     [Trait("serves-spec", "SPEC-011")]
     [Fact]
-    public async Task AnHevcRowInExact_WhoseSnappedIntroIs0_IsExcludedBeforeRun_WithTheReason()
+    public async Task AnMpeg2RowInExact_WhoseSnappedIntroIs0_IsExcludedBeforeRun_WithTheReason()
     {
         var (vm, probe, _, _) = Build();
         vm.ExactCut = true;
-        var row = await AddAsync(vm, probe, MakeVideo("phone.mp4"), "hevc");
+        var row = await AddAsync(vm, probe, MakeVideo("phone.mp4"), "mpeg2video");
 
         row.IntroEnd.Requested = S(0.8); // inside the first GOP → snaps to 0
 
@@ -142,7 +141,7 @@ public sealed class ExactFallbackRowTests : IDisposable
         row.RowState.Should().Be(RowState.NoOpTrim);
         row.IsEnabled.Should().BeFalse();
         row.ExclusionReason.Should().Be("nothing to trim yet — set an intro or outro");
-        row.Warning.Should().Contain(HevcNote);
+        row.Warning.Should().Contain(Mpeg2Note);
     }
 
     // serves-spec: SPEC-011#I91 — the same request on an H.264 row is a real Exact trim (0.8 s is cut exactly).
@@ -173,27 +172,27 @@ public sealed class ExactFallbackRowTests : IDisposable
     public async Task FlippingPrecision_ReEvaluatesBothRows()
     {
         var (vm, probe, _, _) = Build();
-        var hevc = await AddAsync(vm, probe, MakeVideo("hevc.mp4"), "hevc");
+        var mpeg2 = await AddAsync(vm, probe, MakeVideo("mpeg2.mp4"), "mpeg2video");
         var h264 = await AddAsync(vm, probe, MakeVideo("h264.mp4"), "h264");
-        hevc.IntroEnd.Requested = S(11);
+        mpeg2.IntroEnd.Requested = S(11);
         h264.IntroEnd.Requested = S(11);
 
-        hevc.IntroEnd.HasSnapNote.Should().BeTrue("Lossless: both rows show their snap");
+        mpeg2.IntroEnd.HasSnapNote.Should().BeTrue("Lossless: both rows show their snap");
         h264.IntroEnd.HasSnapNote.Should().BeTrue();
-        (hevc.Warning ?? string.Empty).Should().NotContain(BulkTrimEngine.ExactFallbackPrefix, "Lossless has nothing to fall back from");
+        (mpeg2.Warning ?? string.Empty).Should().NotContain(BulkTrimEngine.ExactFallbackPrefix, "Lossless has nothing to fall back from");
 
         vm.ExactCut = true;
 
-        hevc.IntroEnd.HasSnapNote.Should().BeTrue();
-        hevc.KeptDuration.Should().Be(S(50));
-        hevc.Warning.Should().Contain(HevcNote);
+        mpeg2.IntroEnd.HasSnapNote.Should().BeTrue();
+        mpeg2.KeptDuration.Should().Be(S(50));
+        mpeg2.Warning.Should().Contain(Mpeg2Note);
         h264.IntroEnd.HasSnapNote.Should().BeFalse();
         h264.KeptDuration.Should().Be(S(49));
 
         vm.ExactCut = false;
 
-        hevc.IntroEnd.HasSnapNote.Should().BeTrue();
-        (hevc.Warning ?? string.Empty).Should().NotContain(BulkTrimEngine.ExactFallbackPrefix);
+        mpeg2.IntroEnd.HasSnapNote.Should().BeTrue();
+        (mpeg2.Warning ?? string.Empty).Should().NotContain(BulkTrimEngine.ExactFallbackPrefix);
         h264.IntroEnd.HasSnapNote.Should().BeTrue();
         h264.KeptDuration.Should().Be(S(50));
     }
@@ -206,30 +205,30 @@ public sealed class ExactFallbackRowTests : IDisposable
     {
         var (vm, probe, _, _) = Build();
         vm.ExactCut = true;
-        var hevcPath = MakeVideo("hevc.mp4");
+        var mpeg2Path = MakeVideo("mpeg2.mp4");
         var h264Path = MakeVideo("h264.mp4");
-        probe.SetUniform(hevcPath, S(60), 2);
-        probe.SetCodecs(hevcPath, "hevc");
+        probe.SetUniform(mpeg2Path, S(60), 2);
+        probe.SetCodecs(mpeg2Path, "mpeg2video");
         probe.SetUniform(h264Path, S(60), 2);
-        probe.GatedPaths.Add(hevcPath);
+        probe.GatedPaths.Add(mpeg2Path);
         probe.GatedPaths.Add(h264Path);
 
-        await vm.AddFilesAsync(new[] { hevcPath, h264Path });
-        var hevc = vm.Items.Single(i => i.Path == hevcPath);
+        await vm.AddFilesAsync(new[] { mpeg2Path, h264Path });
+        var mpeg2 = vm.Items.Single(i => i.Path == mpeg2Path);
         var h264 = vm.Items.Single(i => i.Path == h264Path);
 
-        hevc.KeyframesReady.Should().BeFalse("precondition: the scans are held open");
-        hevc.ExactUnavailableReason.Should().Be(HevcReason, "the rule runs on the probe, before the scan");
-        hevc.IntroEnd.HasSnapNote.Should().BeTrue("a fall-back row shows '→ snapping…' like a Lossless one");
-        hevc.Warning.Should().Contain(HevcNote);
+        mpeg2.KeyframesReady.Should().BeFalse("precondition: the scans are held open");
+        mpeg2.ExactUnavailableReason.Should().Be(Mpeg2Reason, "the rule runs on the probe, before the scan");
+        mpeg2.IntroEnd.HasSnapNote.Should().BeTrue("a fall-back row shows '→ snapping…' like a Lossless one");
+        mpeg2.Warning.Should().Contain(Mpeg2Note);
         h264.IntroEnd.HasSnapNote.Should().BeFalse("an Exact row Exact can cut hides the readout from its first moment");
 
         probe.ReleaseScans();
-        await hevc.CurrentScanTask;
+        await mpeg2.CurrentScanTask;
         await h264.CurrentScanTask;
-        hevc.IntroEnd.Requested = S(5);
-        hevc.IntroEnd.Snapped.Should().Be(S(4));
-        hevc.IntroEnd.HasSnapNote.Should().BeTrue();
+        mpeg2.IntroEnd.Requested = S(5);
+        mpeg2.IntroEnd.Snapped.Should().Be(S(4));
+        mpeg2.IntroEnd.HasSnapNote.Should().BeTrue();
     }
 
     // serves-spec: SPEC-011#I164 / SPEC-011#I161 — after the run the reason appears ONCE on the row, and RunWarnings
@@ -240,18 +239,18 @@ public sealed class ExactFallbackRowTests : IDisposable
     {
         var (vm, probe, _, engine) = Build();
         vm.ExactCut = true;
-        var row = await AddAsync(vm, probe, MakeVideo("phone.mp4"), "hevc");
+        var row = await AddAsync(vm, probe, MakeVideo("phone.mp4"), "mpeg2video");
         row.IntroEnd.Requested = S(11);
-        var ledger = await TheEnginesOwnWarningAsync("hevc", "aac");
+        var ledger = await TheEnginesOwnWarningAsync("mpeg2video", "aac");
         engine.ResultFactory = (items, _) => new BatchResult(
             BatchOutcome.Completed,
             items.Select(i => new BulkTrimItemResult(i, ItemOutcome.Done, i.DesiredOutputPath, null, new[] { ledger })).ToList());
 
         await vm.RunBatchAsync();
 
-        ledger.Should().Be(HevcNote, "the row's before-Run sentence is the engine's own sentence, word for word");
+        ledger.Should().Be(Mpeg2Note, "the row's before-Run sentence is the engine's own sentence, word for word");
         row.RunWarnings.Should().Equal(new[] { ledger }, "the ledger warning is kept for the auto-clear summary");
-        CountOf(row.Warning!, HevcNote).Should().Be(1, "shown once after the run, not twice");
+        CountOf(row.Warning!, Mpeg2Note).Should().Be(1, "shown once after the run, not twice");
     }
 
     private static int CountOf(string text, string part)
@@ -270,11 +269,11 @@ public sealed class ExactFallbackRowTests : IDisposable
     // serves-spec: SPEC-011#I92 — the T-120 "cut moved Ns" note shows on a fall-back row, as in Lossless.
     [Trait("serves-spec", "SPEC-011")]
     [Fact]
-    public async Task AnHevcRowInExact_ShowsTheCutMovedNote_WhenItsSnapMovesTheCut()
+    public async Task AnMpeg2RowInExact_ShowsTheCutMovedNote_WhenItsSnapMovesTheCut()
     {
         var (vm, probe, _, _) = Build();
         vm.ExactCut = true;
-        var row = await AddAsync(vm, probe, MakeVideo("phone.mp4"), "hevc", step: 4);
+        var row = await AddAsync(vm, probe, MakeVideo("phone.mp4"), "mpeg2video", step: 4);
 
         row.IntroEnd.Requested = S(5); // 4 s grid → 4 s
 
@@ -285,12 +284,12 @@ public sealed class ExactFallbackRowTests : IDisposable
     // the new Snapped (the re-grab trigger listens to Snapped, as in Lossless).
     [Trait("serves-spec", "SPEC-011")]
     [Fact]
-    public async Task DraggingAnHevcRowsIntroAcrossAKeyframe_ReGrabsTheChipAtTheNewSnapped()
+    public async Task DraggingAnMpeg2RowsIntroAcrossAKeyframe_ReGrabsTheChipAtTheNewSnapped()
     {
         var (vm, probe, thumbs, _) = Build();
         vm.ExactCut = true;
         var path = MakeVideo("phone.mp4");
-        var row = await AddAsync(vm, probe, path, "hevc");
+        var row = await AddAsync(vm, probe, path, "mpeg2video");
         row.IntroEnd.Requested = S(11);
         await SettleAsync(row);
         RequestedTimes(thumbs, path).Last().Should().Be(S(10), "precondition");
@@ -305,12 +304,12 @@ public sealed class ExactFallbackRowTests : IDisposable
 
     // ---- The outro handle follows the predicate too ----------------------------------------------------------
 
-    // serves-spec: SPEC-011#I164 / SPEC-011#I8 / SPEC-011#I64 — the outro of a row Exact cannot cut (HEVC, and a source
+    // serves-spec: SPEC-011#I164 / SPEC-011#I8 / SPEC-011#I64 — the outro of a row Exact cannot cut (MPEG-2, and a source
     // the generic branch refuses): AddOutro keeps its snap note (BulkItemViewModel.AddOutro's SuppressSnapNote), the kept
     // length and eligibility come from the Snapped outro (EffectiveOutroStart), and its chip is grabbed at Snapped.
     [Trait("serves-spec", "SPEC-011")]
     [Theory]
-    [InlineData("hevc")]
+    [InlineData("mpeg2video")]
     [InlineData("prores")]
     public async Task AnOutroAddedToARowExactCannotCut_ShowsItsSnap_IsJudgedOnSnapped_AndGrabsItsChipAtSnapped(string video)
     {
@@ -336,11 +335,11 @@ public sealed class ExactFallbackRowTests : IDisposable
     // note and its Snapped cut and chip across the flip.
     [Trait("serves-spec", "SPEC-011")]
     [Fact]
-    public async Task AnHevcRowsOutro_AddedInLossless_KeepsItsSnap_WhenExactIsSwitchedOn()
+    public async Task AnMpeg2RowsOutro_AddedInLossless_KeepsItsSnap_WhenExactIsSwitchedOn()
     {
         var (vm, probe, thumbs, _) = Build();
         var path = MakeVideo("phone.mp4");
-        var row = await AddAsync(vm, probe, path, "hevc");
+        var row = await AddAsync(vm, probe, path, "mpeg2video");
         row.IntroEnd.Requested = S(11);
         row.AddOutro(S(47.2));
         await SettleAsync(row);
@@ -355,12 +354,12 @@ public sealed class ExactFallbackRowTests : IDisposable
         RequestedTimes(thumbs, path).Last().Should().Be(S(48), "the outro chip stays at the snapped cut");
     }
 
-    // serves-spec: SPEC-011#I164 / SPEC-011#I91 — an outro set on an Exact row BEFORE its probe says the source is HEVC:
+    // serves-spec: SPEC-011#I164 / SPEC-011#I91 — an outro set on an Exact row BEFORE its probe says the source is MPEG-2:
     // it starts as an Exact handle (snap note hidden, the source is not known yet), and the probe turns it into a
     // fall-back handle — snap note back, Snapped cut and chip.
     [Trait("serves-spec", "SPEC-011")]
     [Fact]
-    public async Task AnOutroSetBeforeTheProbe_FollowsTheRule_OnceTheProbeSaysHevc()
+    public async Task AnOutroSetBeforeTheProbe_FollowsTheRule_OnceTheProbeSaysMpeg2()
     {
         var path = MakeVideo("phone.mp4");
         var probe = new BulkFakeProbe();
@@ -376,7 +375,7 @@ public sealed class ExactFallbackRowTests : IDisposable
 
         row.SetSourceMedia(new MediaInfo(
             S(60), "mp4",
-            new[] { new StreamInfo(0, "hevc", "video", 1920, 1080, "yuv420p", null, null, "1/30") },
+            new[] { new StreamInfo(0, "mpeg2video", "video", 1920, 1080, "yuv420p", null, null, "1/30") },
             new[] { new StreamInfo(1, "aac", "audio", null, null, null, 48000, 2, "1/48000") }));
         row.Duration = S(60);
         await row.StartKeyframeScanAsync();
@@ -394,13 +393,13 @@ public sealed class ExactFallbackRowTests : IDisposable
     // at the add (its time is provisional until the snap lands, as in Lossless); the land kick grabs it at Snapped.
     [Trait("serves-spec", "SPEC-011")]
     [Fact]
-    public async Task AnOutroAddedToAScanningHevcRowInExact_WaitsForTheScan_ThenGrabsAtSnapped()
+    public async Task AnOutroAddedToAScanningMpeg2RowInExact_WaitsForTheScan_ThenGrabsAtSnapped()
     {
         var (vm, probe, thumbs, _) = Build();
         vm.ExactCut = true;
         var path = MakeVideo("phone.mp4");
         probe.SetUniform(path, S(60), 2);
-        probe.SetCodecs(path, "hevc");
+        probe.SetCodecs(path, "mpeg2video");
         probe.GatedPaths.Add(path);
         await vm.AddFilesAsync(new[] { path });
         var row = vm.Items.Single(i => i.Path == path);
@@ -447,19 +446,19 @@ public sealed class ExactFallbackRowTests : IDisposable
 
     // ---- Auto-clear keeps the after-run word --------------------------------------------------------------
 
-    // serves-spec: SPEC-011#I161 — the summary names an HEVC fall-back row the clear removed, although its reason was
+    // serves-spec: SPEC-011#I161 — the summary names an MPEG-2 fall-back row the clear removed, although its reason was
     // already on the row before Run.
     [Trait("serves-spec", "SPEC-011")]
     [Fact]
-    public async Task WithAutoClear_AnHevcFallBackRowClears_AndTheSummaryNamesIt()
+    public async Task WithAutoClear_AnMpeg2FallBackRowClears_AndTheSummaryNamesIt()
     {
         var (vm, probe, _, engine) = Build();
         vm.ExactCut = true;
         var path = MakeVideo("phone.mp4");
-        var row = await AddAsync(vm, probe, path, "hevc");
+        var row = await AddAsync(vm, probe, path, "mpeg2video");
         row.IntroEnd.Requested = S(11);
-        row.Warning.Should().Contain(HevcNote, "precondition: the reason was shown before Run");
-        var ledger = await TheEnginesOwnWarningAsync("hevc", "aac");
+        row.Warning.Should().Contain(Mpeg2Note, "precondition: the reason was shown before Run");
+        var ledger = await TheEnginesOwnWarningAsync("mpeg2video", "aac");
         var output = MakeVideo("phone_trimmed.mp4");
         engine.ResultFactory = (items, _) => new BatchResult(
             BatchOutcome.Completed,
@@ -478,17 +477,17 @@ public sealed class ExactFallbackRowTests : IDisposable
     // before-Run note still shows, because the rule looks at the source; Snapped == Requested, so the cut shown is made.
     [Trait("serves-spec", "SPEC-011")]
     [Fact]
-    public async Task AnHevcRowWhoseIntroIsOnAKeyframe_StillShowsTheReason_WithSnappedEqualToRequested()
+    public async Task AnMpeg2RowWhoseIntroIsOnAKeyframe_StillShowsTheReason_WithSnappedEqualToRequested()
     {
         var (vm, probe, _, _) = Build();
         vm.ExactCut = true;
-        var row = await AddAsync(vm, probe, MakeVideo("phone.mp4"), "hevc");
+        var row = await AddAsync(vm, probe, MakeVideo("phone.mp4"), "mpeg2video");
 
         row.IntroEnd.Requested = S(4);
 
         row.IntroEnd.Snapped.Should().Be(row.IntroEnd.Requested);
         row.IntroEnd.HasSnapNote.Should().BeFalse("there is no offset to show");
-        row.Warning.Should().Contain(HevcNote);
+        row.Warning.Should().Contain(Mpeg2Note);
     }
 
     // serves-spec: SPEC-011#I164 — an audio-only source has no video stream to refuse: an Exact row Exact can cut.
@@ -523,7 +522,7 @@ public sealed class ExactFallbackRowTests : IDisposable
         (row.Warning ?? string.Empty).Should().NotContain(BulkTrimEngine.ExactFallbackPrefix);
     }
 
-    // serves-spec: SPEC-011#I90 — the mode's own promise names its exceptions: HEVC (T-189), VP8, MPEG-2 and MPEG-4 Part 2
+    // serves-spec: SPEC-011#I90 — the mode's own promise names its exceptions: VP8, MPEG-2 and MPEG-4 Part 2
     // (T-202, named by what users call them), the .avi files (T-202) and the transport-stream extensions .ts / .m2ts / .mts
     // (T-190), the files whose timestamps do not start at zero.
     [Trait("serves-spec", "SPEC-011")]
@@ -535,7 +534,7 @@ public sealed class ExactFallbackRowTests : IDisposable
         vm.ExactCut = true;
 
         vm.PrecisionNote.Should().Be(
-            "Exact — cuts land where you set them (re-encodes ~1s per cut; HEVC, VP8, MPEG-2, Xvid, DivX, .avi, .ts, .m2ts and .mts video still snap to keyframes)");
+            "Exact — cuts land where you set them (re-encodes ~1s per cut; VP8, MPEG-2, Xvid, DivX, .avi, .ts, .m2ts and .mts video still snap to keyframes)");
         VideoFileFilter.AcceptVideoFiles(new[] { "clip.mkv", "clip.webm", "clip.avi", "clip.ts", "clip.m2ts", "clip.mts" }).Should().HaveCount(6,
             "the extensions the note names are ones the picker and the drop accept");
     }
