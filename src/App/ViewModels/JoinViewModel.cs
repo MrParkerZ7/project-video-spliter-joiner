@@ -27,6 +27,7 @@ namespace VideoSplitJoiner.App.ViewModels;
 public sealed class JoinViewModel : ObservableObject
 {
     private readonly IJoinEngine _joinEngine;
+    private readonly ReaderHold _readers;
     private readonly IMediaProbe _probe;
     private readonly IAppSettings _settings;
 
@@ -50,8 +51,9 @@ public sealed class JoinViewModel : ObservableObject
     /// is the cross-session folder memory (T-038); when omitted a real file-backed store is used so
     /// existing constructions keep working.
     /// </summary>
-    public JoinViewModel(IJoinEngine joinEngine, IMediaProbe probe, IAppSettings? settings = null)
+    public JoinViewModel(IJoinEngine joinEngine, IMediaProbe probe, IAppSettings? settings = null, ReaderHold? readers = null)
     {
+        _readers = readers ?? new ReaderHold();
         _joinEngine = joinEngine ?? throw new ArgumentNullException(nameof(joinEngine));
         _probe = probe ?? throw new ArgumentNullException(nameof(probe));
         _settings = settings ?? new AppSettings();
@@ -526,6 +528,10 @@ public sealed class JoinViewModel : ObservableObject
 
         LastResult = null;
         JoinResult? result = null;
+
+        // T-205: this screen has no such reader of its own; Split's and Bulk Cut's leave the disk to the join.
+        using var held = _readers.NewLease();
+        held.Take(Array.Empty<string>());
 
         await Operation.RunWithResultAsync(
             work: async (progress, status, ct) =>

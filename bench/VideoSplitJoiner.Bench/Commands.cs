@@ -15,7 +15,7 @@ internal sealed record ShowFilter(string? Session, string? Fixture, string? Op, 
 internal static class Commands
 {
     /// <summary>The <c>core</c> scenarios, in the order they run on each fixture.</summary>
-    public static readonly string[] CoreScenarioNames = { "probe", "kf", "wf", "thumb", "load", "split", "join", "bulk", "smart" };
+    public static readonly string[] CoreScenarioNames = { "probe", "kf", "wf", "thumb", "load", "split", "join", "bulk", "smart", "slow" };
 
     private static readonly string[] Smart2Cases = { "4k104", "hevc10", "hevc44", "4k10cuda", "g10", "4k10m540" };
 
@@ -86,6 +86,12 @@ internal static class Commands
             if (On("smart"))
             {
                 await c.RunSection("smart", fx.Key, () => CoreScenarios.Smart(c, fx));
+            }
+
+            // T-205: minutes of a throttled source, so only when named.
+            if (sections.Contains("slow"))
+            {
+                await c.RunSection("slow", fx.Key, () => SlowScenarios.Run(c, fx));
             }
         }
 

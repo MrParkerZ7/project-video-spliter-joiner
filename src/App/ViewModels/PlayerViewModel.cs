@@ -100,8 +100,8 @@ public sealed class PlayerViewModel : ObservableObject
     /// <see cref="Thumbnail"/> preview backed by <paramref name="thumbnails"/> (T-078). Uses the real
     /// Stopwatch clock for the live-scrub throttle.
     /// </summary>
-    public PlayerViewModel(IMediaPlayer player, IThumbnailService? thumbnails)
-        : this(player, DefaultClock(), thumbnails)
+    public PlayerViewModel(IMediaPlayer player, IThumbnailService? thumbnails, ReaderHold? readers = null)
+        : this(player, DefaultClock(), thumbnails, readers)
     {
     }
 
@@ -120,12 +120,12 @@ public sealed class PlayerViewModel : ObservableObject
     /// <see cref="FfmpegThumbnailService"/>; when <paramref name="thumbnails"/> is null (existing
     /// tests / no-preview constructions) hover is backed by a no-op service so nothing is fetched.
     /// </summary>
-    public PlayerViewModel(IMediaPlayer player, Func<long> nowMs, IThumbnailService? thumbnails)
+    public PlayerViewModel(IMediaPlayer player, Func<long> nowMs, IThumbnailService? thumbnails, ReaderHold? readers = null)
     {
         _nowMs = nowMs ?? throw new ArgumentNullException(nameof(nowMs));
         _player = player ?? throw new ArgumentNullException(nameof(player));
 
-        Thumbnail = new ThumbnailPreviewViewModel(thumbnails ?? NullThumbnailService.Instance);
+        Thumbnail = new ThumbnailPreviewViewModel(thumbnails ?? NullThumbnailService.Instance, readers ?? new ReaderHold());
 
         _player.PositionChanged += OnPositionChanged;
         _player.Seeked += OnSeeked;

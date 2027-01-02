@@ -35,6 +35,9 @@ public sealed class FfmpegRunner : IFfmpegRunner
 
     private readonly IFfmpegBinaryLocator _locator;
 
+    /// <summary>Test seam (T-205): called with each child once it is started and its priority is set.</summary>
+    internal Action<Process>? Started { get; set; }
+
     public FfmpegRunner(IFfmpegBinaryLocator locator)
     {
         _locator = locator ?? throw new ArgumentNullException(nameof(locator));
@@ -76,6 +79,8 @@ public sealed class FfmpegRunner : IFfmpegRunner
 
         using var process = new Process { StartInfo = psi };
         process.Start();
+        ChildPriority.Apply(process, args);
+        Started?.Invoke(process);
 
         // Close stdin so ffmpeg never blocks reading it.
         try

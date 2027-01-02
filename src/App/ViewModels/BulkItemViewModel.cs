@@ -158,7 +158,8 @@ public sealed class BulkItemViewModel : ObservableObject
         IThumbnailService? thumbnails = null,
         SemaphoreSlim? thumbnailGate = null,
         TimeSpan? thumbnailDebounce = null,
-        Func<TimeSpan, CancellationToken, Task>? thumbnailDelay = null)
+        Func<TimeSpan, CancellationToken, Task>? thumbnailDelay = null,
+        ReaderHold? readers = null)
     {
         Path = path ?? throw new ArgumentNullException(nameof(path));
         _probe = probe ?? throw new ArgumentNullException(nameof(probe));
@@ -180,10 +181,11 @@ public sealed class BulkItemViewModel : ObservableObject
         {
             var debounce = thumbnailDebounce is { } d && d > TimeSpan.Zero ? d : DefaultThumbnailDebounce;
             var delay = thumbnailDelay ?? ((wait, ct) => Task.Delay(wait, ct));
+            readers ??= new ReaderHold();
             _introGrabber = new HandleThumbnailGrabber(
-                thumbnails, thumbnailGate, ThumbnailWidth, debounce, delay, p => IntroThumbnailPath = p);
+                thumbnails, thumbnailGate, ThumbnailWidth, debounce, delay, readers, p => IntroThumbnailPath = p);
             _outroGrabber = new HandleThumbnailGrabber(
-                thumbnails, thumbnailGate, ThumbnailWidth, debounce, delay, p => OutroThumbnailPath = p);
+                thumbnails, thumbnailGate, ThumbnailWidth, debounce, delay, readers, p => OutroThumbnailPath = p);
         }
     }
 
@@ -1590,6 +1592,7 @@ public sealed class BulkItemViewModel : ObservableObject
         private readonly int _width;
         private readonly TimeSpan _debounce;
         private readonly Func<TimeSpan, CancellationToken, Task> _delay;
+        private readonly ReaderHold _readers;
         private readonly Action<string?> _apply;
         private readonly IProgress<PathResult> _postResult;
 
@@ -1615,6 +1618,7 @@ public sealed class BulkItemViewModel : ObservableObject
             int width,
             TimeSpan debounce,
             Func<TimeSpan, CancellationToken, Task> delay,
+            ReaderHold readers,
             Action<string?> apply)
         {
             _thumbnails = thumbnails;
@@ -1622,6 +1626,7 @@ public sealed class BulkItemViewModel : ObservableObject
             _width = width;
             _debounce = debounce;
             _delay = delay;
+            _readers = readers;
             _apply = apply;
             _postResult = new Progress<PathResult>(OnResolved);
         }
@@ -1674,25 +1679,8 @@ public sealed class BulkItemViewModel : ObservableObject
                 // Debounce: settle before touching ffmpeg. A newer Request cancels this wait.
                 await _delay(_debounce, cts.Token).ConfigureAwait(false);
 
-                string? path;
-                if (_gate is not null)
-                {
-                    // Hold the concurrency permit ONLY around the grab — never during the debounce — so a
-                    // large batch caps concurrent ffmpeg frame grabs without permits sitting idle.
-                    await _gate.WaitAsync(cts.Token).ConfigureAwait(false);
-                    try
-                    {
-                        path = await _thumbnails.GetExactThumbnailAsync(inputPath, time, _width, cts.Token).ConfigureAwait(false);
-                    }
-                    finally
-                    {
-                        _gate.Release();
-                    }
-                }
-                else
-                {
-                    path = await _thumbnails.GetExactThumbnailAsync(inputPath, time, _width, cts.Token).ConfigureAwait(false);
-                }
+                // T-205: not while a batch runs; a grab the batch cut short is made after it.
+                var path = await _readers.ReadAsync(inputPath, ct => GrabGatedAsync(inputPath, time, ct), cts.Token).ConfigureAwait(false);
 
                 if (cts.Token.IsCancellationRequested)
                 {
@@ -1717,6 +1705,26 @@ public sealed class BulkItemViewModel : ObservableObject
                 }
 
                 cts.Dispose();
+            }
+        }
+
+        private async Task<string?> GrabGatedAsync(string inputPath, TimeSpan time, CancellationToken ct)
+        {
+            if (_gate is null)
+            {
+                return await _thumbnails.GetExactThumbnailAsync(inputPath, time, _width, ct).ConfigureAwait(false);
+            }
+
+            // Hold the concurrency permit ONLY around the grab — never during the debounce — so a
+            // large batch caps concurrent ffmpeg frame grabs without permits sitting idle.
+            await _gate.WaitAsync(ct).ConfigureAwait(false);
+            try
+            {
+                return await _thumbnails.GetExactThumbnailAsync(inputPath, time, _width, ct).ConfigureAwait(false);
+            }
+            finally
+            {
+                _gate.Release();
             }
         }
 

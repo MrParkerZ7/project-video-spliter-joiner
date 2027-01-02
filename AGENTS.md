@@ -41,8 +41,8 @@ A .NET 10 WPF app that splits and joins video **without re-encoding**. See [READ
 - **The Split timeline shows an audio waveform (G-033 / D-002).** A Core `IWaveformService` /
   `FfmpegWaveformService` extracts a normalized peak array (ffmpeg → downsampled **mono PCM to a temp file** —
   the `FfmpegRunner` reads stdout as text, so PCM can't be piped — → max-abs buckets, LRU-cached, best-effort
-  `null` on no-audio/failure). `SplitViewModel` runs it in the **background on load, stale-guarded** like the
-  keyframe scan (never blocks). `TimelineView` draws a themed vector waveform band **above the `Track`, sharing
+  `null` on no-audio/failure). `SplitViewModel` runs it in the **background on load, after the keyframe scan, stale-guarded** like
+  it (never blocks). `TimelineView` draws a themed vector waveform band **above the `Track`, sharing
   its `0..duration` x-axis**, with the playhead + marker ticks + click-to-seek **fused across both** (one aligned
   unit — it stacks together in vertical mode). No-audio → band hidden. Mirrors the `IThumbnailService` pattern.
 - **Layout has a horizontal ⇄ vertical mode toggle (G-032 / D-001).** `MainViewModel.IsVertical` (backed by
@@ -168,6 +168,12 @@ A .NET 10 WPF app that splits and joins video **without re-encoding**. See [READ
 - **The keyframe scan is shared, and stops when its last caller cancels (T-198).** Every wait for it (`GetKeyframesAsync`,
   `GetKeyframeSeekPointsAsync`, `StartKeyframeScan`) passes a token that is cancelled when its file leaves the screen: one wait
   without a token keeps ffprobe reading a large MKV or TS to its end.
+- **What the app reads on its own yields to a run (T-205, ADR 0030).** Every best-effort reader of a video on a screen with a run (hover
+  and cut-point pictures, the waveform, the picture re-take) goes through that screen's `ReaderHold.ReadAsync`: the run's lease
+  cancels it, and it is made again when the run ends, never from a file the run replaced. Put a new background reader behind it; what the user asks for by
+  hand is not. The waveform starts only once the keyframe index has ended. `FfmpegArgs.BestEffort()` marks the picture and waveform
+  commands, which the runners start below normal priority: processor time only, it does not help the disk. Never mark an export,
+  a probe or a keyframe scan (a run waits for them). Bulk Cut's whole-file scans take turns on a spinning disk (`DiskTurns`).
 - **Compatibility is refused, not fixed.** An incompatible join reports named mismatches and writes
   no output. Do not silently re-encode to reconcile mismatched clips.
 - **The preview player is behind `IMediaPlayer` (FFME impl).** The Split-screen preview transport

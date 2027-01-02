@@ -74,6 +74,19 @@ public sealed class FfmpegArgs
         return this;
     }
 
+    /// <summary>
+    /// True when the run yields to everything else on the machine (T-205): a picture or a waveform, whose lateness costs nothing.
+    /// The runners start such a process at below-normal priority (<see cref="ChildPriority"/>). It is no argument of the command.
+    /// </summary>
+    public bool IsBestEffort { get; private set; }
+
+    /// <summary>Mark the run as one that yields (<see cref="IsBestEffort"/>). Never an export, nor a probe or scan one waits for.</summary>
+    public FfmpegArgs BestEffort()
+    {
+        IsBestEffort = true;
+        return this;
+    }
+
     /// <summary>The accumulated argument tokens, in order, for <c>ProcessStartInfo.ArgumentList</c>.</summary>
     public IReadOnlyList<string> ToList() => _args.AsReadOnly();
 }

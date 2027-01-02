@@ -483,6 +483,7 @@ public sealed class FfmpegThumbnailService : IThumbnailService
         // template, so a %d-style sequence in the cache folder's path got no picture. Doubling each % does not do it: a name with no
         // sequence in it is not unescaped, so 50%% would be a folder that is not there.
         return args
+            .BestEffort() // T-205
             .Raw("-frames:v", "1")
             .Raw("-update", "1")
             .Raw("-vf", $"scale={width.ToString(CultureInfo.InvariantCulture)}:-1")

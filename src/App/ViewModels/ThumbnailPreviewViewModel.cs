@@ -36,6 +36,7 @@ public sealed class ThumbnailPreviewViewModel : ObservableObject
     public static readonly TimeSpan DefaultDebounce = TimeSpan.FromMilliseconds(60);
 
     private readonly IThumbnailService _thumbnails;
+    private readonly ReaderHold _readers;
     private readonly TimeSpan _debounce;
 
     // Injectable delay seam: production is Task.Delay; tests pass an immediate/controllable delay so
@@ -79,8 +80,10 @@ public sealed class ThumbnailPreviewViewModel : ObservableObject
     private long _requestId;
 
     /// <summary>Production ctor: real <see cref="Task.Delay"/> debounce over the Core service.</summary>
-    public ThumbnailPreviewViewModel(IThumbnailService thumbnails)
-        : this(thumbnails, DefaultDebounce, (d, ct) => Task.Delay(d, ct))
+    /// <param name="thumbnails">Where the pictures come from.</param>
+    /// <param name="readers">T-205: what holds them back while a run reads the disk. Asked for, so no hover bar can be left out unseen.</param>
+    public ThumbnailPreviewViewModel(IThumbnailService thumbnails, ReaderHold readers)
+        : this(thumbnails, DefaultDebounce, (d, ct) => Task.Delay(d, ct), readers)
     {
     }
 
@@ -91,8 +94,10 @@ public sealed class ThumbnailPreviewViewModel : ObservableObject
     public ThumbnailPreviewViewModel(
         IThumbnailService thumbnails,
         TimeSpan debounce,
-        Func<TimeSpan, CancellationToken, Task> delay)
+        Func<TimeSpan, CancellationToken, Task> delay,
+        ReaderHold? readers = null)
     {
+        _readers = readers ?? new ReaderHold();
         _thumbnails = thumbnails ?? throw new ArgumentNullException(nameof(thumbnails));
         _delay = delay ?? throw new ArgumentNullException(nameof(delay));
         _debounce = debounce > TimeSpan.Zero ? debounce : DefaultDebounce;
@@ -296,8 +301,8 @@ public sealed class ThumbnailPreviewViewModel : ObservableObject
             // Debounce: settle before touching ffmpeg. A newer hover cancels this wait.
             await _delay(_debounce, cts.Token).ConfigureAwait(false);
 
-            var path = await _thumbnails
-                .GetThumbnailAsync(inputPath, time, ThumbnailWidth, cts.Token)
+            var path = await _readers
+                .ReadAsync(inputPath, ct => _thumbnails.GetThumbnailAsync(inputPath, time, ThumbnailWidth, ct), cts.Token)
                 .ConfigureAwait(false);
 
             if (cts.Token.IsCancellationRequested)

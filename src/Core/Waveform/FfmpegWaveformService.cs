@@ -247,6 +247,7 @@ public sealed class FfmpegWaveformService : IWaveformService
         }
 
         return args
+            .BestEffort() // T-205
             .Input(inputPath)
             .Raw("-vn") // drop video: we only want the audio stream
             .Raw("-ac", "1")

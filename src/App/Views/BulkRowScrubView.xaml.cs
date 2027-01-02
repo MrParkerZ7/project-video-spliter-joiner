@@ -156,25 +156,25 @@ public partial class BulkRowScrubView : UserControl
             return;
         }
 
-        var service = FindThumbnailService();
-        if (service is null)
+        var screen = FindScreen();
+        if (screen is null)
         {
             return; // design-time / detached host — hover is simply inert
         }
 
-        _preview = new ThumbnailPreviewViewModel(service);
+        _preview = new ThumbnailPreviewViewModel(screen.Thumbnails, screen.Readers);
         _preview.SetInput(_row.Path, _row.Duration);
         HoverThumbPopup.DataContext = _preview;
     }
 
-    private VideoSplitJoiner.Core.Thumbnails.IThumbnailService? FindThumbnailService()
+    private BulkCutViewModel? FindScreen()
     {
         DependencyObject? node = this;
         while (node is not null)
         {
             if (node is FrameworkElement fe && fe.DataContext is BulkCutViewModel bulk)
             {
-                return bulk.Thumbnails;
+                return bulk;
             }
 
             node = VisualTreeHelper.GetParent(node) ?? (node as FrameworkElement)?.Parent;

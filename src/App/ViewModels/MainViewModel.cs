@@ -6,6 +6,7 @@ using VideoSplitJoiner.App.Io;
 using VideoSplitJoiner.App.Media;
 using VideoSplitJoiner.App.Settings;
 using VideoSplitJoiner.Core.Ffmpeg;
+using VideoSplitJoiner.Core.Io;
 using VideoSplitJoiner.Core.Join;
 using VideoSplitJoiner.Core.Media;
 using VideoSplitJoiner.Core.Split;
@@ -71,7 +72,14 @@ public sealed class MainViewModel : ObservableObject
 
         // T-200: the app's probe is the only one that keeps its keyframe scans on disk between runs, and (T-367) the only
         // one that notes why an MP4/MOV had to be scanned from end to end.
-        var probe = new MediaProbe(ffprobeRunner, KeyframeDiskStore.Default(), KeyframeScanLog.Default());
+        var probe = new MediaProbe(ffprobeRunner, KeyframeDiskStore.Default(), KeyframeScanLog.Default())
+        {
+            WholeFileTurns = new DiskTurns(SpinningDisk.NumberOf), // T-205
+        };
+
+        // T-205: one for every screen: what one of them reads on its own leaves the disk to a run on any of them.
+        var readers = new ReaderHold();
+
         // T-122: a replaced original goes to the Recycle Bin, so OutputMode.ReplaceOriginal stays undoable.
         var splitEngine = new SplitEngine(ffmpegRunner, probe, new RecycleBinOriginalDisposer());
         var joinEngine = new JoinEngine(ffmpegRunner, probe);
@@ -120,8 +128,9 @@ public sealed class MainViewModel : ObservableObject
         // still passes, which is exactly what happened on the first pass of T-162.
         Split = new SplitViewModel(
             probe, splitEngine, new FfmeMediaPlayer(probe, probe), settings, thumbnailService, waveformService,
-            originalDisposer: new RecycleBinOriginalDisposer());
-        Join = new JoinViewModel(joinEngine, probe, settings);
+            originalDisposer: new RecycleBinOriginalDisposer(),
+            readers: readers);
+        Join = new JoinViewModel(joinEngine, probe, settings, readers);
 
         // D-004 / T-097 — the Bulk Cut screen shares the SAME probe / split engine / thumbnail service /
         // settings instances (no second ffmpeg graph); its batch runner defaults over the shared split engine.
@@ -136,7 +145,8 @@ public sealed class MainViewModel : ObservableObject
             // T-144: the disposer for "Delete originals". Passed HERE rather than defaulted inside the
             // view model on purpose - null means the feature is unavailable, so a test that forgets to
             // inject one can never bin real files (the T-140 lesson).
-            originalDisposer: new RecycleBinOriginalDisposer());
+            originalDisposer: new RecycleBinOriginalDisposer(),
+            readers: readers);
 
         ToggleLayoutCommand = new RelayCommand(ToggleLayout);
 

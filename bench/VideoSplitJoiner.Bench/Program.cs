@@ -29,7 +29,8 @@ internal static class Cli
         VideoSplitJoiner bench (T-188) — dev-only; synthetic fixtures only; never packaged.
 
           bench fixtures [keys…] [--nvenc] [--force]   generate + self-check the fixture matrix (missing or changed ones)
-          bench core [fixtures…] [scenarios…]          time the Core services; scenarios: probe kf wf thumb load split join bulk smart
+          bench core [fixtures…] [scenarios…]          time the Core services; scenarios: probe kf wf thumb load split join bulk smart,
+                                                       and slow (a modelled spinning disk, T-205), only when named
           bench alt [fixtures…] [sections…]            ffmpeg-level alternatives; sections: floor io probe kf thumb smart join wf decode
                                                        nofsi thumbframe smart2 [4k104 hevc10 hevc44 4k10cuda g10 4k10m540]
           bench selftest                               the guard, the job accounting, the fixture self-checks, the results file

@@ -49,6 +49,9 @@ public sealed class SplitViewModel : ObservableObject
     // pressed, so a stale extraction result can never overwrite a newer file's waveform.
     private CancellationTokenSource? _waveformCts;
 
+    // T-205: holds the waveform and the hover pictures back while a split reads the disk. The app shares it with the other screens.
+    private readonly ReaderHold _readers;
+
     private string? _inputPath;
     private long _inputSizeBytes;
     private MediaInfo? _info;
@@ -103,8 +106,10 @@ public sealed class SplitViewModel : ObservableObject
         IAppSettings? settings = null,
         IThumbnailService? thumbnails = null,
         IWaveformService? waveforms = null,
-        IOriginalDisposer? originalDisposer = null)
+        IOriginalDisposer? originalDisposer = null,
+        ReaderHold? readers = null)
     {
+        _readers = readers ?? new ReaderHold();
         _probe = probe ?? throw new ArgumentNullException(nameof(probe));
         _splitEngine = splitEngine ?? throw new ArgumentNullException(nameof(splitEngine));
         _settings = settings ?? new AppSettings();
@@ -123,7 +128,7 @@ public sealed class SplitViewModel : ObservableObject
         // to the new file's folder on every subsequent load). LastOutputDir is no longer read as a
         // default. (LastInputDir — the file-picker InitialDirectory memory — is untouched, T-038.)
 
-        Player = new PlayerViewModel(player ?? NullMediaPlayer.Instance, thumbnails);
+        Player = new PlayerViewModel(player ?? NullMediaPlayer.Instance, thumbnails, _readers);
 
         Operation = new OperationViewModel();
 
@@ -368,6 +373,10 @@ public sealed class SplitViewModel : ObservableObject
         // it first the disposer refuses the very file the user asked to remove. Unload closes the media
         // element; Stop() only halts playback and is not enough.
         Player.Unload();
+
+        // T-205: so does the waveform, which a split holds back and which starts again as it ends, just when this button appears.
+        using var held = _readers.NewLease();
+        held.TakeAndLetGo();
 
         // Re-check AFTER the unload and AFTER the confirmation was answered — that window is what T-150
         // closed on Bulk Cut, and copying the feature without copying the fix would re-open it here.
@@ -1030,8 +1039,8 @@ public sealed class SplitViewModel : ObservableObject
         // stale result can't overwrite this file's keyframes, then start a fresh one.
         StartKeyframeIndex(path);
 
-        // T-084: extract the audio waveform IN THE BACKGROUND too — parallel to the keyframe scan and
-        // NEVER blocking the load/preview. Cancels + sweeps the prior file's extraction, stale-guarded.
+        // T-084: extract the audio waveform IN THE BACKGROUND too, NEVER blocking the load/preview. It reads the
+        // file once the keyframe scan is done with it (T-205). Cancels + sweeps the prior file's extraction, stale-guarded.
         StartWaveformExtraction(path, previousInput);
     }
 
@@ -1195,7 +1204,7 @@ public sealed class SplitViewModel : ObservableObject
     /// <summary>
     /// Cancel + sweep any in-flight background waveform extraction, then start a fresh one for
     /// <paramref name="path"/> (T-084 / D-002). Runs the ffmpeg peak extraction OFF the load path —
-    /// parallel to the keyframe scan, never blocking the preview. Cancellable + stale-guarded exactly
+    /// after the keyframe scan (<see cref="ExtractPeaksAsync"/>), never blocking the preview. Cancellable + stale-guarded exactly
     /// like <see cref="StartKeyframeIndex"/>: a newer load cancels the prior extraction's CTS, sweeps
     /// its temp PCM, and only a result whose CTS is still current is applied. A non-null peak array →
     /// <see cref="WaveformViewModel.ApplyPeaks"/> (band drawn); a null result (no audio / best-effort
@@ -1228,7 +1237,7 @@ public sealed class SplitViewModel : ObservableObject
             ? TaskScheduler.FromCurrentSynchronizationContext()
             : TaskScheduler.Default;
 
-        var extractTask = _waveforms.GetPeaksAsync(path, WaveformBuckets, cts.Token);
+        var extractTask = ExtractPeaksAsync(path, _keyframeIndexTask, cts.Token);
 
         _ = extractTask.ContinueWith(
             t =>
@@ -1246,6 +1255,21 @@ public sealed class SplitViewModel : ObservableObject
             CancellationToken.None,
             TaskContinuationOptions.ExecuteSynchronously,
             completionScheduler);
+    }
+
+    /// <summary>
+    /// T-205: the waveform is the last reader of a loaded file. It waits for the keyframe index, which cuts need, to end (however it
+    /// ends), and for a running split; a split that starts meanwhile cuts it short, and it is extracted after.
+    /// </summary>
+    private async Task<float[]?> ExtractPeaksAsync(string path, Task? index, CancellationToken ct)
+    {
+        if (index is not null)
+        {
+            await index.WaitAsync(ct).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            ct.ThrowIfCancellationRequested();
+        }
+
+        return await _readers.ReadAsync(path, t => _waveforms.GetPeaksAsync(path, WaveformBuckets, t), ct).ConfigureAwait(false);
     }
 
     // ---- Markers ----------------------------------------------------------------------------
@@ -1501,6 +1525,15 @@ public sealed class SplitViewModel : ObservableObject
         // before ffmpeg reports a usable fraction — the cure for "estimating…" sitting stuck through a
         // sparse -c copy pass. Best-effort: a null/zero duration just leaves the fallback disabled.
         Operation.SeedEstimatedDuration(Info?.Duration);
+
+        // T-205: the export has the disk to itself. The preview is paused, not stopped: the playhead is where the next cut goes.
+        // Ended after the auto-delete below, so no picture is reading the file it bins.
+        using var held = _readers.NewLease();
+        held.Take(new[] { InputPath });
+        if (Player.IsPlaying)
+        {
+            Player.PlayPause();
+        }
 
         await Operation.RunWithResultAsync(
             work: async (progress, status, partProgress, ct) =>

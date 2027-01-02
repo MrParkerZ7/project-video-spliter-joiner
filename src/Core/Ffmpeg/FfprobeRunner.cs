@@ -25,6 +25,9 @@ public sealed class FfprobeRunner : IFfprobeRunner
 
     private readonly IFfmpegBinaryLocator _locator;
 
+    /// <summary>Test seam (T-205): called with each child once it is started and its priority is set.</summary>
+    internal Action<Process>? Started { get; set; }
+
     public FfprobeRunner(IFfmpegBinaryLocator locator)
     {
         _locator = locator ?? throw new ArgumentNullException(nameof(locator));
@@ -60,6 +63,8 @@ public sealed class FfprobeRunner : IFfprobeRunner
 
         using var process = new Process { StartInfo = psi };
         process.Start();
+        ChildPriority.Apply(process, args);
+        Started?.Invoke(process);
 
         try
         {

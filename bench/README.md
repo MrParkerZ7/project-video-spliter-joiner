@@ -161,6 +161,21 @@ use `--root` on a drive with free-space headroom: each session writes about 50 G
 pre-flight (exit 7) only checks that the run fits, not that the drive is quiet. On a drive that is nearly full the noise grows with it
 (T-193's was 93% full). Probe-stage numbers need none of this: process counts and stage splits are deterministic and compare cleanly.
 
+## A slow disk - T-205
+
+What a second reader costs on a spinning disk cannot be seen on an SSD, and no disk with somebody's files on it is ever used here. `bench
+core 4k slow` reads the fixture through a model of one instead: a loopback HTTP server in the bench (`SlowDisk`) serves it through one
+"head", 150 MB/s in sequence, 12 ms whenever the reader or the offset changes, 512 KB a turn, in the order asked. The app's own services
+run unchanged; only the input path of each command is swapped for its URL just before the process starts.
+
+- **Read the ratios, not the seconds.** Windows reads further ahead and reorders requests, so a real disk loses less to two readers than
+  the model does. The note of each row has the bytes and the seeks.
+- **Reads only.** The parts are written to the bench's own drive. On a real disk an export also writes to the disk it reads.
+- **"Pictures" means new ones for as long as the export runs,** the most the app could ask for, not what one hover costs.
+- The bench and its children run at high priority in these rows, so other work on the machine does not hide the disk; the priority rows
+  at the end run as the app does, and are only worth reading on a quiet machine.
+- It needs about three times the fixture's size free, and takes about 15 minutes for `4k` at the default 3 runs.
+
 ## The fixture matrix
 
 Only the shapes some G-059 Build log names. The first five are the T-187 shapes, so "before" figures stay
@@ -216,6 +231,7 @@ so it is exact on `4k10m` (4500/7500/6000) and `mkv` (900/1200/1500) as on the r
 | `join` | adding 3 clips (at once and one by one), `JoinEngine.JoinAsync` warm and cold, on the parts of one full split. A warm run follows the adds (chip probes and compatibility check, untimed) on the same `MediaProbe`, as in the app; the cold run starts from a fresh one. The add rows name the calls the app makes and put the ffprobe runs they cost in the note (`N ffprobe runs`, the `processes` column halved): since T-193 the at-once row is `ADD 3 clips at once (3 chip ProbeAsync + compat over 3)`, which was `ADD 3 clips at once (3 chip probes + compat = 6 probes)` in the T-188 baseline and the T-193 before/after sessions; `show --op "ADD 3 clips at once"` matches both. `join` alone runs only that one full split (its row is in section `join`), not the per-segment and cold split rows |
 | `bulk` | rows added (1, 3, 3 cold), then Lossless and Exact runs of 1 and 3 rows; each run's rows were probed and scanned on its `MediaProbe` first (untimed), as the add does in the app. The two extra rows are fresh copies every run (copied under a temporary name and renamed when complete, deleted at the end), after a free-space check |
 | `smart` | (since T-192 the head variants include "default preset, what libx264 heads were before T-192" beside the engine's own veryfast head) at each named cut position: the frame snap and the head check (three ffprobe reads: the snap, then the head's frame times and the source's over the span the head was cut from, which the engine compares), SmartCutEngine's head re-encode (an input seek since T-191) and the concat of the head and the source itself (its own builders; the tail copy it ran before T-190 is gone), then the head variants: the OUTPUT seek the head used before T-191 (`-i in -ss …`, so one run shows T-191's before and after), `veryfast`, `ultrafast`, NVENC, CUDA+NVENC |
+| `slow` | **only when named** (T-205, [A slow disk](#a-slow-disk---t-205)): on a modelled spinning disk, the full split alone and beside each of the app's own readers (waveform, hover pictures, 3 row pictures at a time, a playing preview); the load with the waveform beside the keyframe scan and after it, on the fixture and on its `.ts` remux; three whole-file scans at once and in turn. Then, on the real drive, the Exact head beside pictures at normal and below-normal priority |
 
 Named cut positions: `4k`, `1080`, `ntsc`, `mkv` 10.5 s and 104.5 s; `hevc` 10.5 s and 44.5 s; `g10` 12.5 s
 and 44.5 s; `4k10m` 10.5 s and 540.5 s.

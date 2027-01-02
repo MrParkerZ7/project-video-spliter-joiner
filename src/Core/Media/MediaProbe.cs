@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.Globalization;
 using System.Text.Json;
 using VideoSplitJoiner.Core.Ffmpeg;
+using VideoSplitJoiner.Core.Io;
 
 namespace VideoSplitJoiner.Core.Media;
 
@@ -197,6 +198,12 @@ public sealed class MediaProbe : IMediaProbe, IReadLengthProbe, IVideoFrameProbe
     /// contract; not reset by cache hits.
     /// </summary>
     internal KeyframeScanPath LastScanPath { get; private set; }
+
+    /// <summary>
+    /// T-205: what makes the whole-file scans of one spinning disk run one after another; null (the default) lets them all run. A file
+    /// whose own index answers never waits for a turn.
+    /// </summary>
+    public DiskTurns? WholeFileTurns { get; init; }
 
     /// <summary>
     /// Test seam (T-194): opens the file for the sample-table reader. The default is read-only and shares the file with writers and
@@ -637,8 +644,16 @@ public sealed class MediaProbe : IMediaProbe, IReadLengthProbe, IVideoFrameProbe
         // fails or yields zero keyframes, so correctness never regresses. The shared scan is not
         // bound to a caller CT, only to its own — see the dedup note on _inFlightScans.
         var answeredBy = "packets"; // what the scan log calls the path that answered, when the table did not
+        SemaphoreSlim? turn = null;
         try
         {
+            if (result is null && WholeFileTurns is { } turns)
+            {
+                var asked = Stopwatch.GetTimestamp();
+                turn = await turns.EnterAsync(path, abandoned).ConfigureAwait(false);
+                started += Stopwatch.GetTimestamp() - asked; // the scan log says what the scan took, not the wait
+            }
+
             if (result is null)
             {
                 try
@@ -674,6 +689,10 @@ public sealed class MediaProbe : IMediaProbe, IReadLengthProbe, IVideoFrameProbe
             var ended = abandoned.IsCancellationRequested ? "stopped" : "failed";
             await RecordScanAsync(path, ended, whyNot, started).ConfigureAwait(false);
             throw;
+        }
+        finally
+        {
+            turn?.Release(); // the runner returns only once ffprobe has ended, killed or not
         }
 
         // Started here and awaited last: nothing may wait between the scan's end and the keeping of its list, or a file that

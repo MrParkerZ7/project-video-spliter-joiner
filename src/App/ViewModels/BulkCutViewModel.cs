@@ -210,6 +210,10 @@ public sealed class BulkCutViewModel : ObservableObject
     // sharing the scan gate would let ffmpeg grabs starve the ffprobe keyframe scans a run waits for (T-253).
     private readonly SemaphoreSlim _thumbnailGate = new(3, 3);
 
+    // T-205: holds the row, hover and re-take pictures back while a batch reads the disk. Shared into every row and the preview, and by
+    // the app with the other screens.
+    private readonly ReaderHold _readers;
+
     // T-253 (SPEC-011): the rows a Run pressed while some of them still scanned will cut, fixed at the click; a row removed
     // while the run waits leaves it (OnItemsChanged). Null when no such run is waiting or running.
     private List<BulkItemViewModel>? _runScope;
@@ -340,8 +344,10 @@ public sealed class BulkCutViewModel : ObservableObject
         TimeSpan? selectionOpenDebounce = null,
         Func<TimeSpan, CancellationToken, Task>? selectionOpenDelay = null,
         ISmartCutEngine? smartCut = null,
-        IOriginalDisposer? originalDisposer = null)
+        IOriginalDisposer? originalDisposer = null,
+        ReaderHold? readers = null)
     {
+        _readers = readers ?? new ReaderHold();
         _probe = probe ?? throw new ArgumentNullException(nameof(probe));
         _splitEngine = splitEngine ?? throw new ArgumentNullException(nameof(splitEngine));
         _thumbnails = thumbnails ?? throw new ArgumentNullException(nameof(thumbnails));
@@ -378,7 +384,7 @@ public sealed class BulkCutViewModel : ObservableObject
 
         // T-100: the ONE shared preview player, reusing the injected thumbnail service (mirrors how
         // SplitViewModel constructs its Player). Null player → inert NullMediaPlayer (tests / no-preview).
-        Player = new PlayerViewModel(player ?? NullMediaPlayer.Instance, _thumbnails);
+        Player = new PlayerViewModel(player ?? NullMediaPlayer.Instance, _thumbnails, _readers);
 
         Operation = new OperationViewModel();
         Items = new ObservableCollection<BulkItemViewModel>();
@@ -1004,6 +1010,9 @@ public sealed class BulkCutViewModel : ObservableObject
     /// <summary>The shared thumbnail service (per-row hover preview, rendered by T-097).</summary>
     public IThumbnailService Thumbnails => _thumbnails;
 
+    /// <summary>T-205: what a row's own hover preview waits on while a run reads the disk.</summary>
+    public ReaderHold Readers => _readers;
+
     /// <summary>
     /// Run is enabled when no run is waiting or in flight and at least one row is in <b>Run's scope</b>
     /// (<see cref="BulkItemViewModel.IsInRunScope"/>, SPEC-011 I37). Since T-253 a row still scanning no longer holds Run
@@ -1279,6 +1288,10 @@ public sealed class BulkCutViewModel : ObservableObject
         // same reason (see RunBatchAsync); T-144 needed the same reasoning and did not get it.
         SelectedItem = null;   // or the next interaction re-opens a file we are about to bin
         Player.Unload();
+
+        // T-205: the pictures a run held back start as it ends, which is when this button appears.
+        using var held = _readers.NewLease();
+        held.TakeAndLetGo();
 
         var binned = 0;
         var refusedPaths = new List<string>();
@@ -2000,7 +2013,8 @@ public sealed class BulkCutViewModel : ObservableObject
                 thumbnails: _thumbnails,
                 thumbnailGate: _thumbnailGate,
                 thumbnailDebounce: _thumbnailDebounce,
-                thumbnailDelay: _thumbnailDelay)
+                thumbnailDelay: _thumbnailDelay,
+                readers: _readers)
             {
                 SizeBefore = SafeFileSize(path),
             };
@@ -3729,8 +3743,9 @@ public sealed class BulkCutViewModel : ObservableObject
             try
             {
                 // T-196: exact-time, at the profile's offset from the start of the file as it is (ffmpeg's base, not a keyframe pts).
-                frame = await _thumbnails
-                    .GetExactThumbnailAsync(videoPath, time, ProfileThumbnailWidth, CancellationToken.None)
+                // T-205: not while a batch runs, and never from a file the batch has replaced with its trimmed version.
+                frame = await _readers
+                    .ReadAsync(videoPath, ct => _thumbnails.GetExactThumbnailAsync(videoPath, time, ProfileThumbnailWidth, ct), CancellationToken.None)
                     .ConfigureAwait(true);
             }
             catch (Exception ex)
@@ -3899,10 +3914,13 @@ public sealed class BulkCutViewModel : ObservableObject
             return;
         }
 
+        // T-205: taken where the batch itself starts, ended after the sweeps below, which delete and empty.
+        using var held = _readers.NewLease();
+
         var scope = Items.Where(i => i.IsInRunScope).ToList();
         if (scope.Exists(i => i.IsVerdictPending))
         {
-            await RunAfterScansAsync(scope).ConfigureAwait(true);
+            await RunAfterScansAsync(scope, held).ConfigureAwait(true);
             return;
         }
 
@@ -3922,6 +3940,8 @@ public sealed class BulkCutViewModel : ObservableObject
                 return;
             }
         }
+
+        held.Take(Items.Select(i => i.Path));
 
         // T-100/T-115: stop the preview decode before the batch trims.
         // T-122: under ReplaceOriginal a Stop is NOT enough - Stop only halts playback, while Unload is
@@ -4043,7 +4063,7 @@ public sealed class BulkCutViewModel : ObservableObject
     /// buys is the batch's verdicts: which rows run, their <c>MinKeptSpan</c>, no no-op handed over as Skipped, and the
     /// weights and the time left from resolved keyframes.</para>
     /// </summary>
-    private async Task RunAfterScansAsync(List<BulkItemViewModel> scope)
+    private async Task RunAfterScansAsync(List<BulkItemViewModel> scope, ReaderHold.Lease held)
     {
         _runScope = scope;
         var rows = new List<BulkItemViewModel>();
@@ -4076,6 +4096,7 @@ public sealed class BulkCutViewModel : ObservableObject
                         // The batch starts. The preview stayed usable for fixing cuts while the run waited; stop it now, and
                         // cancel a debounced open still pending so it cannot land after the Unload and hold the file again
                         // under Replace (T-115, T-122).
+                        held.Take(Items.Select(i => i.Path)); // T-205: the pictures were free while the run only waited
                         CancelPendingOpen();
                         if (_replaceOriginal)
                         {
