@@ -15,12 +15,17 @@ internal sealed record KeyframeScan(
 
 /// <summary>
 /// What the packets told of the picture's clock (T-445, T-447): the first decoding time, each place it stops running on (the
-/// time before it and how far it moves, below zero when back), and whether some picture has no presentation time.
+/// time before it and how far it moves, below zero when back), whether some picture has no presentation time, and each single
+/// damaged decoding time (T-449): the time before it and how far it is from where the clock puts it.
 /// </summary>
-internal sealed record ScanClock(TimeSpan First, IReadOnlyList<DecodingStep> Breaks, bool UntimedPictures);
+internal sealed record ScanClock(
+    TimeSpan First, IReadOnlyList<DecodingStep> Breaks, bool UntimedPictures, IReadOnlyList<DecodingStep>? Damaged = null);
 
-/// <summary>A long step of the picture's decoding time (T-376): the time it starts from and how long it is.</summary>
-internal readonly record struct DecodingStep(TimeSpan From, TimeSpan Length);
+/// <summary>
+/// A long step of the picture's decoding time (T-376): the time it starts from and how long it is. With it the stretch it is
+/// stored in (T-449): how often the clock has started again before it.
+/// </summary>
+internal readonly record struct DecodingStep(TimeSpan From, TimeSpan Length, int Stretch = 0);
 
 /// <summary>
 /// The keyframe scans kept on disk between runs (T-200, ADR 0028), so reopening a large MKV or TS does not read the whole
@@ -138,7 +143,10 @@ public sealed class KeyframeDiskStore
                 scan.LongSteps?.SelectMany(d => new[] { d.From.Ticks, d.Length.Ticks }).ToArray(),
                 scan.Clock?.First.Ticks,
                 scan.Clock?.Breaks.SelectMany(d => new[] { d.From.Ticks, d.Length.Ticks }).ToArray(),
-                scan.Clock?.UntimedPictures);
+                scan.Clock?.UntimedPictures,
+                scan.Clock?.Damaged?.SelectMany(d => new[] { d.From.Ticks, d.Length.Ticks }).ToArray(),
+                scan.LongSteps?.Select(d => d.Stretch).ToArray(),
+                scan.Clock?.Damaged?.Select(d => d.Stretch).ToArray());
             File.WriteAllBytes(temp, JsonSerializer.SerializeToUtf8Bytes(entry));
             File.Move(temp, path, overwrite: true); // a reader never sees half an entry
             Trim();
@@ -161,6 +169,7 @@ public sealed class KeyframeDiskStore
             || points.Length % 2 != 0
             || (entry.LongSteps?.Length ?? 0) % 2 != 0
             || (entry.ClockBreaks?.Length ?? 0) % 2 != 0
+            || (entry.Damaged?.Length ?? 0) % 2 != 0
             || !Ascends(keyframes, 1)
             || !Ascends(points, 2))
         {
@@ -177,14 +186,18 @@ public sealed class KeyframeDiskStore
             Array.AsReadOnly(keyframes.Select(TimeSpan.FromTicks).ToArray()),
             Array.AsReadOnly(seekPoints),
             entry.CopyStart is { } start ? TimeSpan.FromTicks(start) : null,
-            Steps(entry.LongSteps),
+            Steps(entry.LongSteps, entry.LongStretches),
             entry.UntimedPictures is { } untimed && entry.ClockFirst is { } first
-                ? new ScanClock(TimeSpan.FromTicks(first), Steps(entry.ClockBreaks), untimed)
+                ? new ScanClock(
+                    TimeSpan.FromTicks(first), Steps(entry.ClockBreaks), untimed, Steps(entry.Damaged, entry.DamagedStretches))
                 : null);
     }
 
-    private static IReadOnlyList<DecodingStep> Steps(long[]? values) =>
-        (values ?? Array.Empty<long>()).Chunk(2).Select(p => new DecodingStep(TimeSpan.FromTicks(p[0]), TimeSpan.FromTicks(p[1]))).ToList();
+    private static IReadOnlyList<DecodingStep> Steps(long[]? values, int[]? stretches = null) =>
+        (values ?? Array.Empty<long>()).Chunk(2)
+            .Select((p, i) => new DecodingStep(
+                TimeSpan.FromTicks(p[0]), TimeSpan.FromTicks(p[1]), stretches is not null && i < stretches.Length ? stretches[i] : 0))
+            .ToList();
 
     private static bool Ascends(long[] values, int step)
     {
@@ -271,5 +284,8 @@ public sealed class KeyframeDiskStore
         [property: JsonPropertyName("d")] long[]? LongSteps,
         [property: JsonPropertyName("f")] long? ClockFirst = null,
         [property: JsonPropertyName("b")] long[]? ClockBreaks = null,
-        [property: JsonPropertyName("u")] bool? UntimedPictures = null);
+        [property: JsonPropertyName("u")] bool? UntimedPictures = null,
+        [property: JsonPropertyName("x")] long[]? Damaged = null,
+        [property: JsonPropertyName("ds")] int[]? LongStretches = null,
+        [property: JsonPropertyName("xs")] int[]? DamagedStretches = null);
 }

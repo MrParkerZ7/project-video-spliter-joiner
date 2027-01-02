@@ -12,6 +12,14 @@ goal; `0.1.0` is the first end-to-end, shippable cut.
   carried before is out of support and gets no more security fixes. Nothing to install: the runtime still ships inside the app.
 
 ### Fixed
+- **A split of a `.ts`, `.mpg` or `.vob` no longer reports done with the sound out of step or a part from the wrong place,
+  where the picture shows no break.** Where the sound paused for over 10 seconds while the picture ran on, or a second sound
+  track paused or came back late, everything after came out 15 to 20 seconds early; it now stays in place. A part cut at a
+  time that two recordings of the file share is now written from the first of them; where that cannot be done safely the
+  part is refused before anything is written, and the message says how to cut it. A `.mpg` or `.vob` with no sound keeps its
+  long still pictures, and one whose clock jumps no longer writes a picture minutes out of place. A damaged picture or sound
+  time, which could leave a few seconds of still picture and move the later cuts early, is now said in the result. A split of
+  such a file with sound takes a little longer, since the sound is read once more.
 - **A split of a `.ts`, `.mpg` or `.vob` with a broken clock no longer reports done over damaged parts.** Where the sound
   stopped for only part of a long still picture, or came back well after the picture when the clock jumped, the parts came
   out with picture and sound up to about 14 seconds apart; they now stay together. A part that would run across a point

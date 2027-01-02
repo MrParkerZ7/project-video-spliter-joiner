@@ -72,7 +72,9 @@ public static class SplitArgsBuilder
         int pictureOrdinal = 0,
         TimeSpan? clockStep = null,
         IReadOnlyList<int>? leftOut = null,
-        IReadOnlyList<int>? unheard = null)
+        IReadOnlyList<int>? unheard = null,
+        TimeSpan? strayPast = null,
+        string? segmentList = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(inputPath);
         ArgumentNullException.ThrowIfNull(interiorSnappedCuts);
@@ -119,9 +121,12 @@ public static class SplitArgsBuilder
             args.Raw("-avoid_negative_ts", "disabled");
         }
 
-        if (until is { } stop)
+        FilterPicture(args, pictureOrdinal, until is { } stop ? "noise=drop=" + DropFrom(stop) : null, strayPast);
+
+        // T-449: where each part really starts, asked of a file with two stretches at one time.
+        if (segmentList is not null)
         {
-            args.Raw("-bsf:" + Picture(pictureOrdinal), "noise=drop=" + DropFrom(stop));
+            args.Raw("-segment_list", segmentList, "-segment_list_type", "csv");
         }
 
         return args
@@ -219,7 +224,8 @@ public static class SplitArgsBuilder
         TimeSpan? clockStep = null,
         bool dropBeforeStart = false,
         IReadOnlyList<int>? leftOut = null,
-        IReadOnlyList<int>? unheard = null)
+        IReadOnlyList<int>? unheard = null,
+        TimeSpan? strayPast = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(inputPath);
         ArgumentException.ThrowIfNullOrWhiteSpace(outputPath);
@@ -263,10 +269,8 @@ public static class SplitArgsBuilder
             args.Raw("-to", SplitPlanner.ToFfmpegSeconds(duration));
         }
 
-        if (until is { } stop)
-        {
-            args.Raw("-bsf:" + Picture(pictureOrdinal), "noise=drop=" + DropFrom(stop - sourceStartTime - seekOffset));
-        }
+        FilterPicture(
+            args, pictureOrdinal, until is { } stop ? "noise=drop=" + DropFrom(stop - sourceStartTime - seekOffset) : null, strayPast);
 
         args.Raw("-map", "0");
         LeaveOut(args, leftOut);
@@ -575,6 +579,26 @@ public static class SplitArgsBuilder
     /// the picture (<see cref="MediaInfo.PictureOrdinal"/>, T-343).
     /// </summary>
     private static string Picture(int ordinal) => "v:" + ordinal.ToString(CultureInfo.InvariantCulture);
+
+    /// <summary>
+    /// The one bitstream filter chain of the part's picture: <paramref name="drop"/> (T-348), and, with
+    /// <paramref name="strayPast"/> (T-449), a presentation time further than that from its decoding time put at it.
+    /// <c>-fflags +genpts</c> works a program stream's missing presentation time out from the packets after it, also across a
+    /// place where the clock moves, which put that one picture as far out as the clock moved. A picture with no time of either
+    /// kind is left so: H.264 in a program stream has many, and its decoding time is not when it is shown.
+    /// </summary>
+    private static void FilterPicture(FfmpegArgs args, int pictureOrdinal, string? drop, TimeSpan? strayPast)
+    {
+        var mend = strayPast is { } most
+            ? "setts=pts=if(eq(PTS\\,NOPTS)+eq(DTS\\,NOPTS)\\,PTS\\,if(gt(abs(PTS-DTS)*TB\\,"
+                + SplitPlanner.ToFfmpegSeconds(most) + ")\\,DTS\\,PTS))"
+            : null;
+        var filters = string.Join(",", new[] { drop, mend }.Where(f => f is not null));
+        if (filters.Length > 0)
+        {
+            args.Raw("-bsf:" + Picture(pictureOrdinal), filters);
+        }
+    }
 
     /// <summary>T-377: drops a cue that ends before zero, and starts one that began before it at zero, its end unchanged.</summary>
     internal const string EarlyCueFilter =

@@ -362,7 +362,7 @@ public sealed class SplitBrokenClockIntegrationTests : IDisposable
     {
         RequireBinaries();
         var first = await SourceAsync("first.ts", "mpegts", 12);
-        var second = await SourceAsync("second.ts", "mpegts", 12, pictureFilter: "negate");
+        var second = await SourceAsync("second.ts", "mpegts", 12, source: "testsrc2");
         var clip = EndToEnd("shared.ts", first, await MovedAsync(second, "later.ts", "6.25"));
         var cuts = toTheEnd ? new[] { 9.0 } : new[] { 9.0, 10.2 };
 
@@ -382,6 +382,161 @@ public sealed class SplitBrokenClockIntegrationTests : IDisposable
         {
             length.Should().BeInRange(0.9, 1.5);
         }
+    }
+
+    // serves-spec: SPEC-001#I94 - T-449 review: over 10 s into the file, where an input offset would be mended away.
+    [Trait("serves-spec", "SPEC-001")]
+    [SkippableTheory]
+    [InlineData("mpegts")]
+    [InlineData("dvd")]
+    public async Task A_part_far_into_a_shared_time_is_written_from_the_first(string format)
+    {
+        RequireBinaries();
+        var first = await SourceAsync("first" + Extension(format), format, 20);
+        var second = await SourceAsync("second" + Extension(format), format, 12, source: "testsrc2");
+        var clip = EndToEnd("far" + Extension(format), first, await MovedAsync(second, "later" + Extension(format), "6.25"));
+
+        var split = await SplitAtAsync(clip, new[] { 14.0, 16.0 }, selected: new[] { 2 });
+
+        var part = split.Segments.Single().Path;
+        var written = await PictureDataAsync(part);
+        var source = (await PictureDataAsync(first)).ToList();
+        source.IndexOf(written[0]).Should().BeInRange(345, 400, "the part starts about 14 s into the first stretch");
+        var times = await PictureAsync(part);
+        (times[^1] - times[0]).Should().BeInRange(0.8, 2.6);
+    }
+
+    // serves-spec: SPEC-001#I94 - T-449 review: a cut only the later stretch has a keyframe at: the first stretch's part
+    // starts at its own next keyframe, picture and sound together, and that is said.
+    [Trait("serves-spec", "SPEC-001")]
+    [SkippableFact]
+    public async Task A_part_the_first_stretch_has_no_keyframe_for_says_it_starts_late()
+    {
+        RequireBinaries();
+        var first = await SourceAsync("first.ts", "mpegts", 12);
+        var second = await SourceAsync("second.ts", "mpegts", 12, source: "testsrc2");
+        var clip = EndToEnd("shared.ts", first, await MovedAsync(second, "later.ts", "6.25"));
+
+        var split = await SplitAtAsync(clip, new[] { 8.0, 10.2 }, selected: new[] { 2 });
+
+        var part = split.Segments.Single().Path;
+        (await PictureDataAsync(first)).Should().Contain((await PictureDataAsync(part))[0]);
+        split.Warnings.Should().Contain(
+            "Part 2 starts under a second after its cut: this video holds two recordings at that time, and the first has no cut point there.");
+        var picture = await PictureAsync(part);
+        var sound = await SoundAsync(part);
+        Math.Abs(picture[0] - sound[0]).Should().BeLessThan(0.2, "sound and picture start together");
+    }
+
+    // serves-spec: SPEC-001#I94 - T-449 review: a cut before the part that the first stretch has no keyframe at pushed the
+    // part's own start on. And a part with none of the first stretch's keyframes inside it holds nothing of its range.
+    [Trait("serves-spec", "SPEC-001")]
+    [SkippableFact]
+    public async Task An_earlier_cut_the_first_stretch_has_no_keyframe_for_moves_no_later_part()
+    {
+        RequireBinaries();
+        var first = await SourceAsync("first.ts", "mpegts", 20, group: 125);
+        var second = await SourceAsync("second.ts", "mpegts", 20, source: "testsrc2", group: 125);
+        var clip = EndToEnd("shared.ts", first, await MovedAsync(second, "later.ts", "7.25"));
+
+        var split = await SplitAtAsync(clip, new[] { 12.2, 15.0 }, selected: new[] { 3 });
+
+        var source = (await PictureDataAsync(first)).ToList();
+        source.IndexOf((await PictureDataAsync(split.Segments.Single().Path))[0]).Should().Be(375, "its keyframe, 15 s in");
+        split.Warnings.Should().NotContain(w => w.Contains("after its cut"));
+
+        var between = () => SplitAtAsync(clip, new[] { 12.2, 15.0 }, selected: new[] { 2 }, into: "between");
+        (await between.Should().ThrowAsync<SplitException>()).Which.Message.Should().Contain(
+            "the first has no cut point inside the part");
+        Directory.GetFiles(In("between")).Should().BeEmpty();
+    }
+
+    // serves-spec: SPEC-001#I94 - T-449 review: a recording whose sound starts before its first keyframe is not said late.
+    [Trait("serves-spec", "SPEC-001")]
+    [SkippableFact]
+    public async Task A_part_of_a_recording_that_starts_between_keyframes_is_not_said_late()
+    {
+        RequireBinaries();
+        var first = await SourceAsync("first.ts", "mpegts", 14, pictureFilter: "select='gte(t,1.3)'");
+        var second = await SourceAsync("second.ts", "mpegts", 12, source: "testsrc2");
+        var clip = EndToEnd("shared.ts", first, await MovedAsync(second, "later.ts", "6.25"));
+
+        var split = await SplitAtAsync(clip, new[] { 9.0, 10.2 }, selected: new[] { 2 });
+
+        var source = (await PictureDataAsync(first)).ToList();
+        source.IndexOf((await PictureDataAsync(split.Segments.Single().Path))[0]).Should().Be(225, "its keyframe, 9 s in");
+        split.Warnings.Should().NotContain(w => w.Contains("after its cut"));
+    }
+
+    // serves-spec: SPEC-001#I93 - T-449 review: a later stretch's damaged picture is not said of the first stretch's parts.
+    [Trait("serves-spec", "SPEC-001")]
+    [SkippableFact]
+    public async Task A_later_stretchs_damaged_picture_refuses_nothing_before_it()
+    {
+        RequireBinaries();
+        var first = await SourceAsync("first.ts", "mpegts", 20);
+        var second = await SourceAsync("second.ts", "mpegts", 20, source: "testsrc2");
+        var later = await MovedAsync(second, "later.ts", "0.25");
+        Damage(later, picture: 125, -3);
+        var clip = EndToEnd("damaged.ts", first, later);
+
+        var one = await SplitAtAsync(clip, new[] { 14.0 }, selected: new[] { 1 });
+        one.Warnings.Should().NotContain(w => w.Contains("damaged"));
+
+        var two = await SplitAtAsync(clip, new[] { 14.0, 16.0 }, selected: new[] { 2 }, into: "two");
+        var source = (await PictureDataAsync(first)).ToList();
+        source.IndexOf((await PictureDataAsync(two.Segments.Single().Path))[0]).Should().BeInRange(345, 400);
+        two.Warnings.Should().NotContain(w => w.Contains("damaged"));
+    }
+
+    // serves-spec: SPEC-001#I94 - T-449 review: read from the start, a jump before the part moves it.
+    [Trait("serves-spec", "SPEC-001")]
+    [SkippableFact]
+    public async Task A_part_at_a_shared_time_after_a_jump_is_refused()
+    {
+        RequireBinaries();
+        var first = await SourceAsync("first.ts", "mpegts", 6);
+        var second = await SourceAsync("second.ts", "mpegts", 12, source: "testsrc2");
+        var third = await SourceAsync("third.ts", "mpegts", 12);
+        var clip = EndToEnd(
+            "jumped.ts", first, await MovedAsync(second, "b.ts", "600"), await MovedAsync(third, "c.ts", "606.25"));
+
+        var split = () => SplitAtAsync(clip, new[] { 608.65, 609.6 }, selected: new[] { 2 });
+
+        (await split.Should().ThrowAsync<SplitException>()).Which.Message.Should().Contain("it jumps or is damaged before that cut");
+        Written().Should().BeEmpty();
+    }
+
+    // serves-spec: SPEC-001#I94 - T-449 review: the clock starts again below where the file begins.
+    [Trait("serves-spec", "SPEC-001")]
+    [SkippableFact]
+    public async Task A_cut_below_the_files_start_is_refused()
+    {
+        RequireBinaries();
+        var first = await SourceAsync("first.ts", "mpegts", 12);
+        var second = await SourceAsync("second.ts", "mpegts", 50, source: "testsrc2");
+        var clip = EndToEnd(
+            "below.ts", await MovedAsync(first, "a.ts", "600"), await MovedAsync(second, "b.ts", "560"));
+
+        var split = () => SplitAtAsync(clip, new[] { 8.0 }, selected: new[] { 2 });
+
+        (await split.Should().ThrowAsync<SplitException>()).Which.Message.Should().Contain("an earlier time than the video begins at");
+        Written().Should().BeEmpty();
+    }
+
+    // serves-spec: SPEC-001#I93 - T-449 review: a damaged sound time, which its packet passes on to the frames behind it.
+    [Trait("serves-spec", "SPEC-001")]
+    [SkippableFact]
+    public async Task A_damaged_sound_time_is_said()
+    {
+        RequireBinaries();
+        var clip = await SourceAsync("damaged.ts", "mpegts", 12);
+        Damage(clip, picture: 15, 5, sound: true);
+
+        var split = await SplitAsync(clip, new[] { 12 });
+
+        split.Warnings.Should().Contain(w => w.StartsWith("Part 1 holds a damaged sound time, about 0:0"));
+        split.Warnings.Should().Contain(w => w.StartsWith("The cuts after the damaged sound time") && w.EndsWith("about 5 s early."));
     }
 
     // ----- a program stream with no sound ------------------------------------------------------------------------------------
@@ -497,11 +652,12 @@ public sealed class SplitBrokenClockIntegrationTests : IDisposable
     /// keyframe is decoded long before it is shown.
     /// </summary>
     private async Task<string> SourceAsync(
-        string name, string format, int seconds, string? pictureFilter = null, string? soundFilter = null)
+        string name, string format, int seconds, string? pictureFilter = null, string? soundFilter = null, string source = "testsrc",
+        int group = 15)
     {
         var path = In(name);
         var args = FfmpegArgs.ForFfmpeg().Raw("-y", "-loglevel", "error")
-            .Raw("-f", "lavfi", "-i", $"testsrc=duration={seconds}:size=320x240:rate=25")
+            .Raw("-f", "lavfi", "-i", $"{source}=duration={seconds}:size=320x240:rate=25")
             .Raw("-f", "lavfi", "-i", $"sine=frequency=440:sample_rate=48000:duration={seconds}");
         if (pictureFilter is not null)
         {
@@ -514,7 +670,8 @@ public sealed class SplitBrokenClockIntegrationTests : IDisposable
         }
 
         await MakeAsync(args
-            .Raw("-c:v", format == "mpegts" ? "libx264" : "mpeg2video", "-bf", format == "mpegts" ? "0" : "2", "-g", "15")
+            .Raw("-c:v", format == "mpegts" ? "libx264" : "mpeg2video", "-bf", format == "mpegts" ? "0" : "2")
+            .Raw("-g", group.ToString(System.Globalization.CultureInfo.InvariantCulture))
             .Raw("-c:a", format == "mpeg" ? "mp2" : "ac3", "-f", format).Output(path));
         return path;
     }
@@ -565,8 +722,11 @@ public sealed class SplitBrokenClockIntegrationTests : IDisposable
         return moved;
     }
 
-    /// <summary>Moves the times of one picture of a transport stream, by number, in the file's own bytes: a damaged time.</summary>
-    private static void Damage(string path, int picture, double seconds)
+    /// <summary>
+    /// Moves the times of one packet of a transport stream, by number, in the file's own bytes: a damaged time. The packet is a
+    /// picture's, or with <paramref name="sound"/> one of the AC-3 sound's.
+    /// </summary>
+    private static void Damage(string path, int picture, double seconds, bool sound = false)
     {
         var bytes = File.ReadAllBytes(path);
         var seen = -1;
@@ -579,7 +739,7 @@ public sealed class SplitBrokenClockIntegrationTests : IDisposable
 
             var pes = at + 4 + ((bytes[at + 3] & 0x20) != 0 ? 1 + bytes[at + 4] : 0);
             if (pes + 19 > at + 188 || bytes[pes] != 0 || bytes[pes + 1] != 0 || bytes[pes + 2] != 1
-                || (bytes[pes + 3] & 0xF0) != 0xE0 || ++seen != picture)
+                || (sound ? bytes[pes + 3] != 0xBD : (bytes[pes + 3] & 0xF0) != 0xE0) || ++seen != picture)
             {
                 continue;
             }
@@ -626,14 +786,14 @@ public sealed class SplitBrokenClockIntegrationTests : IDisposable
     }
 
     /// <summary>Splits at the first keyframe at or after each of those times, counted from the first keyframe.</summary>
-    private async Task<SplitResult> SplitAtAsync(string clip, double[] after, int[]? selected = null)
+    private async Task<SplitResult> SplitAtAsync(string clip, double[] after, int[]? selected = null, string into = "parts")
     {
         var probe = new MediaProbe(new FfprobeRunner(Locator()));
         await probe.ProbeAsync(clip);
         var keyframes = await probe.GetKeyframesAsync(clip);
         var times = after.Select(s => keyframes.First(k => k >= keyframes[0] + TimeSpan.FromSeconds(s - 0.001))).ToArray();
         return await new SplitEngine(new FfmpegRunner(Locator()), probe, new ErrorLogWriter(In("logs")))
-            .SplitAsync(new SplitRequest(clip, times, In("parts"), SelectedSegmentIndices: selected));
+            .SplitAsync(new SplitRequest(clip, times, In(into), SelectedSegmentIndices: selected));
     }
 
     private static Task<IReadOnlyList<double>> SoundAsync(string path) => TimesAsync(path, "a:0");

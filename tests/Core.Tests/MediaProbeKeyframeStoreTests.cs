@@ -428,6 +428,125 @@ public sealed class MediaProbeKeyframeStoreTests : IDisposable
         (await probe.GetLongestStillAsync(file, withSound: true)).Should().Be(Seconds(allowed));
     }
 
+    // T-449: a sound's own pause is kept with no long step of the picture, each track on its own, as ffmpeg follows it.
+    [Trait("serves-spec", "SPEC-004")]
+    [Theory]
+    // one track pauses while the picture runs on
+    [InlineData("0 1 2 3", "0 1 2 18 19", "", 16.0)]
+    // the second track's pause is filled by the first in the tracks read as one
+    [InlineData("0 1 2 3", "0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22", "0 1 2 22 23", 20.0)]
+    // after a jump, a second track that comes back 14 s after the first
+    [InlineData("0 1 2 602 603", "0 1 2 602 603", "0 1 2 616 617", 14.0)]
+    // two stretches of a restarted clock, stored one after the other, are no pause
+    [InlineData("600 601 602 0 1 2", "600 601 602 0 1 2", "", 0.0)]
+    // one damaged sound time is no pause
+    [InlineData("0 1 2 3", "0 1 2 30 4 5 6", "", 0.0)]
+    public async Task The_longest_gap_to_keep_takes_each_sound_track(string picture, string first, string second, double allowed)
+    {
+        static IEnumerable<string> Track(int index, string times) => Numbers(times).Select(t =>
+            string.Create(System.Globalization.CultureInfo.InvariantCulture, $"{{\"stream_index\":{index},\"dts_time\":\"{t}\"}}"));
+        var runner = new ScanRunner
+        {
+            Container = "mpegts",
+            Duration = 1,
+            Packets = Packets(Numbers(picture)),
+            Sound = "{\"packets\":[" + string.Join(",", Track(1, first).Concat(Track(2, second))) + "]}",
+        };
+        var file = NewFile("a.ts");
+        var probe = new MediaProbe(runner, Store());
+        await probe.ProbeAsync(file);
+
+        (await probe.GetLongestStillAsync(file, withSound: true)).Should().Be(Seconds(allowed));
+    }
+
+    // T-449: the sound is read once for a file, whoever asks.
+    [Trait("serves-spec", "SPEC-004")]
+    [Fact]
+    public async Task The_sound_is_read_once()
+    {
+        var runner = new ScanRunner { Container = "mpegts", Duration = 8, Sound = Packets(Numbers("0 1 2 18 19")) };
+        var file = NewFile("a.ts");
+        var probe = new MediaProbe(runner, Store());
+        await probe.ProbeAsync(file);
+        await probe.GetKeyframesAsync(file);
+        var read = runner.PacketCalls;
+
+        await probe.GetLongestStillAsync(file, withSound: true);
+        await probe.GetLongestStillAsync(file, withSound: true);
+
+        runner.PacketCalls.Should().Be(read + 1);
+    }
+
+    // T-449: one damaged picture time within the limit is told, from the scan and from the scan kept on disk.
+    [Trait("serves-spec", "SPEC-004")]
+    [Fact]
+    public async Task A_damaged_picture_time_is_a_clock_step_and_is_kept()
+    {
+        var runner = new ScanRunner { Container = "mpegts", Duration = 9, Packets = Packets(Numbers("0 1 2 3 9 5 6")) };
+        var file = NewFile("a.ts");
+        var first = new MediaProbe(runner, Store());
+        await first.ProbeAsync(file);
+
+        var expected = new ClockStep(Seconds(3), Seconds(5), ClockStepKind.Damaged);
+        (await first.GetClockStepsAsync(file, Seconds(10))).Should().Equal(expected);
+        (await first.GetClockStepsAsync(file, Seconds(4))).Should().BeEmpty("further out than the limit is mended there and back");
+
+        var again = new MediaProbe(runner, Store());
+        await again.ProbeAsync(file);
+        (await again.GetClockStepsAsync(file, Seconds(10))).Should().Equal(expected);
+        again.LastScanPath.Should().Be(KeyframeScanPath.Stored);
+    }
+
+    // T-449: where the clock starts again, each jump and damaged time says which stretch holds it, from the scan and from the
+    // scan kept on disk.
+    [Trait("serves-spec", "SPEC-004")]
+    [Fact]
+    public async Task A_step_says_the_stretch_that_holds_it()
+    {
+        var times = Packets(Numbers("0 1 2 602 603 10 11 12 13 20 14 15 615 616"));
+        var runner = new ScanRunner { Container = "mpegts", Duration = 616, Packets = times };
+        var file = NewFile("a.ts");
+        var first = new MediaProbe(runner, Store());
+        await first.ProbeAsync(file);
+
+        var expected = new[]
+        {
+            new ClockStep(Seconds(603), Seconds(-593), ClockStepKind.Restart),
+            new ClockStep(Seconds(2), Seconds(600), ClockStepKind.Jump, Stretch: 0),
+            new ClockStep(Seconds(15), Seconds(600), ClockStepKind.Jump, Stretch: 1),
+            new ClockStep(Seconds(13), Seconds(6), ClockStepKind.Damaged, Stretch: 1),
+        };
+        (await first.GetClockStepsAsync(file, Seconds(10))).Should().Equal(expected);
+
+        var again = new MediaProbe(runner, Store());
+        await again.ProbeAsync(file);
+        (await again.GetClockStepsAsync(file, Seconds(10))).Should().Equal(expected);
+    }
+
+    // T-449: a sound that cannot be read tells of no damaged sound time and loses no other step; a packet of it with no time
+    // is left out.
+    [Trait("serves-spec", "SPEC-004")]
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_sound_that_says_nothing_keeps_the_pictures_damaged_time(bool fails)
+    {
+        var runner = new ScanRunner
+        {
+            Container = "mpegts",
+            Duration = 9,
+            Packets = Packets(Numbers("0 1 2 3 9 5 6")),
+            SoundFails = fails,
+            Sound = """{"packets":[{"stream_index":1}]}""",
+        };
+        var file = NewFile("a.ts");
+        var probe = new MediaProbe(runner, Store());
+        await probe.ProbeAsync(file);
+
+        (await probe.GetClockStepsAsync(file, Seconds(10))).Should().Equal(
+            new ClockStep(Seconds(3), Seconds(5), ClockStepKind.Damaged));
+    }
+
     // T-448: what a split does at each place of a broken clock, under the limit it passes.
     [Trait("serves-spec", "SPEC-004")]
     [Fact]
@@ -441,8 +560,8 @@ public sealed class MediaProbeKeyframeStoreTests : IDisposable
 
         (await probe.GetClockStepsAsync(file, Seconds(13))).Should().Equal(
             new ClockStep(Seconds(636), Seconds(-626), ClockStepKind.Restart),
-            new ClockStep(Seconds(35), Seconds(600), ClockStepKind.Jump),
-            new ClockStep(Seconds(22), Seconds(12), ClockStepKind.KeptJump));
+            new ClockStep(Seconds(35), Seconds(600), ClockStepKind.Jump, Stretch: 0),
+            new ClockStep(Seconds(22), Seconds(12), ClockStepKind.KeptJump, Stretch: 0));
         (await probe.GetClockStepsAsync(file, Seconds(10))).Select(s => s.Kind).Should().Equal(
             ClockStepKind.Restart, ClockStepKind.Jump, ClockStepKind.Jump);
     }
@@ -473,14 +592,15 @@ public sealed class MediaProbeKeyframeStoreTests : IDisposable
         (await probe.GetClockStepsAsync(file, Seconds(10))).Should().ContainSingle().Which.Kind.Should().Be(kind);
     }
 
-    // T-448: one time the ones around it do not bear out is a damaged time: no step, no break, no limit to raise.
+    // T-448: one time the ones around it do not bear out is a damaged time: no break, no limit to raise. T-449: within the
+    // limit it is told as damaged, with how far out it is; past it ffmpeg mends it there and back.
     [Trait("serves-spec", "SPEC-004")]
     [Theory]
-    [InlineData("0 1 2 23 4 5")]
-    [InlineData("0 1 2 5.5 4 5")]
-    [InlineData("0 1 2 603 4 5")]
-    [InlineData("10 11 12 3 14 15")]
-    public async Task A_single_damaged_time_is_no_clock_break(string picture)
+    [InlineData("0 1 2 23 4 5", null)]
+    [InlineData("0 1 2 5.5 4 5", 2.5)]
+    [InlineData("0 1 2 603 4 5", null)]
+    [InlineData("10 11 12 3 14 15", -10.0)]
+    public async Task A_single_damaged_time_is_no_clock_break(string picture, double? off)
     {
         var times = Packets(Numbers(picture));
         var runner = new ScanRunner { Container = "mpegts", Duration = 1, Packets = times, Sound = times };
@@ -488,7 +608,16 @@ public sealed class MediaProbeKeyframeStoreTests : IDisposable
         var probe = new MediaProbe(runner, Store());
         await probe.ProbeAsync(file);
 
-        (await probe.GetClockStepsAsync(file, Seconds(10))).Should().BeEmpty();
+        // The sound here has the picture's own times, so a damaged one is told of both.
+        var before = Seconds(Numbers(picture)[2]);
+        (await probe.GetClockStepsAsync(file, Seconds(10))).Should().Equal(
+            off is { } by
+                ? new[]
+                {
+                    new ClockStep(before, Seconds(by), ClockStepKind.Damaged),
+                    new ClockStep(before, Seconds(by), ClockStepKind.DamagedSound),
+                }
+                : Array.Empty<ClockStep>());
         (await probe.GetLongestStillAsync(file, withSound: true)).Should().Be(TimeSpan.Zero);
         (await probe.GetClipClockAsync(file))!.BreaksAfter.Should().BeNull();
     }
