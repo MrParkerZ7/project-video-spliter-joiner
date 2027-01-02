@@ -358,6 +358,9 @@ public sealed class KeyframeScanLogTests : IDisposable
         /// <summary>The file under test, kept here for the second load.</summary>
         public string? Path { get; set; }
 
+        public Task RunLinesAsync(FfmpegArgs args, Action<string> onLine, CancellationToken ct = default) =>
+            FfprobeCsv.LinesAsync(this, args, onLine, ct);
+
         public async Task<string> RunJsonAsync(FfmpegArgs args, CancellationToken ct = default)
         {
             if (Interlocked.Increment(ref _runs) == 1)

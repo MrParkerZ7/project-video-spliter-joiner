@@ -799,13 +799,38 @@ public sealed class MediaProbe : IMediaProbe, IReadLengthProbe, IVideoFrameProbe
     /// </summary>
     private async Task<KeyframeScan> ScanKeyframesFromPacketsAsync(string path, CancellationToken ct)
     {
-        var json = await _ffprobe.RunJsonAsync(PacketScanArgs(path), ct).ConfigureAwait(false);
-        var root = JsonDeserialize<FfprobePacketsRoot>(json);
+        var root = await ReadAllPacketsAsync(path, ct).ConfigureAwait(false);
         var damaged = new List<DecodingStep>();
         var times = DecodingTimes(root, damaged);
         return new KeyframeScan(
             KeyframeTimes(root).ToList().AsReadOnly(), SeekPoints(root), CopyStart(root), LongSteps(times),
             Clock(root, times, damaged));
+    }
+
+    /// <summary>
+    /// Every packet of the picture (T-212): ffprobe's CSV, a line at a time, so no copy of its output is held. A run that skipped
+    /// the stream probing and listed nothing is run again with it: a file can begin with <c>ftyp</c> and still be read as a
+    /// program stream (a <c>moov</c> whose handler says <c>MPEG</c>), which lists no packet without it and exits 0.
+    /// </summary>
+    private async Task<FfprobePacketsRoot> ReadAllPacketsAsync(string path, CancellationToken ct)
+    {
+        var packets = new List<FfprobePacket>();
+        void Add(string line)
+        {
+            if (FfprobePacketCsv.Parse(line) is { } packet)
+            {
+                packets.Add(packet);
+            }
+        }
+
+        var args = PacketScanArgs(path);
+        await _ffprobe.RunLinesAsync(args, Add, ct).ConfigureAwait(false);
+        if (packets.Count == 0 && args.ToList().Contains(StreamInfoSkip.Flag))
+        {
+            await _ffprobe.RunLinesAsync(PacketScanArgs(path, findStreamInfo: true), Add, ct).ConfigureAwait(false);
+        }
+
+        return new FfprobePacketsRoot { Packets = packets };
     }
 
     /// <inheritdoc />
@@ -818,12 +843,12 @@ public sealed class MediaProbe : IMediaProbe, IReadLengthProbe, IVideoFrameProbe
             return null;
         }
 
-        FfprobePacketsRoot? root;
+        FfprobePacketsRoot root;
         try
         {
-            root = JsonDeserialize<FfprobePacketsRoot>(await _ffprobe.RunJsonAsync(PacketScanArgs(path), ct).ConfigureAwait(false));
+            root = await ReadAllPacketsAsync(path, ct).ConfigureAwait(false);
         }
-        catch (Exception ex) when (ex is FfprobeException or JsonException)
+        catch (FfprobeException)
         {
             return null;
         }
@@ -831,7 +856,7 @@ public sealed class MediaProbe : IMediaProbe, IReadLengthProbe, IVideoFrameProbe
         var numbers = new int[keyframes.Count];
         Array.Fill(numbers, -1);
         var number = -1;
-        foreach (var p in root?.Packets ?? Enumerable.Empty<FfprobePacket>())
+        foreach (var p in root.Packets!)
         {
             var key = IsKeyframeFlag(p.Flags);
             if (number < 0 && !key)
@@ -1757,8 +1782,10 @@ public sealed class MediaProbe : IMediaProbe, IReadLengthProbe, IVideoFrameProbe
 
     /// <summary>
     /// The args of the packet query: the first video stream's packets with the time and flags the keyframe scan keeps. The whole-file
-    /// scan runs it as it is; the sample-table check (T-194) adds <c>-read_intervals</c>, and <c>-nofind_stream_info</c> because a
-    /// window of one GOP needs none of the stream probing ffprobe does first.
+    /// scan asks for CSV, which is read a line at a time, and adds <c>-nofind_stream_info</c> only where the file's bytes say
+    /// MP4/MOV (T-212, <see cref="StreamInfoSkip.StartsWithFtyp"/>). Every read of a <paramref name="readInterval"/> asks for JSON;
+    /// the sample-table check (T-194) also skips the stream probing, because a window of one GOP needs none of it.
+    /// <paramref name="findStreamInfo"/> keeps the probing on either.
     /// </summary>
     private static FfmpegArgs PacketScanArgs(string path, string? readInterval = null, bool findStreamInfo = false)
     {
@@ -1767,14 +1794,15 @@ public sealed class MediaProbe : IMediaProbe, IReadLengthProbe, IVideoFrameProbe
                 "-select_streams", PictureStream,
                 "-show_packets",
                 "-show_entries", "packet=pts_time,dts_time,flags",
-                "-print_format", "json");
+                "-print_format", readInterval is null ? "csv" : "json");
         if (readInterval is not null)
         {
             args.Raw("-read_intervals", readInterval);
-            if (!findStreamInfo)
-            {
-                args.Raw("-nofind_stream_info");
-            }
+        }
+
+        if (!findStreamInfo && (readInterval is not null || StreamInfoSkip.StartsWithFtyp(path)))
+        {
+            args.Raw(StreamInfoSkip.Flag);
         }
 
         return args.WithPresentationTimes(path).Input(path);

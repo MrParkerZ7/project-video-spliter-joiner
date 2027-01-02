@@ -585,6 +585,9 @@ internal sealed class AnchorFakeFfprobeRunner : IFfprobeRunner
 
     private static string Interval(string[] args) => args[Array.IndexOf(args, "-read_intervals") + 1];
 
+    public Task RunLinesAsync(FfmpegArgs args, Action<string> onLine, CancellationToken ct = default) =>
+        FfprobeCsv.LinesAsync(this, args, onLine, ct);
+
     public async Task<string> RunJsonAsync(FfmpegArgs args, CancellationToken ct = default)
     {
         var list = args.ToList().ToArray();

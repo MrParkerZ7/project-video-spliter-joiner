@@ -434,6 +434,9 @@ internal sealed class ProbeCountingFfprobeRunner : IFfprobeRunner
     /// <summary>Script the next unscripted metadata probe's behaviour (throw, wait on the token, …).</summary>
     public void ThenMetadata(Func<CancellationToken, Task<string>> step) => _script.Enqueue(step);
 
+    public Task RunLinesAsync(FfmpegArgs args, Action<string> onLine, CancellationToken ct = default) =>
+        FfprobeCsv.LinesAsync(this, args, onLine, ct);
+
     public Task<string> RunJsonAsync(FfmpegArgs args, CancellationToken ct = default)
     {
         var list = args.ToList();

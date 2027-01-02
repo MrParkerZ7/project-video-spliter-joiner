@@ -27,6 +27,9 @@ public sealed class MediaProbeFailedScanRetryTests
 
         public int Calls;
 
+        public Task RunLinesAsync(FfmpegArgs args, Action<string> onLine, CancellationToken ct = default) =>
+            FfprobeCsv.LinesAsync(this, args, onLine, ct);
+
         public Task<string> RunJsonAsync(FfmpegArgs args, CancellationToken ct = default)
         {
             Interlocked.Increment(ref Calls);

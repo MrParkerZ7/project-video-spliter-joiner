@@ -475,6 +475,9 @@ public sealed class MediaProbeAbandonedScanTests : IDisposable
     /// <summary>Answers after a few turns of the thread pool, and stops at any of them when its token says so.</summary>
     private sealed class QuickRunner(int turns) : IFfprobeRunner
     {
+        public Task RunLinesAsync(FfmpegArgs args, Action<string> onLine, CancellationToken ct = default) =>
+            FfprobeCsv.LinesAsync(this, args, onLine, ct);
+
         public async Task<string> RunJsonAsync(FfmpegArgs args, CancellationToken ct = default)
         {
             for (var i = 0; i <= turns; i++)

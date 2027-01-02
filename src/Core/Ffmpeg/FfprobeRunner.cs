@@ -13,6 +13,22 @@ public interface IFfprobeRunner
     /// <see cref="OperationCanceledException"/> if cancelled.
     /// </summary>
     Task<string> RunJsonAsync(FfmpegArgs args, CancellationToken ct = default);
+
+    /// <summary>
+    /// Run ffprobe with the given args and hand its stdout to <paramref name="onLine"/> a line at a time, in order (T-212).
+    /// It fails as <see cref="RunJsonAsync"/> does, and what a failed or cancelled run handed over says nothing. This default
+    /// reads the whole output first; <see cref="FfprobeRunner"/> hands each line over as it arrives, off the caller's thread,
+    /// and keeps none.
+    /// </summary>
+    async Task RunLinesAsync(FfmpegArgs args, Action<string> onLine, CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(onLine);
+        using var output = new StringReader(await RunJsonAsync(args, ct).ConfigureAwait(false));
+        while (output.ReadLine() is { } line)
+        {
+            onLine(line);
+        }
+    }
 }
 
 /// <summary>
@@ -22,6 +38,9 @@ public interface IFfprobeRunner
 public sealed class FfprobeRunner : IFfprobeRunner
 {
     private const int TailSize = 40;
+
+    /// <summary>How long a cancelled run waits for its output to be read out, so that no line follows the cancel.</summary>
+    private static readonly TimeSpan DrainLimit = TimeSpan.FromSeconds(5);
 
     private readonly IFfmpegBinaryLocator _locator;
 
@@ -34,7 +53,37 @@ public sealed class FfprobeRunner : IFfprobeRunner
     }
 
     /// <inheritdoc />
-    public async Task<string> RunJsonAsync(FfmpegArgs args, CancellationToken ct = default)
+    public Task<string> RunJsonAsync(FfmpegArgs args, CancellationToken ct = default) =>
+        RunAsync(args, (stdout, _) => stdout.ReadToEndAsync(), ct);
+
+    /// <inheritdoc />
+    public Task RunLinesAsync(FfmpegArgs args, Action<string> onLine, CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(onLine);
+
+        // On the pool: a scan may be started from the UI thread, which must not parse its lines.
+        return RunAsync(args, (stdout, process) => Task.Run(() =>
+        {
+            try
+            {
+                while (stdout.ReadLine() is { } line)
+                {
+                    onLine(line);
+                }
+            }
+            catch
+            {
+                // Nobody reads the pipe from here on, and ffprobe would wait on it for ever.
+                KilledProcess.Kill(process);
+                throw;
+            }
+
+            return true;
+        }), ct);
+    }
+
+    /// <summary>One ffprobe run: <paramref name="read"/> takes its stdout while it runs.</summary>
+    private async Task<T> RunAsync<T>(FfmpegArgs args, Func<StreamReader, Process, Task<T>> read, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(args);
 
@@ -84,7 +133,7 @@ public sealed class FfprobeRunner : IFfprobeRunner
             }
         });
 
-        var stdOutTask = process.StandardOutput.ReadToEndAsync();
+        var stdOutTask = read(process.StandardOutput, process);
 
         try
         {
@@ -93,6 +142,7 @@ public sealed class FfprobeRunner : IFfprobeRunner
         catch (OperationCanceledException)
         {
             await KilledProcess.KillAndWaitAsync(process).ConfigureAwait(false);
+            await DrainAsync(stdOutTask).ConfigureAwait(false);
             throw;
         }
 
@@ -105,5 +155,18 @@ public sealed class FfprobeRunner : IFfprobeRunner
         }
 
         return stdout;
+    }
+
+    /// <summary>Waits for a cancelled run's reader, whatever ended it: the cancel is what the caller gets.</summary>
+    private static async Task DrainAsync(Task reader)
+    {
+        try
+        {
+            await reader.WaitAsync(DrainLimit).ConfigureAwait(false);
+        }
+        catch (Exception)
+        {
+            // A reader cut off by the kill, or one still busy at the limit.
+        }
     }
 }

@@ -62,6 +62,9 @@ internal sealed class ParkedFfprobeRunner : IFfprobeRunner
 
     public Task<Run> NextRunAsync() => _runs.Reader.ReadAsync().AsTask().WaitAsync(Deadline);
 
+    public Task RunLinesAsync(FfmpegArgs args, Action<string> onLine, CancellationToken ct = default) =>
+        FfprobeCsv.LinesAsync(this, args, onLine, ct);
+
     public async Task<string> RunJsonAsync(FfmpegArgs args, CancellationToken ct = default)
     {
         var list = args.ToList();

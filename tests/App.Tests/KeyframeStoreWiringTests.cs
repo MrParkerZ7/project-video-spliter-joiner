@@ -5,6 +5,7 @@ using System.Threading.Tasks;
 using FluentAssertions;
 using VideoSplitJoiner.Core.Ffmpeg;
 using VideoSplitJoiner.Core.Media;
+using VideoSplitJoiner.Core.Tests;
 using Xunit;
 
 namespace VideoSplitJoiner.App.Tests;
@@ -61,6 +62,9 @@ public sealed class KeyframeStoreWiringTests : IDisposable
         private int _calls;
 
         public int Calls => Volatile.Read(ref _calls);
+
+        public Task RunLinesAsync(FfmpegArgs args, Action<string> onLine, CancellationToken ct = default) =>
+            FfprobeCsv.LinesAsync(this, args, onLine, ct);
 
         public Task<string> RunJsonAsync(FfmpegArgs args, CancellationToken ct = default)
         {

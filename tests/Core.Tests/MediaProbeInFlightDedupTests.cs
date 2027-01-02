@@ -231,6 +231,9 @@ internal sealed class GatedFfprobeRunner : IFfprobeRunner
         Volatile.Write(ref _frameCallCount, 0);
     }
 
+    public Task RunLinesAsync(FfmpegArgs args, Action<string> onLine, CancellationToken ct = default) =>
+        FfprobeCsv.LinesAsync(this, args, onLine, ct);
+
     public async Task<string> RunJsonAsync(FfmpegArgs args, CancellationToken ct = default)
     {
         var isPacketQuery = args.ToList().Contains("-show_packets");

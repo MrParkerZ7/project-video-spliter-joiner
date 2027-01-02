@@ -20,6 +20,12 @@ namespace VideoSplitJoiner.Core.Ffmpeg;
 /// <para><b>The extension is a hint, and the retry backs a failed run.</b> A file named <c>.mp4</c> that holds something
 /// else (an MPEG-TS stream, say) may fail the flagged run; the waveform then runs once more without the flag
 /// (SPEC-006 I24). Reading the file's signature instead would add file I/O to every run.</para>
+///
+/// <para><b>The whole-file packet scan asks the bytes (T-212).</b> Without the pass ffprobe lists no packet of an FLV file or
+/// a program stream and exits 0, so a retry on failure would not see it, and it gives a Matroska file, or a transport stream
+/// whose PES headers leave times out, other decoding times. On files that begin with an <c>ftyp</c> box its list was the same
+/// with the flag and without, but for one that ffmpeg reads as a program stream (a <c>moov</c> whose handler says
+/// <c>MPEG</c>): that one lists nothing, so a scan that skipped and listed nothing runs again without the flag.</para>
 /// </summary>
 internal static class StreamInfoSkip
 {
@@ -27,6 +33,24 @@ internal static class StreamInfoSkip
     public const string Flag = "-nofind_stream_info";
 
     private static readonly string[] IsoBmffExtensions = { ".mp4", ".m4v", ".mov" };
+
+    /// <summary>
+    /// True when the file at <paramref name="path"/> begins with an <c>ftyp</c> box: MP4/MOV by its bytes, whatever its name.
+    /// False for a file that cannot be read.
+    /// </summary>
+    public static bool StartsWithFtyp(string path)
+    {
+        try
+        {
+            using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            Span<byte> head = stackalloc byte[8]; // the box's size, then its type
+            return file.ReadAtLeast(head, head.Length, throwOnEndOfStream: false) == head.Length && head[4..].SequenceEqual("ftyp"u8);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        {
+            return false;
+        }
+    }
 
     /// <summary>
     /// True when <paramref name="path"/> ends in <c>.mp4</c>, <c>.m4v</c> or <c>.mov</c>, in any case: the

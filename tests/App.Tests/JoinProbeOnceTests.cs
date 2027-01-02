@@ -10,6 +10,7 @@ using VideoSplitJoiner.Core.Errors;
 using VideoSplitJoiner.Core.Ffmpeg;
 using VideoSplitJoiner.Core.Join;
 using VideoSplitJoiner.Core.Media;
+using VideoSplitJoiner.Core.Tests;
 using Xunit;
 
 namespace VideoSplitJoiner.App.Tests;
@@ -123,6 +124,9 @@ public sealed class JoinProbeOnceTests : IDisposable
         public Dictionary<string, string> VideoCodecFor { get; } = new(StringComparer.OrdinalIgnoreCase);
 
         public int MetadataCalls => Volatile.Read(ref _metadataCalls);
+
+        public Task RunLinesAsync(FfmpegArgs args, Action<string> onLine, CancellationToken ct = default) =>
+            FfprobeCsv.LinesAsync(this, args, onLine, ct);
 
         public Task<string> RunJsonAsync(FfmpegArgs args, CancellationToken ct = default)
         {

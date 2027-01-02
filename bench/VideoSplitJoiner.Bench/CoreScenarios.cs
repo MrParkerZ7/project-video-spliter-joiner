@@ -64,8 +64,9 @@ internal static class CoreScenarios
         }
 
         // Breakdown (T-194, T-369): the index reader alone (the MP4 sample table, or a Matroska file's Cues), the two anchor
-        // windows alone, and the ffprobe packet scan process alone (the shipped whole-file scan: what GetKeyframesAsync did
-        // before the index, and still does for a file the reader declines), each with the bytes it read.
+        // windows alone, and the ffprobe packet scan process alone (what GetKeyframesAsync did before the index, and still does
+        // for a file the reader declines), each with the bytes it read. The scan now asks for CSV (T-212); this row keeps the JSON
+        // query, so it stays comparable with older ledgers.
         SampleTableKeyframes? read = null;
         string? declined = null;
         bool matroska;
@@ -102,7 +103,7 @@ internal static class CoreScenarios
         var json = string.Empty;
         var (ps, pu) = await Meter.Run(async () => (_, json) = await c.RunFfprobe("-select_streams", "v:0", "-show_packets",
             "-show_entries", "packet=pts_time,dts_time,flags", "-print_format", "json", "-i", fx.Path));
-        c.Results.Add("shared", "  ffprobe -show_packets json (process only)", fx.Key, "warm", 1, ps, pu, $"stdout {json.Length / 1024.0:0}KB; the whole-file scan, read {100.0 * pu.ReadBytes / size:0.##}% of the file");
+        c.Results.Add("shared", "  ffprobe -show_packets json (process only)", fx.Key, "warm", 1, ps, pu, $"stdout {json.Length / 1024.0:0}KB; a whole-file read, {100.0 * pu.ReadBytes / size:0.##}% of the file");
 
         var cold = Io.ColdCopy(c, fx.Path, fx.Key);
         try

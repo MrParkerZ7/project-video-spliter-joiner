@@ -341,6 +341,9 @@ internal sealed class QueryAwareFfprobeRunner : IFfprobeRunner
 
     public int FrameCallCount { get; private set; }
 
+    public Task RunLinesAsync(FfmpegArgs args, Action<string> onLine, CancellationToken ct = default) =>
+        FfprobeCsv.LinesAsync(this, args, onLine, ct);
+
     public Task<string> RunJsonAsync(FfmpegArgs args, CancellationToken ct = default)
     {
         var isPacketQuery = args.ToList().Contains("-show_packets");
